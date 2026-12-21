@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for Nuvio Desktop windows",
+  "windows": ["main", "player-overlay"],
+  "permissions": [
+    "core:default"
+  ]
+}

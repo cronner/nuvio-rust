@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Windows libmpv runtime
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          $headers = @{ "User-Agent" = "nuvio-rust-ci" }
+          if ($env:GITHUB_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+          }
+          $downloadUrl = $null
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+            $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+            if (-not $asset) {
+              $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-.*\.7z$' } | Select-Object -First 1
+            }
+            if ($asset) { $downloadUrl = $asset.browser_download_url }
+          } catch {
+            Write-Warning "GitHub API request failed ($($_.Exception.Message)); falling back to release web page."
+            $latestResp = Invoke-WebRequest -Uri "https://github.com/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "nuvio-rust-ci" }
+            $finalUri = $latestResp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
+            $tag = ($finalUri.TrimEnd('/') -split '/')[-1]
+            $assetsHtml = (Invoke-WebRequest -Uri "https://github.com/shinchiro/mpv-winbuild-cmake/releases/expanded_assets/$tag" -Headers @{ "User-Agent" = "nuvio-rust-ci" }).Content
+            $paths = [regex]::Matches($assetsHtml, '/shinchiro/mpv-winbuild-cmake/releases/download/[^"''\s]+') | ForEach-Object { $_.Value } | Select-Object -Unique
+            $matchPath = $paths | Where-Object { ($_ -split '/')[-1] -match '^mpv-dev-x86_64-\d+.*\.7z$' -and ($_ -split '/')[-1] -notmatch 'v3' } | Select-Object -First 1
+            if (-not $matchPath) {
+              $matchPath = $paths | Where-Object { ($_ -split '/')[-1] -match '^mpv-dev-x86_64-.*\.7z$' } | Select-Object -First 1
+            }
+            if ($matchPath) { $downloadUrl = "https://github.com$matchPath" }
+          }
+          if (-not $downloadUrl) { throw "Could not find mpv-dev-x86_64 archive in shinchiro/mpv-winbuild-cmake releases" }
+          Invoke-WebRequest -Uri $downloadUrl -OutFile "$env:TEMP\mpv-dev.7z"
+          7z e "$env:TEMP\mpv-dev.7z" "libmpv-2.dll" -o"dist-win" -r -y
+          if (-not (Test-Path "dist-win\libmpv-2.dll")) { throw "libmpv-2.dll extraction failed" }
+
+      - name: Build native Windows executable
+        env:
+          NUVIO_EMBED_LIBMPV_PATH: ${{ github.workspace }}\dist-win\libmpv-2.dll
+        run: cargo build --release -p nuvio-desktop
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Could not read workspace version from Cargo.toml" }
+          $ver = $line.Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/Nuvio-rust-$ver-windows-x64.zip"
+          Compress-Archive -Path target/release/nuvio-rust.exe, README.md, LICENSE -DestinationPath $zip -Force
+          Copy-Item target/release/nuvio-rust.exe dist/Nuvio-rust-$ver-windows-x64.exe
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        id: package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64
+          path: |
+            ${{ steps.package.outputs.zip }}
+            dist/Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64.exe
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Nuvio-rust ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.package.outputs.zip }}
+            dist/Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64.exe

@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Build without libmpv here: the embedded DLL is only needed for
+      # playback, and build.rs emits a warning when it is missing.
+      - name: Build
+        run: cargo build --release -p nuvio-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-rust-windows-x64
+          path: target/release/nuvio-rust.exe
+          if-no-files-found: error

@@ -1,0 +1,37 @@
+[package]
+name = "nuvio-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nuvio_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "nuvio-rust"
+path = "src/main.rs"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+flate2 = "1.1"
+
+[dependencies]
+nuvio-core = { path = "../../crates/nuvio-core" }
+flate2 = "1.1"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand.workspace = true
+libloading.workspace = true
+raw-window-handle = "0.6"
+slint = { version = "=1.19.1", features = ["compat-1-2", "image-default-formats", "raw-window-handle-06"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+souvlaki = "0.9"

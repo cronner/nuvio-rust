@@ -1,0 +1,15 @@
+/target
+/dist/
+/dist/*.AppImage
+/dist/*.exe
+/dist/*.zip
+**/*.rs.bk
+*.sqlite3
+*.redb
+*.pdb
+.DS_Store
+Thumbs.db
+
+# Store lokal libmpv og referencekilder uden for git
+/libs/*.dll
+/refs/

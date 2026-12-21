@@ -1,0 +1,2004 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Nuvio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="white">
+
+  <!-- 1. AUTH SCREEN (1:1 AuthScreen.kt AuthLargeLayout) -->
+  <div id="view-auth" class="view">
+    <div class="auth-shell">
+      <div class="auth-brand-pane">
+        <img src="assets/app_logo_wordmark.png" alt="Nuvio" class="auth-wordmark" />
+        <h1 class="auth-tagline">Watch your library anywhere</h1>
+        <p class="auth-tagline-sub">Sign in to sync profiles, addons, and progress across devices</p>
+      </div>
+
+      <div class="auth-form-pane">
+        <div class="auth-server-bar">
+          <button type="button" class="auth-lang-btn" id="btn-auth-lang" title="Sprog: dansk (klik for at skifte)">DA</button>
+          <span class="server-pill" id="auth-server-pill">api.nuvio.tv</span>
+          <div class="menu-wrap">
+            <button class="icon-btn" id="btn-server-menu" title="Server options">&#8942;</button>
+            <div class="dropdown-menu hidden" id="server-menu-dropdown">
+              <button id="btn-use-official-server">Use official server (api.nuvio.tv)</button>
+              <button id="btn-open-custom-server">Connect to custom server…</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="auth-form-box">
+          <h2 id="auth-heading">Welcome back</h2>
+          <p class="auth-subtitle" id="auth-subtitle">Sign in to access your library and watch history</p>
+
+          <div class="auth-field">
+            <svg viewBox="0 0 24 24" class="field-icon"><path fill="currentColor" d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2m0 4l-8 5l-8-5V6l8 5l8-5z"/></svg>
+            <input type="email" id="auth-email" placeholder="Email" autocomplete="email" />
+          </div>
+
+          <div class="auth-field">
+            <svg viewBox="0 0 24 24" class="field-icon"><path fill="currentColor" d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2m-6 9c-1.1 0-2-.9-2-2s.9-2 2-2s2 .9 2 2s-.9 2-2 2m3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1z"/></svg>
+            <input type="password" id="auth-password" placeholder="Password" autocomplete="current-password" />
+            <button type="button" class="eye-btn" id="btn-toggle-pass" title="Show/hide password">
+              <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5M12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5s5 2.24 5 5s-2.24 5-5 5m0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3s3-1.34 3-3s-1.34-3-3-3"/></svg>
+            </button>
+          </div>
+
+          <div class="auth-error hidden" id="auth-error"></div>
+
+          <button class="auth-primary-btn" id="btn-auth-submit">Sign in</button>
+
+          <div class="auth-toggle-row">
+            <span id="auth-toggle-prompt">Don't have an account?</span>
+            <button class="link-btn" id="btn-auth-toggle-mode">Create account</button>
+          </div>
+
+          <div class="auth-divider"><span>or</span></div>
+
+          <div id="device-link-area">
+            <button class="auth-secondary-btn" id="btn-device-link">Sign in with Code (Link)</button>
+          </div>
+
+          <div class="device-link-box hidden" id="device-link-waiting">
+            <div class="device-link-code" id="device-link-code">------</div>
+            <div class="device-link-hint">
+              Visit <a href="#" id="device-link-url" target="_blank" rel="noreferrer">nuvio.tv/link</a> and enter this code.
+            </div>
+            <div class="device-link-status" id="device-link-status">Waiting for approval…</div>
+            <button class="link-btn" id="btn-device-link-cancel">Cancel</button>
+          </div>
+
+          <button class="auth-guest-btn" id="btn-auth-guest">
+            Continue without account
+            <span>Your data will be saved only on this computer</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. PROFILE SELECTION SCREEN -->
+  <div id="view-profiles" class="view">
+    <div class="profiles-shell">
+      <img src="assets/app_logo_wordmark.png" alt="Nuvio" class="profiles-wordmark" />
+      <h1 class="profiles-heading">Who's watching?</h1>
+      <div class="profiles-grid" id="profiles-grid"></div>
+      <div class="profiles-actions">
+        <button class="btn-ghost" id="btn-profiles-signout">Sign out</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. MAIN DESKTOP SHELL -->
+  <div id="view-app" class="view">
+    <div class="desktop-shell" id="desktop-shell">
+      <!-- FLOATING TOP GLASS NAV BAR (DesktopNavigationBar.kt alternative) -->
+      <header class="desktop-topnav hidden" id="desktop-topnav">
+        <div class="topnav-brand">
+          <img src="assets/app_logo_wordmark.png" alt="Nuvio" class="topnav-logo" />
+        </div>
+        <nav class="topnav-pill">
+          <button class="topnav-item active" data-tab="home"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#nav-home"/></svg><span>Home</span></button>
+          <button class="topnav-item" data-tab="search"><svg viewBox="0 0 20 20" aria-hidden="true"><use href="#nav-search"/></svg><span>Search</span></button>
+          <button class="topnav-item" data-tab="library"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#nav-library"/></svg><span>Library</span></button>
+          <button class="topnav-item" data-tab="live"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 4h18v14H3zm2 2v10h14V6zm3 14h8v2H8z"/></svg><span>Live TV</span></button>
+          <button class="topnav-item" data-tab="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#nav-settings"/></svg><span>Settings</span></button>
+        </nav>
+        <button class="topnav-profile-btn" id="btn-topnav-profile" title="Switch profile">
+          <div class="mini-avatar" id="topnav-avatar">N</div>
+          <span id="topnav-profile-name">Profile</span>
+        </button>
+      </header>
+
+      <!-- COLLAPSING SIDEBAR (AppShellComponents.kt DesktopSidebar) -->
+      <aside class="desktop-sidebar" id="desktop-sidebar">
+        <button class="sidebar-profile-trigger" id="btn-sidebar-profile" title="Switch profile">
+          <div class="sidebar-icon-slot">
+            <div class="mini-avatar" id="sidebar-avatar">N</div>
+          </div>
+          <span class="sidebar-label" id="sidebar-profile-name">Profile</span>
+          <span class="sidebar-label phone-profile-label">Profile</span>
+        </button>
+
+        <nav class="sidebar-nav">
+          <button class="sidebar-item active" data-tab="home">
+            <div class="sidebar-icon-slot">
+              <svg viewBox="0 0 24 24" class="nav-svg"><g id="nav-home"><path fill="currentColor" d="M10 20v-6h4v6h5v-8h3L12 3L2 12h3v8z"/></g></svg>
+            </div>
+            <span class="sidebar-label">Home</span>
+          </button>
+          <button class="sidebar-item" data-tab="search">
+            <div class="sidebar-icon-slot">
+              <svg viewBox="0 0 20 20" class="nav-svg" aria-hidden="true"><g id="nav-search"><path fill="currentColor" fill-rule="evenodd" d="M4,9a5,5 0,1 1,10 0A5,5 0,0 1,4 9zm5,-7a7,7 0,1 0,4.2 12.6 0.999,0.999 0,0 0,0.093 0.107l3,3a1,1 0,0 0,1.414 -1.414l-3,-3a0.999,0.999 0,0 0,-0.107 -0.093A7,7 0,0 0,9 2z"/></g></svg>
+            </div>
+            <span class="sidebar-label">Search</span>
+          </button>
+          <button class="sidebar-item" data-tab="library">
+            <div class="sidebar-icon-slot">
+              <svg viewBox="0 0 24 24" class="nav-svg" aria-hidden="true"><g id="nav-library"><path fill="currentColor" fill-rule="nonzero" d="M8.50989,2.00001H15.49C15.7225,1.99995 15.9007,1.99991 16.0565,2.01515C17.1643,2.12352 18.0711,2.78958 18.4556,3.68678H5.54428C5.92879,2.78958 6.83555,2.12352 7.94337,2.01515C8.09917,1.99991 8.27741,1.99995 8.50989,2.00001Z"/><path fill="currentColor" fill-rule="nonzero" d="M6.31052,4.72312C4.91989,4.72312 3.77963,5.56287 3.3991,6.67691C3.39117,6.70013 3.38356,6.72348 3.37629,6.74693C3.77444,6.62636 4.18881,6.54759 4.60827,6.49382C5.68865,6.35531 7.05399,6.35538 8.64002,6.35547L8.75846,6.35547L15.5321,6.35547C17.1181,6.35538 18.4835,6.35531 19.5639,6.49382C19.9833,6.54759 20.3977,6.62636 20.7958,6.74693C20.7886,6.72348 20.781,6.70013 20.773,6.67691C20.3925,5.56287 19.2522,4.72312 17.8616,4.72312H6.31052Z"/><path fill="currentColor" fill-rule="evenodd" d="M8.67239,7.54204H15.3276C18.7024,7.54204 20.3898,7.54204 21.3377,8.52887C22.2855,9.5157 22.0625,11.0403 21.6165,14.0896L21.1935,16.9811C20.8437,19.3724 20.6689,20.568 19.7717,21.284C18.8745,22 17.5512,22 14.9046,22H9.09536C6.44881,22 5.12553,22 4.22834,21.284C3.33115,20.568 3.15626,19.3724 2.80648,16.9811L2.38351,14.0896C1.93748,11.0403 1.71447,9.5157 2.66232,8.52887C3.61017,7.54204 5.29758,7.54204 8.67239,7.54204ZM8,18.0001C8,17.5859 8.3731,17.2501 8.83333,17.2501H15.1667C15.6269,17.2501 16,17.5859 16,18.0001C16,18.4144 15.6269,18.7502 15.1667,18.7502H8.83333C8.3731,18.7502 8,18.4144 8,18.0001Z"/></g></svg>
+            </div>
+            <span class="sidebar-label">Library</span>
+          </button>
+          <button class="sidebar-item" data-tab="live">
+            <div class="sidebar-icon-slot">
+              <svg viewBox="0 0 24 24" class="nav-svg" aria-hidden="true"><path fill="currentColor" d="M21 5H3c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2m0 12H3V7h18z"/></svg>
+            </div>
+            <span class="sidebar-label">Live TV</span>
+          </button>
+          <button class="sidebar-item" data-tab="settings">
+            <div class="sidebar-icon-slot">
+              <svg viewBox="0 0 24 24" class="nav-svg" aria-hidden="true"><g id="nav-settings"><path fill="currentColor" fill-rule="evenodd" d="M14.2788,2.15224C13.9085,2 13.439,2 12.5,2C11.561,2 11.0915,2 10.7212,2.15224C10.2274,2.35523 9.83509,2.74458 9.63056,3.23463C9.53719,3.45834 9.50065,3.7185 9.48635,4.09799C9.46534,4.65568 9.17716,5.17189 8.69017,5.45093C8.20318,5.72996 7.60864,5.71954 7.11149,5.45876C6.77318,5.2813 6.52789,5.18262 6.28599,5.15102C5.75609,5.08178 5.22018,5.22429 4.79616,5.5472C4.47814,5.78938 4.24339,6.1929 3.7739,6.99993C3.30441,7.80697 3.06967,8.21048 3.01735,8.60491C2.94758,9.1308 3.09118,9.66266 3.41655,10.0835C3.56506,10.2756 3.77377,10.437 4.0977,10.639C4.57391,10.936 4.88032,11.4419 4.88029,12C4.88026,12.5581 4.57386,13.0639 4.0977,13.3608C3.77372,13.5629 3.56497,13.7244 3.41645,13.9165C3.09108,14.3373 2.94749,14.8691 3.01725,15.395C3.06957,15.7894 3.30432,16.193 3.7738,17C4.24329,17.807 4.47804,18.2106 4.79606,18.4527C5.22008,18.7756 5.75599,18.9181 6.28589,18.8489C6.52778,18.8173 6.77305,18.7186 7.11133,18.5412C7.60852,18.2804 8.2031,18.27 8.69012,18.549C9.17714,18.8281 9.46533,19.3443 9.48635,19.9021C9.50065,20.2815 9.53719,20.5417 9.63056,20.7654C9.83509,21.2554 10.2274,21.6448 10.7212,21.8478C11.0915,22 11.561,22 12.5,22C13.439,22 13.9085,22 14.2788,21.8478C14.7726,21.6448 15.1649,21.2554 15.3694,20.7654C15.4628,20.5417 15.4994,20.2815 15.5137,19.902C15.5347,19.3443 15.8228,18.8281 16.3098,18.549C16.7968,18.2699 17.3914,18.2804 17.8886,18.5412C18.2269,18.7186 18.4721,18.8172 18.714,18.8488C19.2439,18.9181 19.7798,18.7756 20.2038,18.4527C20.5219,18.2105 20.7566,17.807 21.2261,16.9999C21.6956,16.1929 21.9303,15.7894 21.9827,15.395C22.0524,14.8691 21.9088,14.3372 21.5835,13.9164C21.4349,13.7243 21.2262,13.5628 20.9022,13.3608C20.4261,13.0639 20.1197,12.558 20.1197,11.9999C20.1197,11.4418 20.4261,10.9361 20.9022,10.6392C21.2263,10.4371 21.435,10.2757 21.5836,10.0835C21.9089,9.66273 22.0525,9.13087 21.9828,8.60497C21.9304,8.21055 21.6957,7.80703 21.2262,7C20.7567,6.19297 20.522,5.78945 20.2039,5.54727C19.7799,5.22436 19.244,5.08185 18.7141,5.15109C18.4722,5.18269 18.2269,5.28136 17.8887,5.4588C17.3915,5.71959 16.7969,5.73002 16.3099,5.45096C15.8229,5.17191 15.5347,4.65566 15.5136,4.09794C15.4993,3.71848 15.4628,3.45833 15.3694,3.23463C15.1649,2.74458 14.7726,2.35523 14.2788,2.15224ZM12.5,15C14.1695,15 15.5228,13.6569 15.5228,12C15.5228,10.3431 14.1695,9 12.5,9C10.8305,9 9.47716,10.3431 9.47716,12C9.47716,13.6569 10.8305,15 12.5,15Z"/></g></svg>
+            </div>
+            <span class="sidebar-label">Settings</span>
+          </button>
+        </nav>
+      </aside>
+
+      <!-- Floating profile switcher: fixed so the collapsed sidebar never clips it -->
+      <div class="profile-switcher-stack hidden" id="profile-switcher-stack"></div>
+
+      <main class="main-viewport" id="main-viewport">
+        <!-- HOME TAB -->
+        <section class="tab-panel active" id="tab-home">
+          <div id="home-hero-container"></div>
+          <div id="home-cw-container" class="home-cw-wrap hidden"></div>
+          <div id="home-collections-container" class="home-collections-wrap hidden"></div>
+          <div id="home-catalogs-container" class="home-shelves"></div>
+        </section>
+
+        <!-- FULL CATALOG TAB -->
+        <section class="tab-panel padded-page" id="tab-catalog">
+          <div class="catalog-top-bar">
+            <button class="circle-back-btn" id="btn-catalog-back" title="Back">
+              <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+            </button>
+            <div>
+              <h2 id="catalog-page-title" style="margin:0;">Catalog</h2>
+              <p class="muted" id="catalog-page-sub"></p>
+            </div>
+          </div>
+          <div class="poster-grid" id="catalog-full-grid"></div>
+          <div class="catalog-load-more-wrap">
+            <button class="btn-ghost hidden" id="btn-catalog-load-more">Load more</button>
+            <span class="status-text" id="catalog-full-status"></span>
+          </div>
+        </section>
+
+        <!-- FULL-SCREEN META DETAILS SCREEN (MetaDetailsScreen.kt + DesktopDetailHero.kt) -->
+        <section class="tab-panel" id="tab-details">
+          <div class="detail-screen-backdrop" id="detail-screen-backdrop"></div>
+          <div class="detail-floating-header" id="detail-floating-header">
+            <button class="circle-back-btn" id="btn-detail-floating-back" title="Back" type="button">
+              <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+            </button>
+            <span class="detail-floating-title" id="detail-floating-title"></span>
+            <button class="circle-back-btn detail-floating-save" id="btn-detail-floating-library" title="Save to Library" type="button">+</button>
+          </div>
+          <div id="detail-hero-wrapper"></div>
+          <div id="detail-body-wrapper" class="detail-body-section"></div>
+        </section>
+
+        <!-- FULL-SCREEN PERSON (ACTOR) SCREEN -->
+        <section class="tab-panel" id="tab-person">
+          <div id="person-hero-wrapper"></div>
+          <div id="person-body-wrapper" class="detail-body-section"></div>
+        </section>
+
+        <!-- FULL-SCREEN STREAMS SCREEN (StreamsTabletLayout.kt) -->
+        <section class="tab-panel" id="tab-streams">
+          <div class="streams-screen-root" id="streams-screen-root">
+            <div class="streams-bg-image" id="streams-bg-image"></div>
+            <div class="streams-bg-scrim"></div>
+            <button class="circle-back-btn streams-back-floating" id="btn-streams-back" title="Back">
+              <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+            </button>
+            <div class="streams-split-layout">
+              <div class="streams-left-pane">
+                <div class="streams-meta-summary" id="streams-meta-summary"></div>
+              </div>
+              <div class="streams-right-pane">
+                <div class="streams-resume-banner hidden" id="streams-resume-banner"></div>
+                <div class="streams-filter-row" id="streams-filter-row"></div>
+                <div class="streams-audio-source hidden" id="streams-audio-source">
+                  <span class="streams-audio-source-tag">
+                    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h3v-7H5v-2a7 7 0 0 1 14 0v2h-3v7h3c1.1 0 2-.9 2-2v-7a9 9 0 0 0-9-9"/></svg>
+                    <span>Separate audio</span>
+                  </span>
+                  <select class="nuvio-chip-select streams-audio-chip-select" id="streams-audio-source-select" aria-label="Audio from another source"></select>
+                  <button type="button" class="streams-audio-clear hidden" id="btn-streams-audio-clear" title="Back to stream audio" aria-label="Clear separate audio">✕</button>
+                </div>
+                <div class="streams-active-scrapers hidden" id="streams-active-scrapers"></div>
+                <div class="streams-status-bar" id="streams-status-bar">Searching addons…</div>
+                <div class="streams-cards-list" id="streams-cards-list"></div>
+              </div>
+            </div>
+            <div class="stream-actions-popup hidden" id="stream-actions-popup" role="menu"></div>
+          </div>
+        </section>
+
+        <!-- SEARCH & DISCOVER TAB (SearchScreen.kt) -->
+        <section class="tab-panel padded-page" id="tab-search">
+          <div class="search-screen-header">
+            <h2 class="search-screen-title">Search</h2>
+            <button type="button" class="search-header-action" id="btn-search-fullscreen" title="Toggle fullscreen" aria-label="Toggle fullscreen">
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>
+            </button>
+          </div>
+          <form class="search-bar-wrap" id="search-form" role="search">
+            <input type="search" id="search-input" aria-label="Search movies, shows" autocomplete="off" spellcheck="false" placeholder="Search movies, shows..." />
+            <button type="button" class="search-clear-btn hidden" id="btn-search-clear" title="Clear search" aria-label="Clear search">✕</button>
+          </form>
+          <div class="recent-searches-wrap hidden" id="recent-searches-wrap"></div>
+          <div class="status-text" id="search-status" role="status"></div>
+          <div class="search-shelves-wrap" id="search-results"></div>
+
+          <div id="discover-section" class="discover-section">
+            <div class="discover-header">
+              <h3 class="discover-heading">Discover</h3>
+            </div>
+            <div class="discover-filters-bar">
+              <select id="discover-type-select" class="nuvio-chip-select discover-pill-select" aria-label="Type"></select>
+              <select id="discover-catalog-select" class="nuvio-chip-select discover-pill-select" aria-label="Catalog"></select>
+              <select id="discover-genre-select" class="nuvio-chip-select discover-pill-select" aria-label="Genre"></select>
+            </div>
+            <div class="discover-context-label" id="discover-context-label"></div>
+            <div class="poster-grid" id="discover-grid" style="margin-top:14px;"></div>
+            <div class="catalog-load-more-wrap">
+              <button class="btn-ghost hidden" id="btn-discover-load-more">Load more</button>
+              <span class="status-text" id="discover-status" role="status"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- LIBRARY TAB (LibraryScreen.kt) -->
+        <section class="tab-panel padded-page" id="tab-library">
+          <div class="library-header-stack">
+          <div class="library-top-header">
+            <div>
+              <h2 style="margin:0;">Library</h2>
+            </div>
+            <div class="row-gap">
+              <button class="addon-icon-btn" id="btn-library-calendar" title="Premiere calendar">
+                <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2m0 16H5V10h14zM5 8V6h14v2z"/></svg>
+              </button>
+              <button class="addon-icon-btn" id="btn-library-layout" title="Toggle Rows / Grid">
+                <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M3 3v8h8V3zm6 6H5V5h4zm-6 4v8h8v-8zm6 6H5v-4h4zm4-16v8h8V3zm6 6h-4V5h4zm-6 4v8h8v-8zm6 6h-4v-4h4z"/></svg>
+              </button>
+              <button class="addon-icon-btn" id="btn-refresh-library" title="Sync library">
+                <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="library-source-tabs" role="tablist" aria-label="Library sections">
+            <button class="library-source-chip active" data-library-tab="saved" role="tab" aria-selected="true" type="button">Saved</button>
+            <button class="library-source-chip" data-library-tab="cloud" role="tab" aria-selected="false" type="button">Cloud</button>
+            <button class="library-source-chip" data-library-tab="following" role="tab" aria-selected="false" type="button">Following</button>
+          </div>
+          </div>
+
+          <div id="library-panel-saved">
+            <div class="library-controls-row">
+              <select id="library-filter-type" class="nuvio-chip-select" aria-label="Filter by type">
+                <option value="all">All types</option>
+                <option value="movie">Movies</option>
+                <option value="series">Series</option>
+              </select>
+              <select id="library-filter-watched" class="nuvio-chip-select" aria-label="Filter by watched">
+                <option value="all">Watched: All</option>
+                <option value="watched">Watched</option>
+                <option value="unwatched">Unwatched</option>
+              </select>
+              <select id="library-sort" class="nuvio-chip-select" aria-label="Sort library">
+                <option value="recent">Recently added</option>
+                <option value="oldest">Oldest added</option>
+                <option value="title">Title A–Z</option>
+                <option value="title_desc">Title Z–A</option>
+                <option value="year">Release year</option>
+              </select>
+              <select id="library-mdblist-list" class="nuvio-chip-select hidden" aria-label="MDBList list"></select>
+            </div>
+            <div id="library-mobile-filters" class="library-mobile-filters"></div>
+            <div id="library-grid" class="library-shelves"></div>
+          </div>
+
+          <div id="library-panel-cloud" hidden>
+            <div class="library-cloud-toolbar">
+              <div class="library-filter-chip-row" id="library-cloud-filters"></div>
+              <button class="addon-icon-btn" id="btn-refresh-cloud-library" type="button" title="Refresh cloud">
+                <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>
+              </button>
+            </div>
+            <div class="library-cloud-search-wrap">
+              <input type="text" id="library-cloud-search" class="nv-input" placeholder="Search cloud files…" />
+            </div>
+            <div id="library-cloud-list" class="library-cloud-list"></div>
+          </div>
+
+          <div id="library-panel-calendar" hidden>
+            <div id="library-calendar-status" class="muted"></div>
+            <div id="library-calendar"></div>
+          </div>
+
+          <div id="library-panel-following" hidden>
+            <div class="library-controls-row">
+              <select id="following-sort" class="nuvio-chip-select">
+                <option value="recent">Recently added</option>
+                <option value="name">Name (A–Z)</option>
+              </select>
+              <select id="following-filter-role" class="nuvio-chip-select">
+                <option value="all">Role: All</option>
+                <option value="actor">Acting</option>
+                <option value="crew">Directing &amp; Crew</option>
+              </select>
+            </div>
+            <h3 class="library-section-heading" id="library-following-heading">Cast</h3>
+            <div id="library-following-grid" class="library-shelves"></div>
+          </div>
+        </section>
+
+        <!-- PROFILE INSIGHTS TAB (Widescreen Desktop Bento Dashboard) -->
+        <section class="tab-panel padded-page" id="tab-insights">
+          <div class="insights-shell" id="insights-shell"></div>
+        </section>
+
+        <section class="tab-panel padded-page" id="tab-live">
+          <div class="live-shell">
+            <!-- MAIN LIVE TV VIEW -->
+            <div id="live-main-view">
+              <div class="live-header">
+                <div class="live-header-left">
+                  <h2 data-i18n="live.title">Live TV</h2>
+                  <span class="live-source-badge" id="live-source-badge" hidden></span>
+                </div>
+                <div class="live-header-actions">
+                  <button type="button" class="live-icon-btn" id="live-btn-settings" data-i18n-title="live.settings" data-i18n-aria="live.settings" title="Live TV settings">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6s3.6 1.62 3.6 3.6s-1.62 3.6-3.6 3.6"/></svg>
+                  </button>
+                  <button type="button" class="live-icon-btn" id="live-btn-guide" hidden data-i18n-title="live.guide_action" data-i18n-aria="live.guide_action" title="TV guide for favorites">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M21 5H3c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2m0 12H3V7h18z"/></svg>
+                  </button>
+                  <button type="button" class="live-icon-btn" id="live-btn-refresh" hidden data-i18n-title="live.refresh" data-i18n-aria="live.refresh" title="Update playlist">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>
+                  </button>
+                  <button type="button" class="live-icon-btn" id="live-btn-toggle-source" hidden data-i18n-title="live.edit_source" data-i18n-aria="live.edit_source" title="Edit source">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M17 7h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1c0 1.43-.98 2.63-2.31 2.98l1.46 1.46C20.88 15.61 22 13.95 22 12c0-2.76-2.24-5-5-5m-1 4h-2.19l2 2H16zM2 4.27l3.11 3.11A4.99 4.99 0 0 0 2 12c0 2.76 2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1c0-1.59 1.21-2.9 2.76-3.07L8.73 11H8v2h2.73L13 15.27V17h1.73l4.01 4L20 19.74L3.27 3z"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Quick M3U source card (matches mobile home Live TV screen) -->
+              <div class="live-card live-source-card" id="live-quick-card">
+                <div class="live-card-head">
+                  <div class="live-icon-badge" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M17 7h-4v2h4c1.65 0 3 1.35 3 3s-1.35 3-3 3h-4v2h4c2.76 0 5-2.24 5-5s-2.24-5-5-5m-6 8H7c-1.65 0-3-1.35-3-3s1.35-3 3-3h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4zm-3-4h8v2H8z"/></svg>
+                  </div>
+                  <div>
+                    <h3 data-i18n="live.m3u_title">Playlist M3U</h3>
+                    <p class="live-card-desc" data-i18n="live.m3u_desc">Enter an M3U URL to bring your live channels to Nuvio.</p>
+                  </div>
+                </div>
+                <form id="live-quick-form" class="live-form-stack">
+                  <input id="live-url" class="live-input" type="url" data-i18n-placeholder="live.m3u_hint" placeholder="https://example.com/playlist.m3u" autocomplete="off" />
+                  <input id="live-guide" class="live-input" type="url" data-i18n-placeholder="live.guide_hint" placeholder="XMLTV guide URL (optional)" autocomplete="off" />
+                  <p class="live-error" id="live-quick-error" hidden></p>
+                  <button type="submit" class="live-primary-btn" id="live-quick-load" data-i18n="live.load">Load channels</button>
+                  <button type="button" class="live-outline-btn" id="live-quick-choose-file" data-i18n="live.load_file">Choose M3U file</button>
+                  <input id="live-file" type="file" accept=".m3u,.m3u8,.txt" hidden />
+                  <button type="button" class="live-danger-link" id="live-quick-disconnect" hidden data-i18n="live.disconnect">Remove playlist</button>
+                </form>
+              </div>
+
+              <!-- Last watched channel card -->
+              <div class="live-card live-recent-card" id="live-recent-card" hidden role="button" tabindex="0">
+                <div class="live-recent-logo" id="live-recent-logo">
+                  <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M21 5H3c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2m0 12H3V7h18z"/></svg>
+                </div>
+                <div class="live-recent-copy">
+                  <span class="live-recent-label" data-i18n="live.recent_title">Last watched channel</span>
+                  <strong class="live-recent-name" id="live-recent-name"></strong>
+                  <span class="live-recent-group-row" id="live-recent-group-row" hidden>
+                    <i class="live-dot" aria-hidden="true"></i>
+                    <span id="live-recent-group"></span>
+                  </span>
+                </div>
+                <span class="live-continue-pill">
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+                  <span data-i18n="live.recent_cta">Continue</span>
+                </span>
+              </div>
+
+              <div class="live-status-row" id="live-status-row" hidden>
+                <span class="live-spinner" id="live-spinner" hidden aria-hidden="true"></span>
+                <p id="live-status" role="status"></p>
+              </div>
+
+              <!-- Channel Browser -->
+              <div id="live-browser" hidden>
+                <div class="live-toolbar">
+                  <div class="live-search-wrap">
+                    <svg class="live-search-icon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M4,9a5,5 0,1 1,10 0A5,5 0,0 1,4 9zm5,-7a7,7 0,1 0,4.2 12.6 0.999,0.999 0,0 0,0.093 0.107l3,3a1,1 0,0 0,1.414 -1.414l-3,-3a0.999,0.999 0,0 0,-0.107 -0.093A7,7 0,0 0,9 2z"/></svg>
+                    <input id="live-search" class="live-search-input" type="search" data-i18n-placeholder="live.search_placeholder" data-i18n-aria="live.search_placeholder" placeholder="Search channels" />
+                    <button type="button" class="live-search-clear" id="live-search-clear" hidden aria-label="Clear search">×</button>
+                  </div>
+                  <div class="live-filter-bar">
+                    <div class="live-filter-chips" id="live-filter-chips" role="group">
+                      <button type="button" class="live-chip active" data-live-filter="all" data-i18n="live.filter_all">All channels</button>
+                      <button type="button" class="live-chip" data-live-filter="favorites" data-i18n="live.filter_favorites">Favorites</button>
+                      <button type="button" class="live-chip" data-live-filter="recent" data-i18n="live.filter_recent">Recent</button>
+                    </div>
+                    <select id="live-group" class="nuvio-chip-select live-group-select" aria-label="Group"></select>
+                  </div>
+                </div>
+
+                <div class="live-section-bar">
+                  <span class="live-section-title" data-i18n="live.channels_heading">Channels</span>
+                  <span class="live-section-count" id="live-count"></span>
+                </div>
+
+                <div id="live-list" class="live-grid"></div>
+                <div id="live-empty-filter" class="live-empty-box" hidden>
+                  <p id="live-empty-filter-text"></p>
+                </div>
+                <div class="live-more-wrap">
+                  <button type="button" hidden class="btn-ghost" id="live-more" data-i18n="live.show_more">Show more</button>
+                </div>
+              </div>
+
+              <!-- Empty state when disconnected & source card collapsed -->
+              <div id="live-empty-state" class="live-empty-box" hidden>
+                <div class="live-icon-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M21 5H3c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2m0 12H3V7h18z"/></svg>
+                </div>
+                <h3 data-i18n="live.empty_title">Add your channel list</h3>
+                <p class="live-card-desc" data-i18n="live.empty_desc">Enter an M3U URL, local file, Stalker Portal or Xtream to watch live channels in Nuvio.</p>
+                <button type="button" class="live-primary-btn" id="live-empty-open-settings" data-i18n="live.open_settings">Configure provider</button>
+              </div>
+            </div>
+
+            <!-- PROVIDER SETTINGS SUB-VIEW (M3U / Stalker Portal / Xtream) -->
+            <div id="live-settings-view" hidden>
+              <div class="live-sub-header">
+                <button type="button" class="circle-back-btn" id="live-settings-back" title="Back">
+                  <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                </button>
+                <h2 data-i18n="live.provider_settings_title">Live TV provider settings</h2>
+              </div>
+
+              <div class="live-provider-tabs" id="live-provider-tabs" role="tablist">
+                <button type="button" class="live-provider-tab active" data-live-provider="m3u" role="tab" aria-selected="true" data-i18n="live.source_m3u">M3U</button>
+                <button type="button" class="live-provider-tab" data-live-provider="stalker" role="tab" aria-selected="false" data-i18n="live.source_stalker">Stalker Portal</button>
+                <button type="button" class="live-provider-tab" data-live-provider="xtream" role="tab" aria-selected="false" data-i18n="live.source_xtream">Xtream</button>
+              </div>
+
+              <div class="live-settings-card-wrap">
+                <!-- M3U Panel -->
+                <div class="live-card live-source-card" id="live-panel-m3u">
+                  <div class="live-card-head">
+                    <div class="live-icon-badge" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M17 7h-4v2h4c1.65 0 3 1.35 3 3s-1.35 3-3 3h-4v2h4c2.76 0 5-2.24 5-5s-2.24-5-5-5m-6 8H7c-1.65 0-3-1.35-3-3s1.35-3 3-3h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4zm-3-4h8v2H8z"/></svg>
+                    </div>
+                    <div>
+                      <h3 data-i18n="live.m3u_title">Playlist M3U</h3>
+                      <p class="live-card-desc" data-i18n="live.m3u_desc">Enter an M3U URL to bring your live channels to Nuvio.</p>
+                    </div>
+                  </div>
+                  <form id="live-m3u-settings-form" class="live-form-stack">
+                    <input id="live-settings-m3u-url" class="live-input" type="url" data-i18n-placeholder="live.m3u_hint" placeholder="https://example.com/playlist.m3u" autocomplete="off" />
+                    <input id="live-settings-m3u-guide" class="live-input" type="url" data-i18n-placeholder="live.guide_hint" placeholder="XMLTV guide URL (optional)" autocomplete="off" />
+                    <p class="live-error" id="live-settings-m3u-error" hidden></p>
+                    <button type="submit" class="live-primary-btn" id="live-settings-m3u-load" data-i18n="live.load">Load channels</button>
+                    <button type="button" class="live-outline-btn" id="live-settings-m3u-file" data-i18n="live.load_file">Choose M3U file</button>
+                    <button type="button" class="live-danger-link" id="live-settings-m3u-disconnect" hidden data-i18n="live.disconnect">Remove playlist</button>
+                  </form>
+                </div>
+
+                <!-- Stalker Portal Panel -->
+                <div class="live-card live-source-card" id="live-panel-stalker" hidden>
+                  <div class="live-card-head">
+                    <div class="live-icon-badge" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6s3.6 1.62 3.6 3.6s-1.62 3.6-3.6 3.6"/></svg>
+                    </div>
+                    <div>
+                      <h3 data-i18n="live.source_stalker">Stalker Portal</h3>
+                      <p class="live-card-desc" data-i18n="live.stalker_desc">Connect providers that use the Stalker middleware. Portal URL and MAC address are required.</p>
+                    </div>
+                  </div>
+                  <form id="live-stalker-form" class="live-form-stack">
+                    <input id="live-stalker-url" class="live-input" type="url" data-i18n-placeholder="live.stalker_portal_hint" placeholder="Portal URL, e.g. http://example.com/stalker_portal" autocomplete="off" />
+                    <input id="live-stalker-mac" class="live-input" type="text" data-i18n-placeholder="live.stalker_mac_hint" placeholder="MAC address, e.g. 00:1A:79:12:34:56" autocomplete="off" />
+                    <input id="live-stalker-user" class="live-input" type="text" data-i18n-placeholder="live.stalker_user_hint" placeholder="Username (optional)" autocomplete="off" />
+                    <input id="live-stalker-pass" class="live-input" type="password" data-i18n-placeholder="live.stalker_pass_hint" placeholder="Password (optional)" autocomplete="off" />
+                    <input id="live-stalker-guide" class="live-input" type="url" data-i18n-placeholder="live.guide_hint" placeholder="XMLTV guide URL (optional)" autocomplete="off" />
+                    <p class="live-error" id="live-stalker-error" hidden></p>
+                    <button type="submit" class="live-primary-btn" id="live-stalker-load" data-i18n="live.load">Load channels</button>
+                    <button type="button" class="live-danger-link" id="live-stalker-disconnect" hidden data-i18n="live.disconnect">Remove playlist</button>
+                  </form>
+                </div>
+
+                <!-- Xtream Panel -->
+                <div class="live-card live-source-card" id="live-panel-xtream" hidden>
+                  <div class="live-card-head">
+                    <div class="live-icon-badge" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M21 5H3c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2m0 12H3V7h18z"/></svg>
+                    </div>
+                    <div>
+                      <h3 data-i18n="live.source_xtream">Xtream</h3>
+                      <p class="live-card-desc" data-i18n="live.xtream_desc">Use server URL, username and password when your IPTV provider does not offer M3U.</p>
+                    </div>
+                  </div>
+                  <form id="live-xtream-form" class="live-form-stack">
+                    <input id="live-xtream-url" class="live-input" type="url" data-i18n-placeholder="live.xtream_server_hint" placeholder="Server URL (e.g. http://server.com)" autocomplete="off" />
+                    <input id="live-xtream-user" class="live-input" type="text" data-i18n-placeholder="live.xtream_user_hint" placeholder="Username" autocomplete="off" />
+                    <input id="live-xtream-pass" class="live-input" type="password" data-i18n-placeholder="live.xtream_pass_hint" placeholder="Password" autocomplete="off" />
+                    <input id="live-xtream-guide" class="live-input" type="url" data-i18n-placeholder="live.guide_hint" placeholder="XMLTV guide URL (optional)" autocomplete="off" />
+                    <p class="live-error" id="live-xtream-error" hidden></p>
+                    <button type="submit" class="live-primary-btn" id="live-xtream-load" data-i18n="live.load">Load channels</button>
+                    <button type="button" class="live-danger-link" id="live-xtream-disconnect" hidden data-i18n="live.disconnect">Remove playlist</button>
+                  </form>
+                </div>
+              </div>
+            </div>
+
+            <!-- FAVORITES TV GUIDE SUB-VIEW -->
+            <div id="live-guide-view" hidden>
+              <div class="live-sub-header">
+                <button type="button" class="circle-back-btn" id="live-guide-back" title="Back">
+                  <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                </button>
+                <h2 data-i18n="live.guide_title">TV guide for favorites</h2>
+              </div>
+
+              <div class="live-guide-controls">
+                <div>
+                  <div class="live-guide-window" id="live-guide-window-label"></div>
+                  <div class="live-card-desc" id="live-guide-fav-count"></div>
+                </div>
+                <div class="live-guide-nav">
+                  <button type="button" class="live-icon-btn" id="live-guide-earlier" data-i18n-title="live.guide_earlier" title="Previous guide">‹</button>
+                  <button type="button" class="live-chip" id="live-guide-now" data-i18n="live.guide_now">Now</button>
+                  <button type="button" class="live-icon-btn" id="live-guide-later" data-i18n-title="live.guide_later" title="Later in guide">›</button>
+                </div>
+              </div>
+
+              <div id="live-guide-loading" class="live-status-row" hidden>
+                <span class="live-spinner" aria-hidden="true"></span>
+                <span data-i18n="live.guide_loading">Loading XMLTV guide…</span>
+              </div>
+
+              <div id="live-guide-empty" class="live-empty-box" hidden>
+                <h3 data-i18n="live.guide_no_fav_title">No favorite channels yet</h3>
+                <p class="live-card-desc" data-i18n="live.guide_no_fav_body">Mark channels as favorites in Live TV and their schedule will appear here.</p>
+              </div>
+
+              <div id="live-guide-timeline" class="live-guide-timeline"></div>
+            </div>
+          </div>
+        </section>
+        <!-- SETTINGS TAB (SettingsScreen.kt Hierarchy) -->
+        <section class="tab-panel padded-page" id="tab-settings">
+          <div class="settings-layout">
+            <div class="settings-categories">
+              <h2>Settings</h2>
+              <input type="search" aria-label="Search settings" id="settings-search-input" placeholder="Search settings..." class="settings-search-box" />
+              <div class="settings-group-label">You</div>
+              <div class="settings-cat-group">
+                <button class="settings-cat-btn active" data-settings-sec="account">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4m0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Account</span><span class="settings-cat-desc">Account and sync status</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+                <button class="settings-cat-btn" id="btn-settings-switch-profile">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3m-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3m0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5m8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Switch profile</span><span class="settings-cat-desc">Switch to a different profile.</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+                <button class="settings-cat-btn" data-settings-page="group-session" id="btn-open-group-session">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3m-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3m0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5m8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Group session</span><span class="settings-cat-desc">Join friends with a session code</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+              </div>
+              <div class="settings-group-label">Visual</div>
+              <div class="settings-cat-group">
+                <button class="settings-cat-btn" data-settings-sec="appearance">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18c.83 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c2.76 0 5-2.24 5-5 0-4.42-4.03-8-9-8m-5.5 9c-.83 0-1.5-.67-1.5-1.5S5.67 9 6.5 9 8 9.67 8 10.5 7.33 12 6.5 12m3-4C8.67 8 8 7.33 8 6.5S8.67 5 9.5 5s1.5.67 1.5 1.5S10.33 8 9.5 8m5 0c-.83 0-1.5-.67-1.5-1.5S13.67 5 14.5 5s1.5.67 1.5 1.5S15.33 8 14.5 8m3 4c-.83 0-1.5-.67-1.5-1.5S16.67 9 17.5 9s1.5.67 1.5 1.5-.67 1.5-1.5 1.5"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Appearance</span><span class="settings-cat-desc">Themes, colors, and AMOLED mode</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+                <button class="settings-cat-btn" data-settings-sec="layout">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M4 11h5V5H4zm0 7h5v-6H4zm6 0h5v-6h-5zm6 0h5v-6h-5zm-6-7h5V5h-5zm6-6v6h5V5z"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Layout</span><span class="settings-cat-desc">Home, cards, details, streams, and navigation</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+              </div>
+              <div class="settings-group-label">Media</div>
+              <div class="settings-cat-group">
+                <button class="settings-cat-btn" data-settings-sec="addons">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-1.99 2v3.8h1.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Addons & content</span><span class="settings-cat-desc">Manage addons and discovery sources</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+                <button class="settings-cat-btn" data-settings-sec="plugins">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="m9.4 16.6-4.6-4.6 4.6-4.6L8 6l-6 6 6 6zm5.2 0 4.6-4.6-4.6-4.6L16 6l6 6-6 6z"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Plugins</span><span class="settings-cat-desc">JavaScript repositories and scrapers</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+                <button class="settings-cat-btn" data-settings-sec="playback">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M8 5v14l11-7z"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Playback</span><span class="settings-cat-desc">Player, subtitles, and auto-play</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+              </div>
+              <div class="settings-group-label">Services</div>
+              <div class="settings-cat-group">
+                <button class="settings-cat-btn" data-settings-sec="connected">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1M8 13h8v-2H8zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Integrations</span><span class="settings-cat-desc">Manage available integrations</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+                <button class="settings-cat-btn" data-settings-sec="simkl">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8m0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4z"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Tracking</span><span class="settings-cat-desc">Trakt, Simkl, MDBList, and library</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+              </div>
+              <div class="settings-group-label">System</div>
+              <div class="settings-cat-group">
+                <button class="settings-cat-btn" data-settings-sec="backup"><span class="settings-cat-title">Backup &amp; Import</span></button>
+                <button class="settings-cat-btn" data-settings-sec="system">
+                  <span class="settings-cat-icon"><svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6"/></svg></span>
+                  <span class="settings-cat-copy"><span class="settings-cat-title">Network &amp; System</span><span class="settings-cat-desc">DNS, diagnostics, and updates</span></span>
+                  <span class="settings-cat-chevron" aria-hidden="true">›</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="settings-body">
+              <button type="button" class="settings-mobile-back" id="btn-settings-mobile-back">
+                <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+                <span>Settings</span>
+              </button>
+              <div class="settings-section active" id="sec-account">
+                <div class="nv-screen-title"><h2>Account &amp; profiles</h2></div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Nuvio Account</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row"><span class="nv-copy"><span class="nv-title">Status</span></span><strong class="nv-value nv-strong" id="set-account-status">-</strong></div>
+                    <div class="nv-row"><span class="nv-copy"><span class="nv-title">Email</span></span><strong class="nv-value nv-strong" id="set-account-email">-</strong></div>
+                    <div class="nv-row"><span class="nv-copy"><span class="nv-title">Active profile</span></span><strong class="nv-value nv-strong" id="set-account-profile">-</strong></div>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Library &amp; taste</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">Profile insights</span>
+                        <span class="nv-desc">View the active library, watch history, and taste insights for the selected profile.</span>
+                      </span>
+                      <button class="btn-accent" id="btn-open-profile-insights" type="button">View insights</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="nv-actions">
+                  <button class="btn-ghost" id="btn-switch-profile-screen">Switch profile</button>
+                  <button class="btn-danger" id="btn-sign-out">Sign out</button>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-appearance">
+                <div class="nv-screen-title"><h2>Appearance &amp; theme</h2></div>
+                <div class="nv-group">
+                  <div class="nv-group-label" data-i18n="settings.appearance.language_section">Language</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title" data-i18n="settings.appearance.app_language">App language</span><span class="nv-desc" data-i18n="settings.appearance.app_language_desc">Switch the entire interface language between Portuguese, English and Danish.</span></span>
+                      <select class="nv-value" id="set-app-language">
+                        <option value="en">English</option>
+                        <option value="da" selected>Dansk</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Display</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">AMOLED Black (pure black)</span><span class="nv-desc">Use pure black background (#000000) for OLED displays.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="toggle-amoled" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Theme palette</div>
+                  <div class="nv-sheet">
+                    <div class="nv-note">Choose a preset palette or customize colors.</div>
+                    <div id="theme-swatches"></div>
+                    <div id="custom-theme-editor" class="hidden">
+                      <div class="nv-row">
+                        <span class="nv-copy"><span class="nv-title">Accent</span></span>
+                        <input type="color" class="nv-color-input" id="custom-color-0" value="#FFFFFF" />
+                      </div>
+                      <div class="nv-row">
+                        <span class="nv-copy"><span class="nv-title">Secondary</span></span>
+                        <input type="color" class="nv-color-input" id="custom-color-1" value="#B8BEC5" />
+                      </div>
+                      <div class="nv-row">
+                        <span class="nv-copy"><span class="nv-title">Subtle</span></span>
+                        <input type="color" class="nv-color-input" id="custom-color-2" value="#6E7178" />
+                      </div>
+                      <div class="nv-actions nv-actions-inset">
+                        <button class="btn-accent" id="btn-apply-custom-theme">Apply theme</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-layout">
+                <div class="nv-screen-title"><h2>Layout &amp; navigation</h2></div>
+                <div class="nv-group" id="android-nav-group" hidden>
+                  <div class="nv-group-label">Navigation bar</div>
+                  <div class="nv-sheet"><button class="nv-row nv-link-row" id="android-nav-open" type="button">
+                    <span class="nv-copy"><span class="nv-title">Navigation bar</span><span class="nv-desc" id="android-nav-summary"></span></span>
+                  </button></div>
+                  <dialog id="android-nav-sheet" aria-labelledby="android-nav-title">
+                    <h3 id="android-nav-title">Navigation bar</h3>
+                    <div class="android-nav-scene">
+                      <svg width="0" height="0" aria-hidden="true"><defs><path id="nav-profile" fill="currentColor" d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-4.4 0-8 2.2-8 5v1h16v-1c0-2.8-3.6-5-8-5z"/></defs></svg>
+                      <div class="android-nav-tiles" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+                      <div id="android-nav-preview" aria-label="Navigation preview"></div></div>
+                    <p class="nv-desc">Tap the bar to test.</p>
+                    <div id="android-nav-modes"></div>
+                    <label class="nv-row"><span class="nv-copy"><span class="nv-title">Glass glow</span><span class="nv-desc">Adds a subtle glow around the floating bar.</span></span><span class="nuvio-switch"><input id="android-nav-glow" type="checkbox"><span class="nuvio-switch-track"></span></span></label>
+                    <form method="dialog"><button class="android-nav-done">Completed</button></form>
+                  </dialog>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label" data-i18n="live.title">Live TV</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title" data-i18n="settings.layout.show_live_tv">Show Live TV</span>
+                        <span class="nv-desc" data-i18n="settings.layout.show_live_tv_desc">Turn off to hide the Live TV tab from the navigation menu.</span>
+                      </span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-live-tv-enabled" checked /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Desktop navigation</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Main menu style</span><span class="nv-desc">Sidebar or floating top bar.</span></span>
+                      <select class="nv-value" id="set-nav-style">
+                        <option value="sidebar">Sidebar</option>
+                        <option value="top_bar">Floating Top Bar</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Sidebar behavior</span><span class="nv-desc">Adaptive, always expanded, or always compact.</span></span>
+                      <select class="nv-value" id="set-nav-mode">
+                        <option value="adaptive">Adaptive (hover)</option>
+                        <option value="expanded">Always expanded</option>
+                        <option value="compact">Always compact</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Library mode</span><span class="nv-desc">Choose between Classic (original) or Simkl library mode.</span></span>
+                      <select class="nv-value" id="set-library-style">
+                        <option value="mobile">Classic (Default)</option>
+                        <option value="classic">Simkl</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Home</div>
+                  <div class="nv-sheet">
+                    <button class="nv-row nv-link-row" id="btn-open-home-layout" type="button">
+                      <span class="nv-copy"><span class="nv-title">Home Layout</span><span class="nv-desc">Adjust Home layout, content visibility, and poster behavior.</span></span>
+                      <span class="nv-chevron">›</span>
+                    </button>
+                    <button class="nv-row nv-link-row" id="btn-open-collections" type="button">
+                      <span class="nv-copy"><span class="nv-title">Collections</span><span class="nv-desc">Create custom catalog folders displayed on Home.</span></span>
+                      <span class="nv-chevron">›</span>
+                    </button>
+                    <button class="nv-row nv-link-row" id="btn-open-continue-watching" type="button">
+                      <span class="nv-copy"><span class="nv-title">Continue Watching</span><span class="nv-desc">Continue Watching section settings.</span></span>
+                      <span class="nv-chevron">›</span>
+                    </button>
+                    <button class="nv-row nv-link-row" id="btn-open-poster-card-style" type="button">
+                      <span class="nv-copy"><span class="nv-title">Poster Card Style</span><span class="nv-desc">Adjust poster card width and corner radius.</span></span>
+                      <span class="nv-chevron">›</span>
+                    </button>
+                    <button class="nv-row nv-link-row" id="btn-open-hover-preview" type="button">
+                      <span class="nv-copy"><span class="nv-title">Hover Preview</span><span class="nv-desc">Configure poster hover preview cards.</span></span>
+                      <span class="nv-chevron">›</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Details &amp; streams</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row"><span class="nv-copy"><span class="nv-title">Show addon icon on stream cards</span></span><span class="nuvio-switch"><input type="checkbox" id="set-show-addon-logo" /><span class="nuvio-switch-track"></span></span></label>
+                    <label class="nv-row"><span class="nv-copy"><span class="nv-title">Show quality/size badges on streams</span></span><span class="nuvio-switch"><input type="checkbox" id="set-show-size-badge" /><span class="nuvio-switch-track"></span></span></label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Details screen background</span></span>
+                      <select class="nv-value" id="set-detail-bg-mode">
+                        <option value="cinematic">Cinematic</option>
+                        <option value="normal">Normal</option>
+                        <option value="dominant">Dominant Color</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Streams screen background</span></span>
+                      <select class="nv-value" id="set-streams-bg-mode">
+                        <option value="cover">Movie/show artwork</option>
+                        <option value="default">Default dark background</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <div class="nv-group" id="detail-layout-group">
+                  <div class="nv-group-label">Details screen</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row nv-row-stack">
+                      <span class="nv-copy">
+                        <span class="nv-title">Episode cards</span>
+                        <span class="nv-desc">Choose how episodes appear on the details screen.</span>
+                      </span>
+                      <div class="episode-style-options" role="group" aria-label="Episode cards">
+                        <button type="button" data-episode-style="horizontal"><i aria-hidden="true"></i><strong>Horizontal</strong><small>Horizontal cards with backdrop art</small></button>
+                        <button type="button" data-episode-style="list"><i aria-hidden="true"></i><strong>List</strong><small>Stacked cards focused on details</small></button>
+                      </div>
+                    </div>
+                    <label class="nv-row"><span class="nv-copy"><span class="nv-title">Blur unwatched episodes</span></span><span class="nuvio-switch"><input type="checkbox" id="set-blur-episodes" /><span class="nuvio-switch-track"></span></span></label>
+                  </div>
+                  <div class="detail-sections-heading">
+                    <span class="nv-group-label">Sections</span>
+                    <button class="btn-ghost" id="btn-detail-sections-reset" type="button">Reset to default</button>
+                  </div>
+                  <div class="nv-sheet" id="detail-sections-list"></div>
+                  <span class="status-text" id="detail-sections-status" role="status"></span>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-home-layout">
+                <div class="nv-screen-title nv-title-with-back">
+                  <button class="circle-back-btn" id="btn-home-layout-back" title="Back" type="button">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                  </button>
+                  <h2>Home layout</h2>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Hero</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row"><span class="nv-copy"><span class="nv-title">Show hero section</span><span class="nv-desc">Turn off to start directly on catalog rows.</span></span><span class="nuvio-switch"><input type="checkbox" id="set-show-hero" /><span class="nuvio-switch-track"></span></span></label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Hero catalog</span><span class="nv-desc">Which catalog supplies the banner highlights.</span></span>
+                      <select class="nv-value" id="set-home-hero-source"></select>
+                    </label>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Home rows</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row nv-row-stack">
+                      <span class="nv-copy">
+                        <span class="nv-title">Order and visibility</span>
+                        <span class="nv-desc">Move with arrows and toggle visibility with the eye. Home shows up to 18 rows; keep "For You" first for top placement.</span>
+                      </span>
+                      <div class="nv-order-list" id="home-sections-list"></div>
+                      <div class="nv-form-row">
+                        <button class="btn-ghost" id="btn-home-sections-reset" type="button">Restore default</button>
+                        <span class="status-text" id="home-sections-status" role="status"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-continue-watching">
+                <div class="nv-screen-title nv-title-with-back">
+                  <button class="circle-back-btn" id="btn-continue-watching-back" title="Back" type="button">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                  </button>
+                  <h2>Continue watching</h2>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Continue Watching Row</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Card style</span><span class="nv-desc">How in-progress items appear on Home.</span></span>
+                      <div class="cw-style-options" role="group" aria-label="Card style">
+                        <button type="button" class="cw-style-option" data-cw-style="card" aria-pressed="false">
+                          <span class="cw-style-preview cw-style-preview-card" aria-hidden="true">
+                            <span class="cw-style-preview-title"></span>
+                            <span class="cw-style-preview-sub"></span>
+                            <span class="cw-style-preview-bar"></span>
+                          </span>
+                          <span class="cw-style-name">Card</span>
+                          <span class="cw-style-note">16:9 · title and progress over artwork.</span>
+                        </button>
+                        <button type="button" class="cw-style-option" data-cw-style="wide" aria-pressed="false">
+                          <span class="cw-style-preview cw-style-preview-wide" aria-hidden="true">
+                            <span class="cw-style-preview-title"></span>
+                            <span class="cw-style-preview-sub"></span>
+                            <span class="cw-style-preview-bar"></span>
+                          </span>
+                          <span class="cw-style-name">Large Card Horizontal</span>
+                          <span class="cw-style-note">Widescreen TV style, with season, episode, and progress.</span>
+                        </button>
+                        <button type="button" class="cw-style-option" data-cw-style="poster" aria-pressed="false">
+                          <span class="cw-style-preview cw-style-preview-poster" aria-hidden="true">
+                            <span class="cw-style-preview-title"></span>
+                            <span class="cw-style-preview-sub"></span>
+                            <span class="cw-style-preview-bar"></span>
+                          </span>
+                          <span class="cw-style-name">Poster Card</span>
+                          <span class="cw-style-note">2:3 · focus on poster artwork only.</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-poster-card">
+                <div class="nv-screen-title nv-title-with-back">
+                  <button class="circle-back-btn" id="btn-poster-card-back" title="Back" type="button">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                  </button>
+                  <h2>Poster Card Style</h2>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Home cards</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row nv-row-stack">
+                      <span class="nv-title">Live preview</span>
+                      <div class="poster-measurements">
+                        <div class="poster-img-wrap" id="poster-size-sample" aria-hidden="true"></div>
+                        <output id="poster-measures" aria-live="polite"></output>
+                      </div>
+                    </div>
+                    <div class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Card width</span><span class="nv-desc">Poster size in Home rows.</span></span>
+                      <div class="nv-segment" role="group" aria-label="Card width">
+                        <button type="button" data-poster-size="compact">Compact</button>
+                        <button type="button" data-poster-size="dense">Dense</button>
+                        <button type="button" data-poster-size="default">Default</button>
+                        <button type="button" data-poster-size="balanced">Balanced</button>
+                      </div>
+                    </div>
+                    <div class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Corner radius</span><span class="nv-desc">Poster corner rounding.</span></span>
+                      <div class="nv-segment" role="group" aria-label="Corner radius">
+                        <button type="button" data-poster-radius="square">Sharp</button>
+                        <button type="button" data-poster-radius="rounded">Rounded</button>
+                        <button type="button" data-poster-radius="pill">Extra rounded</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-hover-preview">
+                <div class="nv-screen-title nv-title-with-back">
+                  <button class="circle-back-btn" id="btn-hover-preview-back" title="Back" type="button">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                  </button>
+                  <h2>Hover Preview</h2>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Poster previews</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row"><span class="nv-copy"><span class="nv-title">Hover preview on posters</span><span class="nv-desc">Animated preview when hovering Home cards.</span></span><span class="nuvio-switch"><input type="checkbox" id="set-hover-preview" /><span class="nuvio-switch-track"></span></span></label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-addons">
+                <div class="nv-screen-title"><h2>Addons</h2></div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Overview</div>
+                  <div class="nv-sheet nv-stats" id="addons-overview-card">
+                    <div class="addons-stat"><strong id="addons-stat-total">0</strong><span>Addons</span></div>
+                    <div class="addons-stat-divider"></div>
+                    <div class="addons-stat"><strong id="addons-stat-active">0</strong><span>Active</span></div>
+                    <div class="addons-stat-divider"></div>
+                    <div class="addons-stat"><strong id="addons-stat-catalogs">0</strong><span>Catalogs</span></div>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Add addon</div>
+                  <div class="nv-sheet nv-form">
+                    <div class="nv-form-row">
+                      <input type="text" id="addon-url-input" class="nv-input" placeholder="https://example.com/manifest.json" />
+                      <button class="btn-accent" id="btn-add-addon">Install</button>
+                    </div>
+                    <div class="status-text" id="addon-status" style="margin-top:0;"></div>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Installed</div>
+                  <div class="nv-sheet" id="addons-list"></div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-plugins">
+                <div class="nv-screen-title"><h2>Plugins</h2></div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Overview</div>
+                  <div class="nv-sheet nv-stats">
+                    <div class="addons-stat"><strong id="plugins-stat-repos">0</strong><span>Repositories</span></div>
+                    <div class="addons-stat-divider"></div>
+                    <div class="addons-stat"><strong id="plugins-stat-scrapers">0</strong><span>Scrapers</span></div>
+                    <div class="addons-stat-divider"></div>
+                    <div class="addons-stat"><strong id="plugins-stat-enabled">0</strong><span>Active</span></div>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Plugins</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Enable plugins</span><span class="nv-desc">Enables JavaScript repositories and scrapers.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="toggle-plugins-enabled" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <div class="nv-form">
+                      <div class="nv-form-row">
+                        <input type="text" id="plugin-repo-url-input" class="nv-input" placeholder="https://.../manifest.json" />
+                        <button class="btn-accent" id="btn-add-plugin-repo">Add repo</button>
+                      </div>
+                      <div class="status-text" id="plugin-repo-status"></div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Installed repositories</div>
+                  <div class="nv-sheet" id="plugin-repos-list"></div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Scrapers</div>
+                  <div class="nv-sheet" id="plugin-scrapers-list"></div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-playback">
+                <div class="nv-screen-title"><h2>Media</h2></div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Automatic subtitle sync</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">Automatic subtitle sync</span>
+                        <span class="nv-desc">Sync addon subtitles to the video subtitle timing.</span>
+                      </span>
+                      <span class="nuvio-switch"><input type="checkbox" data-playback="subtitle_sync" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">Auto-sync search: Deep</span>
+                        <span class="nv-desc">Keeps comparing other subtitles and embedded tracks for a more accurate match before syncing. Only reliable matches are applied.</span>
+                      </span>
+                      <span class="nuvio-switch"><input type="checkbox" data-playback="thorough_sync" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Video enhancements</div>
+                  <div class="nv-sheet">
+                    <p class="nv-note">Video enhancements may increase CPU and GPU usage. Higher quality modes work best on capable hardware. If playback stutters, try a lighter mode or disable enhancements.</p>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">GPU for playback</span><span class="nv-desc">Choose which graphics card the player uses.</span></span>
+                      <select class="nv-value" id="set-gpu-adapter"><option value="">Automatic</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Anime upscaler</span><span class="nv-desc">Anime only</span></span>
+                      <select class="nv-value" data-playback="upscale"><option value="off">Disabled</option><option value="anime">Anime only</option><option value="always">All videos</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Upscale mode</span><span class="nv-desc">Smooth & crisp</span></span>
+                      <select class="nv-value" data-playback="upscale_mode"><option value="light">Light</option><option value="soft">Smooth & crisp</option><option value="sharp">Sharp</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Motion interpolation (SVP)</span><span class="nv-desc">Requires running SVP Manager and mpv with VapourSynth.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-playback="svp" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Use custom mpv configuration</span><span class="nv-desc">Applies your saved configuration when the player opens.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-playback="custom_enabled" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Custom mpv configuration</span><span class="nv-desc">Define any mpv option such as shaders, filters, scaling, HDR, subtitles, and cache.</span></span>
+                      <textarea class="nv-input" data-playback="custom_config" rows="5" spellcheck="false" placeholder="scale=ewa_lanczos"></textarea>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Seek previews (Seekr.tv)</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Video seek previews</span><span class="nv-desc">Shows a thumbnail strip when scrubbing the timeline.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-connected-pref="seekr.enabled" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Seekr API Key</span><span class="nv-desc">Required to fetch thumbnails from Seekr.tv.</span></span>
+                      <input class="nv-input" type="password" autocomplete="off" placeholder="••••••••" data-connected-pref="seekr.key" />
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Show previews when dragging timeline</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-connected-pref="seekr.drag" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Show previews on hover</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-connected-pref="seekr.hover" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Show previews when seeking with keyboard</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-connected-pref="seekr.keyboard" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Thumbnail count</span><span class="nv-desc">Thumbnails shown in the preview strip.</span></span>
+                      <select class="nv-value" data-connected-pref="seekr.count"><option value="1">1</option><option value="3">3</option><option value="5">5</option><option value="7">7</option><option value="9">9</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Preview size</span></span>
+                      <select class="nv-value" data-connected-pref="seekr.size"><option value="75">Small (75%)</option><option value="100">Medium (100%)</option><option value="125">Large (125%)</option></select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Player</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Always open in external player</span><span class="nv-desc">Uses the system mpv instead of the built-in player.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-external-player" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Pause overlay ("You are watching")</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-pause-overlay" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Next episode card</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-next-ep" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Hold mouse/Space to speed up video</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-hold-speed" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Hold speed</span></span>
+                      <select class="nv-value" id="set-hold-speed-val"><option value="1.5">1.5x</option><option value="2">2.0x</option><option value="2.5">2.5x</option><option value="3">3.0x</option></select>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">External player path</span><span class="nv-desc">Leave empty to use built-in player.</span></span>
+                      <input class="nv-input" type="text" id="set-mpv-path" placeholder="Automatic (built-in player)" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Stream selection</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Reuse last link</span><span class="nv-desc">Automatically play your last working stream for this movie/episode while cached.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-reuse-last-stream" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Last link cache duration</span></span>
+                      <select class="nv-value" id="set-last-stream-cache">
+                        <option value="1">1 hour</option>
+                        <option value="6">6 hours</option>
+                        <option value="24">1 day</option>
+                        <option value="72">3 days</option>
+                        <option value="168">7 days</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Auto-select stream</span><span class="nv-desc">Play the first stream matching the regex pattern.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-auto-select-stream" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Regex pattern</span><span class="nv-desc">Applied to the name, title and description of each stream. Accepts the (?i) prefix to ignore case.</span></span>
+                      <textarea class="nv-input" id="set-stream-select-regex" rows="4" spellcheck="false" placeholder="(?i)(1080p|720p).*(Dublado|Dual)"></textarea>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Use the next source on failure</span><span class="nv-desc">If the source fails or does not start in time, it silently tries the next matching sources.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-fallback-next-source" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Sources to try on failure</span></span>
+                      <select class="nv-value" id="set-fallback-source-count">
+                        <option value="1">1</option>
+                        <option value="2">2</option>
+                        <option value="3">3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Time for a source to start</span><span class="nv-desc">If the video does not start within this time, the next source is tried.</span></span>
+                      <select class="nv-value" id="set-source-start-timeout">
+                        <option value="10">10s</option>
+                        <option value="15">15s</option>
+                        <option value="20">20s</option>
+                        <option value="30">30s</option>
+                        <option value="45">45s</option>
+                        <option value="60">60s</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Audio</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Preferred audio language</span><span class="nv-desc">First track chosen when the video has several.</span></span>
+                      <select class="nv-value nv-value-wide" id="set-pref-audio">
+                        <option value="">Default (automatic)</option>
+                        <option value="device">Device language</option>
+                        <option value="original">Original audio</option>
+                        <option value="pt-br">Portuguese (Brazil)</option>
+                        <option value="por">Portuguese</option>
+                        <option value="eng">English</option>
+                        <option value="spa">Spanish</option>
+                        <option value="fra">French</option>
+                        <option value="deu">German</option>
+                        <option value="ita">Italian</option>
+                        <option value="jpn">Japanese</option>
+                        <option value="kor">Korean</option>
+                        <option value="zho">Chinese</option>
+                        <option value="rus">Russian</option>
+                        <option value="hin">Hindi</option>
+                        <option value="ara">Arabic</option>
+                        <option value="tur">Turkish</option>
+                        <option value="pol">Polish</option>
+                        <option value="nld">Dutch</option>
+                        <option value="tha">Thai</option>
+                        <option value="ind">Indonesian</option>
+                        <option value="swe">Swedish</option>
+                        <option value="ukr">Ukrainian</option>
+                      </select>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Secondary audio language</span><span class="nv-desc">Used when the primary language is unavailable.</span></span>
+                      <select class="nv-value nv-value-wide" id="set-secondary-audio">
+                        <option value="">None</option>
+                        <option value="pt-br">Portuguese (Brazil)</option>
+                        <option value="por">Portuguese</option>
+                        <option value="eng">English</option>
+                        <option value="spa">Spanish</option>
+                        <option value="fra">French</option>
+                        <option value="deu">German</option>
+                        <option value="ita">Italian</option>
+                        <option value="jpn">Japanese</option>
+                        <option value="kor">Korean</option>
+                        <option value="zho">Chinese</option>
+                        <option value="rus">Russian</option>
+                        <option value="hin">Hindi</option>
+                        <option value="ara">Arabic</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Night mode (normalize volume)</span><span class="nv-desc">Balances loud explosions and quiet dialogue.</span></span>
+                      <select class="nv-value" id="set-night-mode">
+                        <option value="">Off</option>
+                        <option value="low">Low</option>
+                        <option value="medium">Medium</option>
+                        <option value="high">High</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Subtitles</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Preferred subtitle language</span><span class="nv-desc">Track chosen automatically when opening a video.</span></span>
+                      <select class="nv-value nv-value-wide" id="set-pref-sub">
+                        <option value="">Default (automatic)</option>
+                        <option value="none">None (disabled)</option>
+                        <option value="device">Device language</option>
+                        <option value="forced">Forced only</option>
+                        <option value="pt-br">Portuguese (Brazil)</option>
+                        <option value="por">Portuguese</option>
+                        <option value="eng">English</option>
+                        <option value="spa">Spanish</option>
+                        <option value="fra">French</option>
+                        <option value="deu">German</option>
+                        <option value="ita">Italian</option>
+                        <option value="jpn">Japanese</option>
+                        <option value="kor">Korean</option>
+                        <option value="zho">Chinese</option>
+                        <option value="rus">Russian</option>
+                        <option value="ara">Arabic</option>
+                      </select>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">Secondary subtitle language</span><span class="nv-desc">Used when the first option is unavailable.</span></span>
+                      <select class="nv-value nv-value-wide" id="set-secondary-sub">
+                        <option value="">None</option>
+                        <option value="pt-br">Portuguese (Brazil)</option>
+                        <option value="por">Portuguese</option>
+                        <option value="eng">English</option>
+                        <option value="spa">Spanish</option>
+                        <option value="fra">French</option>
+                        <option value="deu">German</option>
+                        <option value="ita">Italian</option>
+                        <option value="jpn">Japanese</option>
+                        <option value="kor">Korean</option>
+                        <option value="zho">Chinese</option>
+                        <option value="rus">Russian</option>
+                      </select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Auto-select subtitle</span><span class="nv-desc">Picks a matching track as soon as video opens.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-auto-sub" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Strip SDH cues</span><span class="nv-desc">Removes sound descriptions like [music] and (footsteps).</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-sub-sdh" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Skip intro &amp; segments</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Show "Skip intro / outro" button</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-skip-enabled" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Auto-skip intro</span><span class="nv-desc">Auto-Skip.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-autoskip-intro" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Auto-skip recap</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-autoskip-recap" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Auto-skip outro / credits</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-autoskip-outro" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Use AniSkip for anime</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-aniskip" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">IntroDB API URL</span><span class="nv-desc">Optional.</span></span>
+                      <input class="nv-input" type="text" id="set-introdb-url" placeholder="https://api.introdb.app" />
+                    </label>
+                    <label class="nv-row nv-row-stack">
+                      <span class="nv-copy"><span class="nv-title">IntroDB API Key</span><span class="nv-desc">Optional, used to submit segments.</span></span>
+                      <input class="nv-input" type="password" id="set-introdb-key" placeholder="Bearer API Key" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Default subtitle appearance</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Font size</span><span class="nv-desc">In sp.</span></span>
+                      <input class="nv-value-input" type="number" id="set-sub-size" min="8" max="42" />
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Bold</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-sub-bold" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Outline</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-sub-outline" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Drop shadow</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" id="set-sub-shadow" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-actions">
+                  <button class="btn-accent" id="btn-save-settings">Save playback settings</button>
+                  <span class="status-text" id="settings-status"></span>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-connected">
+                <div class="nv-screen-title"><h2>Integrations</h2></div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Integrations</div>
+                  <div class="nv-sheet">
+                    <details class="nv-provider">
+                      <summary>
+                        <span class="service-icon"><img src="assets/rating_tmdb.png" alt="" /></span>
+                        <span class="nv-copy"><span class="nv-title">TMDB enrichment</span><span class="nv-desc">Metadata enrichment controls</span></span>
+                        <span class="nv-chevron">›</span>
+                      </summary>
+                      <div class="service-fields stack-gap">
+                        <label class="toggle-row"><span>Use TMDB metadata</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_enabled" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="field-col">TMDB API Key (also used by JS plugins)<input type="password" id="set-tmdb-key" placeholder="TMDB v3 API Key" /></label>
+                        <label class="toggle-row"><span>Metadata language</span><select data-service="tmdb_language"><option value="pt-BR">Portuguese (Brazil)</option><option value="en-US">English</option><option value="es-ES">Español</option></select></label>
+                        <label class="toggle-row"><span>Use title, overview, and release date</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_text" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Use poster and backdrop image</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_images" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Movie collections</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_collections" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Similar titles</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_similar" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Season posters</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_season_posters" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Episode info</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_episodes" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Networks</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_networks" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Production companies</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_productions" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Cast & crew</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_credits" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Trailers</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_trailers" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Genres, runtime, language, and status</span><span class="nuvio-switch"><input type="checkbox" data-service="tmdb_details" /><span class="nuvio-switch-track"></span></span></label>
+                      </div>
+                    </details>
+                    <details class="nv-provider">
+                      <summary>
+                        <span class="service-icon"><img src="assets/mdblist_logo.svg" alt="" /></span>
+                        <span class="nv-copy"><span class="nv-title">MDBList ratings</span><span class="nv-desc">External rating providers</span></span>
+                        <span class="nv-chevron">›</span>
+                      </summary>
+                      <div class="service-fields stack-gap">
+                        <label class="toggle-row"><span>Show external ratings on details</span><span class="nuvio-switch"><input type="checkbox" data-service="mdblist_enabled" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="toggle-row"><span>Also show ratings on Home hero</span><span class="nuvio-switch"><input type="checkbox" data-service="mdblist_hero" /><span class="nuvio-switch-track"></span></span></label>
+                        <label class="field-col">MDBList API Key<input type="password" data-service="mdblist_key" placeholder="Paste your key here" /></label>
+                        <div class="rating-providers-section">
+                          <div class="nv-group-label rating-providers-heading">EXTERNAL RATING PROVIDERS</div>
+                          <div id="rating-providers" class="rating-providers-sheet"></div>
+                        </div>
+                      </div>
+                    </details>
+                    <button class="nv-row nv-link-row" id="btn-open-connected-services" type="button">
+                      <span class="nv-copy"><span class="nv-title">Connected services</span><span class="nv-desc">Connect accounts for links and library access</span></span>
+                      <span class="nv-chevron">›</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="nv-actions">
+                  <span class="status-text" id="services-status" role="status"></span>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-cloud">
+                <div class="nv-screen-title nv-title-with-back">
+                  <button class="circle-back-btn" id="btn-cloud-back" title="Back" type="button">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                  </button>
+                  <h2>Connected services</h2>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Connected services</div>
+                  <div class="nv-sheet">
+                    <p class="nv-note">These integrations are experimental and may be changed or removed later.</p>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Cloud library</span><span class="nv-desc">Browse and play files already in your connected accounts.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-connected-pref="connected.library" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Resolve playable links</span><span class="nv-desc">Requests playable links from a connected service when needed. This may add the item to that service.</span></span>
+                      <span class="nuvio-switch"><input type="checkbox" data-connected-pref="connected.resolve" /><span class="nuvio-switch-track"></span></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Accounts</div>
+                  <div class="nv-sheet" id="connected-provider-cards"></div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-sheet">
+                    <details class="nv-details">
+                      <summary>Learn more</summary>
+                      <p class="nv-note">Enable cloud library and open Library → Cloud to play your videos. To resolve magnets, the player checks Torbox first and then Premiumize among connected accounts.</p>
+                    </details>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-simkl">
+                <div class="nv-screen-title"><h2>Tracking</h2></div>
+
+                <div class="nv-sheet simkl-hero tracker-card" id="tracker-simkl">
+                  <button class="tracker-head" type="button" data-tracker-toggle aria-expanded="false" aria-controls="tracker-simkl-body">
+                    <span class="tracker-identity">
+                      <span class="simkl-brand">SIMKL<sup>™</sup></span>
+                      <span class="tracker-state" id="simkl-account">Not connected</span>
+                    </span>
+                    <span class="tracker-chevron" aria-hidden="true"></span>
+                  </button>
+                  <div class="tracker-body" id="tracker-simkl-body">
+                  <p class="nv-desc">Connect Simkl to sync lists, watch history, playback progress, and scrobbles.</p>
+                  <label class="field-col" id="simkl-client-field">Simkl App Client ID<input id="simkl-client-id" autocomplete="off" placeholder="Client ID" /></label>
+                  <button class="btn-accent nv-wide-btn hidden" id="simkl-sync">↻ Sync now</button>
+                  <button class="btn-accent nv-wide-btn" id="simkl-connect">Connect to Simkl</button>
+                  <span id="simkl-status" class="status-text" role="status"></span>
+                  <div class="simkl-links">
+                    <button id="simkl-open">Open Simkl</button>
+                    <button class="hidden" id="simkl-disconnect">Disconnect</button>
+                    <details class="simkl-how">
+                      <summary>How sync works</summary>
+                      <p class="muted">Choose below which Simkl data to use on this profile. Library saves titles to your watchlist. Progress source reads watch history and sends built-in player activity to resume across devices.</p>
+                    </details>
+                  </div>
+                  </div>
+                </div>
+
+                <div class="nv-sheet mdblist-hero tracker-card" id="tracker-mdblist">
+                  <button class="tracker-head" type="button" data-tracker-toggle aria-expanded="false" aria-controls="tracker-mdblist-body">
+                    <span class="tracker-identity">
+                      <span class="tracker-title-row">
+                        <img src="assets/mdblist_logo.svg" alt="" class="mdblist-hero-icon" />
+                        <span class="tracker-name">MDBList</span>
+                      </span>
+                      <span class="tracker-state" id="mdblist-account">Not connected</span>
+                    </span>
+                    <span class="tracker-chevron" aria-hidden="true"></span>
+                  </button>
+                  <div class="tracker-body" id="tracker-mdblist-body">
+                  <p class="nv-desc">Sync watch history and playback progress across devices</p>
+                  <div class="mdblist-connect-box hidden" id="mdblist-connect-box">
+                    <label class="field-col">MDBList API Key
+                      <div class="mdblist-key-row">
+                        <input id="mdblist-card-key" type="password" autocomplete="off" placeholder="Paste your MDBList API key" />
+                        <button type="button" class="btn-subtle" id="btn-mdblist-save-key">Save</button>
+                      </div>
+                    </label>
+                  </div>
+                  <button class="btn-accent nv-wide-btn mdblist-connect-btn hidden" id="btn-mdblist-sync">↻ Sync MDBList now</button>
+                  <button class="btn-accent nv-wide-btn mdblist-connect-btn" id="btn-mdblist-connect">Connect MDBList</button>
+                  <span id="mdblist-card-status" class="status-text" role="status"></span>
+                  <div class="simkl-links">
+                    <button id="btn-mdblist-open">Open MDBList</button>
+                    <button class="hidden" id="btn-mdblist-disconnect">Disconnect</button>
+                  </div>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Sources</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Library source</span><span class="nv-desc">Choose which library to save and view your collection (Nuvio, Simkl, or MDBList)</span></span>
+                      <select class="nv-value" id="library-source-select" data-simkl-source="library"><option value="default">Nuvio</option><option value="simkl">Simkl</option><option value="mdblist">MDBList</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Playback progress</span><span class="nv-desc">Choose which progress source controls resume and continue watching (Nuvio, Simkl, or MDBList)</span></span>
+                      <select class="nv-value" id="progress-source-select" data-simkl-source="progress"><option value="default">Nuvio</option><option value="simkl">Simkl</option><option value="mdblist">MDBList</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Similar titles source</span><span class="nv-desc">Choose where detail page recommendations come from</span></span>
+                      <select class="nv-value" data-simkl-source="similar"><option value="default">TMDB</option><option value="simkl">Simkl</option></select>
+                    </label>
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Personal ratings</span><span class="nv-desc">Where your ratings are saved and displayed</span></span>
+                      <select class="nv-value" data-simkl-source="ratings"><option value="default">Disabled</option><option value="simkl">Simkl</option></select>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Simkl features</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy"><span class="nv-title">Anime ID preference</span><span class="nv-desc">Choose which external ID is used as the primary anime identifier.</span></span>
+                      <select class="nv-value" data-simkl-source="anime"><option value="tvdb">Prefer TVDB</option><option value="imdb">Prefer IMDb</option><option value="mal">Prefer MyAnimeList</option><option value="kitsu">Prefer Kitsu</option></select>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-collections">
+                <div class="nv-screen-title nv-title-with-back">
+                  <button class="circle-back-btn" id="btn-collections-back" title="Back" type="button">
+                    <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+                  </button>
+                  <h2>Collections</h2>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Editor and sync</div>
+                  <div class="nv-sheet nv-form">
+                    <p class="nv-desc">Create or import custom catalog folders shown on Home. When signed in, collections sync to your Nuvio profile cloud (with local fallback offline).</p>
+                    <textarea id="collections-json" class="nv-input" rows="12" spellcheck="false" placeholder='[{"title":"Streaming","folders":[{"title":"Netflix","coverImageUrl":"https://...","focusGifUrl":"https://..."}]}]'></textarea>
+                    <div class="nv-form-row">
+                      <button class="btn-accent" id="btn-save-collections-json">Save and sync</button>
+                      <button class="btn-ghost" id="btn-load-account-to-editor">Edit account ones</button>
+                      <button class="btn-ghost" id="btn-reload-account-collections">Reload from account</button>
+                      <button class="btn-danger" id="btn-clear-local-collections">Clear local</button>
+                      <span class="status-text" id="collections-settings-status" role="status"></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Synced to Nuvio account</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row">
+                      <span class="nv-copy"><span class="nv-title" id="collections-account-count">Loading…</span><span class="nv-desc">Collections synced from your Nuvio account + local collections displayed on Home.</span></span>
+                    </div>
+                    <div id="collections-account-list"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-section" id="sec-backup"><h2>Backup &amp; Import</h2>
+                <div class="live-controls"><button class="btn-secondary" id="backup-save">Download Backup</button>
+                <button class="btn-secondary" id="backup-open">Import Backup File</button><input type="file" id="backup-file" hidden accept=".json,application/json">
+                <button class="btn-secondary" id="backup-copy">Copy Backup</button><button class="btn-secondary" id="backup-paste">Paste Backup JSON</button></div>
+                <div id="backup-editor" hidden><textarea id="backup-json" aria-label="Backup JSON" rows="8"></textarea>
+                <button class="btn-secondary" id="backup-apply">Import</button><button class="btn-secondary" id="backup-close">Close</button></div>
+                <p id="backup-status" role="status"></p></div>
+              <div class="settings-section" id="sec-system">
+                <div class="nv-screen-title"><h2>Network &amp; System</h2></div>
+                <div class="nv-group">
+                  <div class="nv-group-label">Application</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">Version</span>
+                        <span class="nv-desc">Nuvio Rust — matching NuvioMobile version numbering (name + build).</span>
+                      </span>
+                      <strong class="nv-value nv-strong" id="set-app-version">—</strong>
+                    </div>
+                  </div>
+                </div>
+                <div class="nv-group">
+                  <div class="nv-group-label">App DNS</div>
+                  <div class="nv-sheet">
+                    <label class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">DNS Server</span>
+                        <span class="nv-desc">Used for addons, catalogs, plugins, and metadata. Default: Cloudflare (1.1.1.1).</span>
+                      </span>
+                      <select class="nv-value" id="set-dns-provider">
+                        <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+                        <option value="google">Google (8.8.8.8)</option>
+                        <option value="quad9">Quad9 (9.9.9.9)</option>
+                        <option value="adguard">AdGuard DNS</option>
+                        <option value="custom">Custom</option>
+                        <option value="system">System (OS)</option>
+                      </select>
+                    </label>
+                    <div class="nv-row nv-row-stack" id="dns-custom-row" hidden>
+                      <label class="field-col">
+                        <span>Custom DNS (IP e.g. 1.1.1.1 or DoH URL https://...)</span>
+                        <input type="text" id="set-dns-custom" placeholder="https://cloudflare-dns.com/dns-query or 1.1.1.1" />
+                      </label>
+                      <div class="nv-form-row" style="margin-top:8px;">
+                        <button class="btn-accent" id="btn-save-dns" type="button">Save DNS</button>
+                        <span class="status-text" id="dns-status" role="status"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Diagnostics</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">Runtime metrics</span>
+                        <span class="nv-desc">Measures app/WebKit CPU & memory and player state (VO, upscale). Samples every 30s.</span>
+                      </span>
+                      <button class="btn-ghost nv-mini-btn" id="btn-runtime-metrics" type="button">Measure now</button>
+                    </div>
+                    <pre id="runtime-metrics" class="runtime-metrics" hidden></pre>
+                  </div>
+                </div>
+
+                <div class="nv-group">
+                  <div class="nv-group-label">Updates</div>
+                  <div class="nv-sheet">
+                    <div class="nv-row">
+                      <span class="nv-copy">
+                        <span class="nv-title">App version</span>
+                        <span class="nv-desc" id="app-update-status">Check for a new version on GitHub Releases.</span>
+                      </span>
+                      <button class="btn-ghost nv-mini-btn" id="btn-check-updates" type="button">Check for updates</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- GROUP SESSION: JOIN BY CODE -->
+  <div id="view-party" class="view">
+    <div class="party-page">
+      <div class="party-page-head">
+        <button class="circle-back-btn" id="btn-party-page-back" title="Back" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+        </button>
+        <h1>Group session</h1>
+      </div>
+      <div class="party-page-body">
+        <div class="party-page-avatars" aria-hidden="true">
+          <span class="party-page-avatar filled" id="party-page-avatar-self">N</span>
+          <span class="party-page-avatar dashed">+</span>
+          <span class="party-page-avatar dashed">+</span>
+        </div>
+        <h2>Join a group session</h2>
+        <p class="party-page-sub">Enter the 6-character code your friend shared.</p>
+        <div class="party-code-boxes" id="party-code-boxes">
+          <input class="party-code-box" maxlength="1" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Character 1" />
+          <input class="party-code-box" maxlength="1" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Character 2" />
+          <input class="party-code-box" maxlength="1" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Character 3" />
+          <input class="party-code-box" maxlength="1" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Character 4" />
+          <input class="party-code-box" maxlength="1" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Character 5" />
+          <input class="party-code-box" maxlength="1" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Character 6" />
+        </div>
+        <button class="party-enter-btn" id="btn-party-page-enter" type="button" disabled>Sign in</button>
+        <p class="party-page-error" id="party-page-error" role="status"></p>
+        <p class="party-page-note">Group sessions are experimental and may not work as expected.</p>
+        <p class="party-page-hint">To host, start a session from the player.</p>
+        <div class="party-page-active nv-sheet" id="party-page-active" hidden>
+          <div class="nv-row nv-row-stack">
+            <span class="nv-copy"><span class="nv-title">Current room</span></span>
+            <span class="nv-desc" id="party-status">No active room.</span>
+          </div>
+          <div class="nv-row" id="party-code-row" hidden>
+            <span class="nv-copy"><span class="nv-title">Room code</span></span>
+            <span class="nv-title" id="party-code" style="letter-spacing:4px;font-size:20px;"></span>
+          </div>
+          <div class="nv-row nv-row-stack" id="party-members-row" hidden>
+            <span class="nv-copy"><span class="nv-title">Who is watching</span></span>
+            <span class="nv-desc" id="party-members"></span>
+          </div>
+          <div class="nv-row" id="party-active-row" hidden>
+            <span class="nv-copy"><span class="nv-title">Leave room</span></span>
+            <span style="display:flex;gap:8px;">
+              <button class="btn-ghost nv-mini-btn" id="btn-party-leave" type="button">Leave</button>
+              <button class="btn-ghost nv-mini-btn" id="btn-party-end" type="button">End</button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. EMBEDDED IN-APP PLAYER VIEW -->
+  <div id="view-player" class="view">
+    <div class="player-shell" id="player-shell">
+      <div class="player-topbar" id="player-topbar">
+        <div class="player-topbar-left">
+          <button class="circle-back-btn" id="btn-player-back" title="Close Player">
+            <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.41 7.41L14 6l-6 6l6 6l1.41-1.41L10.83 12z"/></svg>
+          </button>
+          <div>
+            <div class="player-title" id="player-title">Playing</div>
+            <div class="player-sub" id="player-sub"></div>
+          </div>
+        </div>
+        <div class="player-topbar-right">
+          <select id="player-audio-select" class="player-select" title="Audio Track"></select>
+          <select id="player-sub-select" class="player-select" title="Subtitles"></select>
+          <select id="player-speed-select" class="player-select" title="Speed">
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2.0x</option>
+          </select>
+          <button class="player-icon-btn" id="btn-player-pip" type="button" title="Mini player (PiP)" aria-label="Mini player (PiP)">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M19 11h-8v6h8v-6m4 8H1V4h22zm-2-3V6H3v10z"/></svg>
+          </button>
+          <button class="player-icon-btn" id="btn-player-settings" type="button" title="Player settings" aria-label="Player settings">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.12.21-.08.47.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6"/></svg>
+          </button>
+          <button class="btn-ghost" id="btn-player-fullscreen" title="Fullscreen">⛶</button>
+        </div>
+      </div>
+
+      <div class="player-video-stage" id="player-video-stage">
+        <div class="player-brightness-scrim" id="player-brightness-scrim" aria-hidden="true"></div>
+        <div class="player-stage-status" id="player-stage-status">Starting built-in player…</div>
+        <div class="player-subtitle-overlay" id="player-subtitle-overlay" aria-live="polite"></div>
+        <iframe id="webview-player-controls-frame" class="webview-player-controls-frame" title="Player controls" allow="autoplay" hidden></iframe>
+        <div class="player-mobile-seek-pulse left" id="player-mobile-seek-left" aria-hidden="true">« 10s</div>
+        <div class="player-mobile-seek-pulse right" id="player-mobile-seek-right" aria-hidden="true">10s »</div>
+        <div class="player-mobile-center-bar" id="player-mobile-center-bar" aria-hidden="true">
+          <button type="button" class="player-mobile-center-btn" id="btn-player-mobile-back10" aria-label="Rewind 10 seconds">
+            <svg viewBox="0 0 24 24" width="26" height="26"><path fill="currentColor" d="M11.99 5V1l-5 5 5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6h-2c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8m-1.1 11H10v-3.3L9 13v-.7l1.8-.6h.1zm3.4-1.3c0 .9-.5 1.4-1.3 1.4s-1.3-.5-1.3-1.4v-1.5c0-.9.5-1.4 1.3-1.4s1.3.5 1.3 1.4zm-.9-1.6c0-.5-.2-.7-.4-.7s-.4.2-.4.7v1.7c0 .5.2.7.4.7s.4-.2.4-.7z"/></svg>
+          </button>
+          <button type="button" class="player-mobile-center-btn primary" id="btn-player-mobile-playpause" aria-label="Play or pause">
+            <svg viewBox="0 0 24 24" width="32" height="32" id="ico-player-mobile-pp"><path fill="currentColor" d="M6 19h4V5H6zm8-14v14h4V5z"/></svg>
+          </button>
+          <button type="button" class="player-mobile-center-btn" id="btn-player-mobile-fwd10" aria-label="Forward 10 seconds">
+            <svg viewBox="0 0 24 24" width="26" height="26"><path fill="currentColor" d="M18 13c0 3.31-2.69 6-6 6s-6-2.69-6-6 2.69-6 6-6v4l5-5-5-5v4c-4.42 0-8 3.58-8 8s3.58 8 8 8 8-3.58 8-8zm-7.1 3H10v-3.3L9 13v-.7l1.8-.6h.1zm3.4-1.3c0 .9-.5 1.4-1.3 1.4s-1.3-.5-1.3-1.4v-1.5c0-.9.5-1.4 1.3-1.4s1.3.5 1.3 1.4zm-.9-1.6c0-.5-.2-.7-.4-.7s-.4.2-.4.7v1.7c0 .5.2.7.4.7s.4-.2.4-.7z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="player-bottombar" id="player-bottombar">
+        <div class="player-seek-row">
+          <span class="player-time" id="player-time-cur">00:00</span>
+          <input type="range" id="player-seek" min="0" max="100" step="0.5" value="0" class="player-range" />
+          <span class="player-time" id="player-time-dur">00:00</span>
+        </div>
+        <div class="player-controls-row">
+          <div class="row-gap">
+            <button class="btn-ghost" id="btn-player-back10">-10s</button>
+            <button class="btn-accent" id="btn-player-playpause">Pause</button>
+            <button class="btn-ghost" id="btn-player-fwd10">+10s</button>
+            <span class="muted" id="player-buffer-badge"></span>
+          </div>
+          <div class="row-gap" style="width: 200px;">
+            <span class="muted">Vol</span>
+            <input type="range" id="player-volume" min="0" max="150" value="100" class="player-range" />
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="mini-player-controls" id="mini-player-controls">
+      <button type="button" class="mini-player-btn" id="btn-mini-expand" aria-label="Expand player">⤢</button>
+      <button type="button" class="mini-player-btn" id="btn-mini-close" aria-label="Close player">×</button>
+    </div>
+
+    <div class="player-settings-sheet" id="player-settings-sheet" hidden>
+      <div class="player-settings-card" role="dialog" aria-modal="true" aria-label="Player settings">
+        <div class="player-settings-head">
+          <strong>Player settings</strong>
+          <button type="button" class="player-settings-close" id="btn-player-settings-close" aria-label="Close">×</button>
+        </div>
+        <label class="player-settings-row">
+          <span>Bold subtitles</span>
+          <span class="nuvio-switch"><input type="checkbox" id="player-sub-bold" /><span class="nuvio-switch-track"></span></span>
+        </label>
+        <div class="player-settings-row">
+          <span>Subtitle size</span>
+          <span class="player-settings-stepper">
+            <button type="button" id="btn-player-sub-smaller" aria-label="Decrease subtitle size">−</button>
+            <strong id="player-sub-size">20</strong>
+            <button type="button" id="btn-player-sub-bigger" aria-label="Increase subtitle size">+</button>
+          </span>
+        </div>
+        <div class="player-settings-row">
+          <span>Rotate screen</span>
+          <button type="button" class="btn-ghost nv-mini-btn" id="btn-player-rotate">Rotate</button>
+        </div>
+        <div class="player-settings-row">
+          <span>Mini player (PiP)</span>
+          <button type="button" class="btn-ghost nv-mini-btn" id="btn-player-pip-sheet">Open</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. GLOBAL OVERLAYS (HOVER PREVIEW, CONTEXT ZOOM MENU, MODALS, TOAST) -->
+  <div id="hover-preview-popup" class="hover-preview-popup hidden"></div>
+
+  <dialog id="episode-actions" aria-labelledby="episode-actions-title">
+    <h3 id="episode-actions-title"></h3>
+    <p></p>
+    <div class="episode-action-list"></div>
+  </dialog>
+
+  <div id="poster-context-overlay" class="context-zoom-backdrop hidden">
+    <div class="context-zoom-card" id="poster-context-card"></div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="plugin-settings-modal">
+    <div class="small-modal plugin-settings-modal">
+      <h3 id="plugin-settings-title">Provider settings</h3>
+      <div class="plugin-settings-body" id="plugin-settings-body"></div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button class="btn-ghost" id="btn-plugin-settings-cancel" type="button">Cancel</button>
+        <button class="btn-accent" id="btn-plugin-settings-save" type="button">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="nuvio-confirm-modal">
+    <div class="small-modal">
+      <h3 id="confirm-modal-title">Confirm</h3>
+      <p class="muted" id="confirm-modal-msg"></p>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button class="btn-ghost" id="btn-confirm-no">No</button>
+        <button class="btn-danger" id="btn-confirm-yes">Yes</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="custom-server-modal">
+    <div class="small-modal">
+      <h3>Custom Server</h3>
+      <p class="muted">Enter the URL of your self-hosted Nuvio instance</p>
+      <p class="muted">Only connect to a server you trust. Your sign-in details and synced data go to that server.</p>
+      <input type="url" id="custom-server-input" placeholder="https://nuvio.example.com" />
+      <div class="auth-error hidden" id="custom-server-error"></div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button class="btn-ghost" id="btn-custom-server-cancel">Cancel</button>
+        <button class="btn-accent" id="btn-custom-server-connect">Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="app-update-modal">
+    <div class="small-modal app-update-modal">
+      <h3 id="app-update-title">New update available</h3>
+      <span class="update-version-badge" id="app-update-version">v0.0.4 → v0.0.5</span>
+      <div class="update-notes-box hidden" id="app-update-notes"></div>
+      <div class="update-progress-wrap hidden" id="app-update-progress-wrap">
+        <div class="update-progress-track">
+          <div class="update-progress-fill" id="app-update-progress-fill"></div>
+        </div>
+        <span class="update-progress-label" id="app-update-progress-label">Preparing download…</span>
+      </div>
+      <div class="auth-error hidden" id="app-update-error"></div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button class="btn-ghost" id="btn-update-later" type="button">Later</button>
+        <button class="btn-ghost" id="btn-update-release" type="button">View on GitHub</button>
+        <button class="btn-accent" id="btn-update-install" type="button">Update now</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="mobile-filter-sheet" class="mobile-filter-sheet-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="mobile-filter-sheet">
+      <div class="mobile-filter-sheet-handle"></div>
+      <div class="mobile-filter-sheet-title" id="mobile-filter-sheet-title">Filter</div>
+      <div class="mobile-filter-sheet-options" id="mobile-filter-sheet-options"></div>
+    </div>
+  </div>
+
+  <div id="toast-host" class="toast-host"></div>
+
+  <script src="i18n.js"></script>
+  <script src="subtitle-sync.js"></script>
+  <script src="metadata.js"></script>
+  <script src="detail-layout.js"></script>
+  <script src="library-status.js"></script>
+  <script src="simkl.js"></script>
+  <script src="player-ui/seek-preview.js"></script>
+  <script src="connected.js"></script>
+  <script src="live-formats.js"></script>
+  <script src="app.js"></script>
+  <script src="live-tv.js"></script>
+  <script src="profile-backup.js"></script>
+  <script src="insights.js"></script>
+  <script src="collections.js"></script>
+</body>
+</html>
