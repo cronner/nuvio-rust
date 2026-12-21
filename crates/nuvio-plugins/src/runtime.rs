@@ -664,7 +664,7 @@ impl PluginRuntime {
             Ok(())
         })?;
 
-        drain_pending_jobs(&rt);
+        drain_pending_jobs(&ctx);
 
         loop {
             let (done, pending_fetches, pending_timers) = {
@@ -713,7 +713,7 @@ impl PluginRuntime {
                 }
                 Ok(())
             });
-            drain_pending_jobs(&rt);
+            drain_pending_jobs(&ctx);
         }
 
         Ok(host
@@ -724,13 +724,12 @@ impl PluginRuntime {
     }
 }
 
-fn drain_pending_jobs(rt: &Runtime) {
-    while rt.is_job_pending() {
-        match rt.execute_pending_job() {
-            Ok(true) => continue,
-            _ => break,
+fn drain_pending_jobs(ctx: &Context) {
+    ctx.with(|qctx| {
+        if let Err(err) = qctx.drain_jobs() {
+            tracing::debug!(error = %err, "plugin job failed");
         }
-    }
+    });
 }
 
 fn eval_qjs(ctx: &rquickjs::Ctx<'_>, code: &str) -> Result<()> {

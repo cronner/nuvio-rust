@@ -33,5 +33,5 @@ slint = { version = "=1.19.1", features = ["compat-1-2", "image-default-formats"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 souvlaki = "0.9"

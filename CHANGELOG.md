@@ -35,6 +35,15 @@ Første GitHub-release af den native klient.
   mpv genoptager korte afbrydelser automatisk.
 - Den byggede Windows-exe hedder nu `nuvio-rust.exe` (før `nuvio-desktop.exe`).
   CI og release-workflowet bruger det nye navn.
+- Alle direkte Rust-biblioteker er nu på nyeste version. Større spring:
+  tokio 1.55, rusqlite 0.44, redb 5.0.1, rquickjs 0.15, rfd 0.18, rand 0.10,
+  base64 0.23, sha2 0.11, hmac 0.13, pbkdf2 0.13, aes-gcm 0.11, aes 0.9 og
+  cbc/ecb 0.2; desuden bl.a. serde 1.0.230, serde_json 1.0.157 og url 2.5.9.
+  Kryptokoden bruger den nye RustCrypto-API, og plugin-runtime bruger
+  `Ctx::drain_jobs` i rquickjs 0.15.
+- Udviklings-DLL'en `libs/libmpv-2.dll` er opdateret til nyeste shinchiro-build
+  (2026-12-10, mpv v0.42.0 + 269 commits). Release-workflowet henter fortsat
+  nyeste build ved hver release.
 
 ### Rettet
 

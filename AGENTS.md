@@ -48,7 +48,8 @@ cargo build --release -p nuvio-desktop
   `ci.yml` builds without it (warning only).
 - `build.rs` also embeds `icons/icon.ico` with `rc.exe` from the Windows SDK
   (override with `RC_EXE`).
-- The release build prints many pre-existing warnings (about 235 at 0.1.12).
+- The release build prints many pre-existing warnings (about 234 at 0.1.12).
+  Do not add new ones in code you touch.
   Do not add new ones in files you touch. Compare the count before and after.
 - A release build takes about 1 minute when dependencies are cached.
 - Run the tests that cover your change (see below) and one build. Do not run
@@ -58,7 +59,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 53 unit tests, all pass at 0.1.12
+cargo test --release --workspace --lib     # 55 unit tests, all pass at 0.1.12
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 ```

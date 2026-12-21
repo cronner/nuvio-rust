@@ -1,10 +1,17 @@
 use crate::{Result, StorageError};
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Key, Nonce, aead::Aead};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, aead::Aead};
 use hmac::Hmac;
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+
+/// Converts a checked byte slice to a fixed-size key or IV array.
+fn fixed<const N: usize>(bytes: &[u8], name: &str) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| {
+        StorageError::InvalidArgument(format!("{name} must be {N} bytes, got {}", bytes.len()))
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DigestAlgorithm {
@@ -60,7 +67,7 @@ pub fn sha256_hex(value: &str) -> String {
 /// Equivalent to `pluginGetRandomValues`.
 pub fn get_random_values(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     buf
 }
 
@@ -104,19 +111,19 @@ pub fn hmac_sign(algorithm: DigestAlgorithm, key: &[u8], data: &[u8]) -> Result<
     use hmac::Mac;
     match algorithm {
         DigestAlgorithm::Sha256 => {
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+            let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
                 .map_err(|e| StorageError::Crypto(e.to_string()))?;
             mac.update(data);
             Ok(mac.finalize().into_bytes().to_vec())
         }
         DigestAlgorithm::Sha384 => {
-            let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(key)
+            let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(key)
                 .map_err(|e| StorageError::Crypto(e.to_string()))?;
             mac.update(data);
             Ok(mac.finalize().into_bytes().to_vec())
         }
         DigestAlgorithm::Sha512 => {
-            let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+            let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(key)
                 .map_err(|e| StorageError::Crypto(e.to_string()))?;
             mac.update(data);
             Ok(mac.finalize().into_bytes().to_vec())
@@ -133,18 +140,22 @@ pub fn aes_encrypt(mode: AesMode, key: &[u8], iv: &[u8], data: &[u8]) -> Result<
                     "AES-GCM requires a 12-byte nonce/IV".into(),
                 ));
             }
-            let nonce = Nonce::from_slice(iv);
+            let nonce = Nonce::try_from(iv).map_err(|_| {
+                StorageError::InvalidArgument("AES-GCM requires a 12-byte nonce/IV".into())
+            })?;
             match key.len() {
                 16 => {
-                    let cipher = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(key));
+                    let cipher = Aes128Gcm::new_from_slice(key)
+                        .map_err(|e| StorageError::Crypto(e.to_string()))?;
                     cipher
-                        .encrypt(nonce, data)
+                        .encrypt(&nonce, data)
                         .map_err(|e| StorageError::Crypto(e.to_string()))
                 }
                 32 => {
-                    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+                    let cipher = Aes256Gcm::new_from_slice(key)
+                        .map_err(|e| StorageError::Crypto(e.to_string()))?;
                     cipher
-                        .encrypt(nonce, data)
+                        .encrypt(&nonce, data)
                         .map_err(|e| StorageError::Crypto(e.to_string()))
                 }
                 len => Err(StorageError::InvalidArgument(format!(
@@ -159,30 +170,33 @@ pub fn aes_encrypt(mode: AesMode, key: &[u8], iv: &[u8], data: &[u8]) -> Result<
                 ));
             }
             match key.len() {
-                16 => Ok(cbc::Encryptor::<aes::Aes128>::new_from_slices(key, iv)
-                    .map_err(|e| StorageError::Crypto(e.to_string()))?
-                    .encrypt_padded_vec_mut::<Pkcs7>(data)),
-                24 => Ok(cbc::Encryptor::<aes::Aes192>::new_from_slices(key, iv)
-                    .map_err(|e| StorageError::Crypto(e.to_string()))?
-                    .encrypt_padded_vec_mut::<Pkcs7>(data)),
-                32 => Ok(cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|e| StorageError::Crypto(e.to_string()))?
-                    .encrypt_padded_vec_mut::<Pkcs7>(data)),
+                16 => Ok(cbc::Encryptor::<aes::Aes128>::new(
+                    &fixed::<16>(key, "AES-128 key")?.into(),
+                    &fixed::<16>(iv, "AES-CBC IV")?.into(),
+                )
+                .encrypt_padded_vec::<Pkcs7>(data)),
+                24 => Ok(cbc::Encryptor::<aes::Aes192>::new(
+                    &fixed::<24>(key, "AES-192 key")?.into(),
+                    &fixed::<16>(iv, "AES-CBC IV")?.into(),
+                )
+                .encrypt_padded_vec::<Pkcs7>(data)),
+                32 => Ok(cbc::Encryptor::<aes::Aes256>::new(
+                    &fixed::<32>(key, "AES-256 key")?.into(),
+                    &fixed::<16>(iv, "AES-CBC IV")?.into(),
+                )
+                .encrypt_padded_vec::<Pkcs7>(data)),
                 len => Err(StorageError::InvalidArgument(format!(
                     "Unsupported AES-CBC key length: {len} bytes"
                 ))),
             }
         }
         AesMode::Ecb => match key.len() {
-            16 => Ok(ecb::Encryptor::<aes::Aes128>::new_from_slice(key)
-                .map_err(|e| StorageError::Crypto(e.to_string()))?
-                .encrypt_padded_vec_mut::<Pkcs7>(data)),
-            24 => Ok(ecb::Encryptor::<aes::Aes192>::new_from_slice(key)
-                .map_err(|e| StorageError::Crypto(e.to_string()))?
-                .encrypt_padded_vec_mut::<Pkcs7>(data)),
-            32 => Ok(ecb::Encryptor::<aes::Aes256>::new_from_slice(key)
-                .map_err(|e| StorageError::Crypto(e.to_string()))?
-                .encrypt_padded_vec_mut::<Pkcs7>(data)),
+            16 => Ok(ecb::Encryptor::<aes::Aes128>::new(&fixed::<16>(key, "AES-128 key")?.into())
+                .encrypt_padded_vec::<Pkcs7>(data)),
+            24 => Ok(ecb::Encryptor::<aes::Aes192>::new(&fixed::<24>(key, "AES-192 key")?.into())
+                .encrypt_padded_vec::<Pkcs7>(data)),
+            32 => Ok(ecb::Encryptor::<aes::Aes256>::new(&fixed::<32>(key, "AES-256 key")?.into())
+                .encrypt_padded_vec::<Pkcs7>(data)),
             len => Err(StorageError::InvalidArgument(format!(
                 "Unsupported AES-ECB key length: {len} bytes"
             ))),
@@ -199,18 +213,22 @@ pub fn aes_decrypt(mode: AesMode, key: &[u8], iv: &[u8], data: &[u8]) -> Result<
                     "AES-GCM requires a 12-byte nonce/IV".into(),
                 ));
             }
-            let nonce = Nonce::from_slice(iv);
+            let nonce = Nonce::try_from(iv).map_err(|_| {
+                StorageError::InvalidArgument("AES-GCM requires a 12-byte nonce/IV".into())
+            })?;
             match key.len() {
                 16 => {
-                    let cipher = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(key));
+                    let cipher = Aes128Gcm::new_from_slice(key)
+                        .map_err(|e| StorageError::Crypto(e.to_string()))?;
                     cipher
-                        .decrypt(nonce, data)
+                        .decrypt(&nonce, data)
                         .map_err(|e| StorageError::Crypto(e.to_string()))
                 }
                 32 => {
-                    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+                    let cipher = Aes256Gcm::new_from_slice(key)
+                        .map_err(|e| StorageError::Crypto(e.to_string()))?;
                     cipher
-                        .decrypt(nonce, data)
+                        .decrypt(&nonce, data)
                         .map_err(|e| StorageError::Crypto(e.to_string()))
                 }
                 len => Err(StorageError::InvalidArgument(format!(
@@ -225,35 +243,38 @@ pub fn aes_decrypt(mode: AesMode, key: &[u8], iv: &[u8], data: &[u8]) -> Result<
                 ));
             }
             match key.len() {
-                16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
-                    .map_err(|e| StorageError::Crypto(e.to_string()))?
-                    .decrypt_padded_vec_mut::<Pkcs7>(data)
-                    .map_err(|e| StorageError::Crypto(e.to_string())),
-                24 => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv)
-                    .map_err(|e| StorageError::Crypto(e.to_string()))?
-                    .decrypt_padded_vec_mut::<Pkcs7>(data)
-                    .map_err(|e| StorageError::Crypto(e.to_string())),
-                32 => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|e| StorageError::Crypto(e.to_string()))?
-                    .decrypt_padded_vec_mut::<Pkcs7>(data)
-                    .map_err(|e| StorageError::Crypto(e.to_string())),
+                16 => cbc::Decryptor::<aes::Aes128>::new(
+                    &fixed::<16>(key, "AES-128 key")?.into(),
+                    &fixed::<16>(iv, "AES-CBC IV")?.into(),
+                )
+                .decrypt_padded_vec::<Pkcs7>(data)
+                .map_err(|e| StorageError::Crypto(e.to_string())),
+                24 => cbc::Decryptor::<aes::Aes192>::new(
+                    &fixed::<24>(key, "AES-192 key")?.into(),
+                    &fixed::<16>(iv, "AES-CBC IV")?.into(),
+                )
+                .decrypt_padded_vec::<Pkcs7>(data)
+                .map_err(|e| StorageError::Crypto(e.to_string())),
+                32 => cbc::Decryptor::<aes::Aes256>::new(
+                    &fixed::<32>(key, "AES-256 key")?.into(),
+                    &fixed::<16>(iv, "AES-CBC IV")?.into(),
+                )
+                .decrypt_padded_vec::<Pkcs7>(data)
+                .map_err(|e| StorageError::Crypto(e.to_string())),
                 len => Err(StorageError::InvalidArgument(format!(
                     "Unsupported AES-CBC key length: {len} bytes"
                 ))),
             }
         }
         AesMode::Ecb => match key.len() {
-            16 => ecb::Decryptor::<aes::Aes128>::new_from_slice(key)
-                .map_err(|e| StorageError::Crypto(e.to_string()))?
-                .decrypt_padded_vec_mut::<Pkcs7>(data)
+            16 => ecb::Decryptor::<aes::Aes128>::new(&fixed::<16>(key, "AES-128 key")?.into())
+                .decrypt_padded_vec::<Pkcs7>(data)
                 .map_err(|e| StorageError::Crypto(e.to_string())),
-            24 => ecb::Decryptor::<aes::Aes192>::new_from_slice(key)
-                .map_err(|e| StorageError::Crypto(e.to_string()))?
-                .decrypt_padded_vec_mut::<Pkcs7>(data)
+            24 => ecb::Decryptor::<aes::Aes192>::new(&fixed::<24>(key, "AES-192 key")?.into())
+                .decrypt_padded_vec::<Pkcs7>(data)
                 .map_err(|e| StorageError::Crypto(e.to_string())),
-            32 => ecb::Decryptor::<aes::Aes256>::new_from_slice(key)
-                .map_err(|e| StorageError::Crypto(e.to_string()))?
-                .decrypt_padded_vec_mut::<Pkcs7>(data)
+            32 => ecb::Decryptor::<aes::Aes256>::new(&fixed::<32>(key, "AES-256 key")?.into())
+                .decrypt_padded_vec::<Pkcs7>(data)
                 .map_err(|e| StorageError::Crypto(e.to_string())),
             len => Err(StorageError::InvalidArgument(format!(
                 "Unsupported AES-ECB key length: {len} bytes"
@@ -289,5 +310,37 @@ mod tests {
     fn pbkdf2_matches_expected_length() {
         let out = pbkdf2_derive(b"pass", b"salt", 1000, 256, DigestAlgorithm::Sha256).unwrap();
         assert_eq!(out.len(), 32);
+    }
+
+    #[test]
+    fn aes_ecb_matches_nist_vector_and_roundtrips() {
+        // NIST SP 800-38A, F.1.1 ECB-AES128 (first block).
+        let key = hex::decode("2b7e151628aed2a6abf7158809cf4f3c").unwrap();
+        let pt = hex::decode("6bc1bee22e409f96e93d7e117393172a").unwrap();
+        let ct = aes_encrypt(AesMode::Ecb, &key, &[], &pt).unwrap();
+        assert_eq!(
+            hex::encode(&ct[..16]),
+            "3ad77bb40d7a3660a89ecaf32466ef97"
+        );
+        // PKCS7 adds one full padding block to a 16-byte input.
+        assert_eq!(ct.len(), 32);
+        assert_eq!(aes_decrypt(AesMode::Ecb, &key, &[], &ct).unwrap(), pt);
+    }
+
+    #[test]
+    fn hmac_matches_rfc4231_and_pbkdf2_vector() {
+        // RFC 4231, test case 1 (HMAC-SHA-256).
+        let key = [0x0bu8; 20];
+        let mac = hmac_sign(DigestAlgorithm::Sha256, &key, b"Hi There").unwrap();
+        assert_eq!(
+            hex::encode(mac),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // PBKDF2-HMAC-SHA256, password "password", salt "salt", c=1, dkLen=32.
+        let dk = pbkdf2_derive(b"password", b"salt", 1, 256, DigestAlgorithm::Sha256).unwrap();
+        assert_eq!(
+            hex::encode(dk),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
     }
 }

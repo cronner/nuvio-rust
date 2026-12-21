@@ -39,7 +39,7 @@ use player::ViewportRect;
 use player::{EmbeddedPlayer, PlayerUiEventPayload, SubtitleStylePayload};
 use player_assets::{SubtitleCueItem, parse_subtitle_cues};
 use plugins_repo::{PluginsState, load_plugins_state, save_plugins_state};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use skip::{SkipChapter, SkipInterval, resolve_skip_intervals, submit_introdb_segment};
@@ -766,7 +766,7 @@ struct DeviceLinkSessionInfo {
 async fn start_device_link(state: State<'_, AppState>) -> Result<DeviceLinkSessionInfo, String> {
     let (client, server) = ensure_supabase_client(&state).await?;
     let mut nonce_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = nonce_bytes
         .iter()
         .map(|b| format!("{b:02x}"))
