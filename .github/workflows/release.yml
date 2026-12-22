@@ -14,6 +14,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Could not read workspace version from Cargo.toml" }
+          $ver = $line.Matches[0].Groups[1].Value
+          if ($env:TAG_NAME -ne "v$ver") { throw "Tag $($env:TAG_NAME) does not match Cargo.toml version $ver" }
+          Write-Host "Tag $($env:TAG_NAME) matches Cargo.toml version $ver"
+
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Could not read workspace version from Cargo.toml" }
+          $ver = $line.Matches[0].Groups[1].Value
+          $lines = Get-Content CHANGELOG.md
+          $heading = $lines | Select-String -SimpleMatch "## [$ver]" | Select-Object -First 1
+          if (-not $heading) { throw "CHANGELOG.md has no section for $ver" }
+          $rest = $lines[($heading.LineNumber - 1)..($lines.Length - 1)]
+          $next = $rest | Select-String -Pattern '^## \[' | Select-Object -Skip 1 -First 1
+          if ($next) { $section = $rest[0..($next.LineNumber - 2)] } else { $section = $rest }
+          $section | Out-File -FilePath release-notes.md -Encoding utf8
+          Write-Host "Wrote $($section.Count) lines of release notes for $ver"
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -86,7 +114,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: Nuvio-rust ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             ${{ steps.package.outputs.zip }}
             dist/Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64.exe

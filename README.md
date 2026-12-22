@@ -82,16 +82,19 @@ NUVIO_EMBED_LIBMPV_PATH=C:/sti/libmpv-2.dll cargo build --release -p nuvio-deskt
 
 ## Release
 
-GitHub Actions bygger og pakker automatisk en Windows-zip, når du pusher et
-tag der starter med `v` (for eksempel `v0.1.12`). Workflowet ligger i
-`.github/workflows/release.yml`.
+GitHub Actions bygger og pakker automatisk en Windows-zip og en exe, når du
+pusher et tag `v<version>`. Workflowet ligger i `.github/workflows/release.yml`.
+Det tjekker, at tagget passer til versionen i `Cargo.toml`, og bruger afsnittet
+for versionen i `CHANGELOG.md` som release-tekst.
 
-Ved manuel release:
+Sådan laver du en release:
 
 1. Ret versionsnummeret i `Cargo.toml` under `[workspace.package]`.
-2. Byg med `cargo build --release -p nuvio-desktop`.
-3. Pak `target/release/nuvio-rust.exe`, `README.md` og `LICENSE` i en zip.
-4. Opret et GitHub Release med tag `v<version>` og upload zip-filen.
+2. Skriv ændringerne i `CHANGELOG.md` under `## [<version>]`.
+3. Byg med `cargo build --release -p nuvio-desktop`, og kør de relevante tests.
+4. Commit og push til `main`.
+5. Opret og push tagget `v<version>`. Workflowet bygger og publicerer releasen
+   med `Nuvio-rust-<version>-windows-x64.exe` og `.zip`.
 
 ## Tastatur og mus
 

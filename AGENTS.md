@@ -48,7 +48,7 @@ cargo build --release -p nuvio-desktop
   `ci.yml` builds without it (warning only).
 - `build.rs` also embeds `icons/icon.ico` with `rc.exe` from the Windows SDK
   (override with `RC_EXE`).
-- The release build prints many pre-existing warnings (about 234 at 0.1.12).
+- The release build prints many pre-existing warnings (about 212 warning lines at 0.1.13).
   Do not add new ones in code you touch.
   Do not add new ones in files you touch. Compare the count before and after.
 - A release build takes about 1 minute when dependencies are cached.
@@ -59,7 +59,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 55 unit tests, all pass at 0.1.12
+cargo test --release --workspace --lib     # 68 unit tests at 0.1.13
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 ```
@@ -82,7 +82,7 @@ cargo test --release -p nuvio-desktop --lib player::player_tests
 | `Cargo.toml` / `Cargo.lock` | Workspace members, version, shared dependencies; lockfile is committed |
 | `rust-toolchain.toml` | Pinned MSVC toolchain |
 | `.github/workflows/ci.yml` | Release build on push/PR, uploads `nuvio-rust.exe` |
-| `.github/workflows/release.yml` | Tag `v*` release: fetches libmpv, builds, zips, creates GitHub Release |
+| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, creates GitHub Release with CHANGELOG notes |
 | `apps/nuvio-desktop/Cargo.toml` | App package; `[[bin]] name = "nuvio-rust"`, `[lib] name = "nuvio_desktop_lib"` |
 | `apps/nuvio-desktop/build.rs` | Embeds libmpv (gzip), compiles `ui-native/app.slint`, embeds the Windows icon |
 | `apps/nuvio-desktop/src/main.rs` | Entry point (`nuvio_desktop_lib::run()`) |
@@ -585,7 +585,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `dist/Nuvio-rust-<ver>-windows-x64.zip` (contains `nuvio-rust.exe`,
   `README.md`, `LICENSE`), copies the exe to
   `dist/Nuvio-rust-<ver>-windows-x64.exe`, and on a tag creates the GitHub
-  Release with both files.
+  Release with both files. On tags it first fails if `v<tag>` does not match
+  `[workspace.package] version` in `Cargo.toml` (a mismatch would make the
+  updater offer the same version again), and it builds the release body from
+  the matching `## [<version>]` section in `CHANGELOG.md` (the section is
+  required).
 - Manual release checklist:
   1. Bump the version in the root `Cargo.toml` under `[workspace.package]`
      (all crates inherit `version.workspace = true`).
