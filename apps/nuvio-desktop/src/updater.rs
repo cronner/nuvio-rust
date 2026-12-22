@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::AppHandle;
 
 const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/fenixflix1/Nuvio-Rust/releases/latest";
+    "https://api.github.com/repos/cronner/nuvio-rust/releases/latest";
 const MIN_BINARY_BYTES: u64 = 1_048_576;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -282,13 +282,29 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Upstream-repoet er fenixflix1/Nuvio-Rust. Dets releases er ikke vores app.
-/// Derfor er opdatering fra upstream slaaet fra, med mindre NUVIO_UPSTREAM_UPDATES=1 er sat.
-pub fn upstream_updates_enabled() -> bool {
-    matches!(
-        std::env::var("NUVIO_UPSTREAM_UPDATES").ok().as_deref(),
-        Some("1") | Some("true")
-    )
+fn updates_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Appen henter sine egne releases fra cronner/nuvio-rust.
+/// Sæt NUVIO_DISABLE_UPDATES=1 for at slaa tjek og installation fra.
+pub fn app_updates_enabled() -> bool {
+    updates_enabled_value(std::env::var("NUVIO_DISABLE_UPDATES").ok().as_deref())
+}
+
+fn release_url_value(value: Option<&str>) -> String {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GITHUB_LATEST_RELEASE_URL.to_string())
+}
+
+/// Lokal test/udvikling kan pege tjekket paa en anden release-API.
+fn latest_release_url() -> String {
+    release_url_value(std::env::var("NUVIO_UPDATE_API_URL").ok().as_deref())
 }
 
 fn no_update_info(current_version: String) -> AppUpdateInfo {
@@ -308,16 +324,21 @@ fn no_update_info(current_version: String) -> AppUpdateInfo {
 
 pub async fn check_for_updates() -> Result<AppUpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    if !upstream_updates_enabled() {
+    if !app_updates_enabled() {
         return Ok(no_update_info(current_version));
     }
     let client = build_http_client(12)?;
     let resp = client
-        .get(GITHUB_LATEST_RELEASE_URL)
+        .get(latest_release_url())
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("Failed to check for updates: {e}"))?
+        .map_err(|e| format!("Failed to check for updates: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // No release yet (for example a fresh repository).
+        return Ok(no_update_info(current_version));
+    }
+    let resp = resp
         .error_for_status()
         .map_err(|e| format!("GitHub Releases returned an error: {e}"))?;
 
@@ -629,10 +650,25 @@ pub async fn download_and_install_update(
 #[cfg(test)]
 mod tests {
     use super::{
-        GitHubAsset, MSI_MAGIC, cached_android_apk_matches, is_allowed_download_url,
-        is_newer_version, parse_semver, select_platform_asset, select_windows_asset,
+        GITHUB_LATEST_RELEASE_URL, GitHubAsset, MSI_MAGIC, cached_android_apk_matches,
+        is_allowed_download_url, is_newer_version, parse_semver, release_url_value,
+        select_platform_asset, select_windows_asset, updates_enabled_value,
         validate_downloaded_binary,
     };
+
+    #[test]
+    fn parses_opt_out_and_release_api_override() {
+        assert!(updates_enabled_value(None));
+        assert!(updates_enabled_value(Some("0")));
+        assert!(!updates_enabled_value(Some("1")));
+        assert!(!updates_enabled_value(Some(" TRUE ")));
+        assert_eq!(release_url_value(None), GITHUB_LATEST_RELEASE_URL);
+        assert_eq!(release_url_value(Some("   ")), GITHUB_LATEST_RELEASE_URL);
+        assert_eq!(
+            release_url_value(Some(" http://127.0.0.1:8799/releases/latest ")),
+            "http://127.0.0.1:8799/releases/latest"
+        );
+    }
 
     #[test]
     fn parses_and_compares_semver_tags() {
@@ -677,6 +713,30 @@ mod tests {
         assert_eq!(
             select_windows_asset(&assets, true).map(|a| a.name.as_str()),
             Some("NuvioDesktop-Rust-x64.msi")
+        );
+    }
+
+    #[test]
+    fn uses_own_release_repo_and_selects_its_windows_exe() {
+        assert!(GITHUB_LATEST_RELEASE_URL.contains("/repos/cronner/nuvio-rust/releases/latest"));
+        let assets = vec![
+            GitHubAsset {
+                name: "Nuvio-rust-0.1.13-windows-x64.zip".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v0.1.13/Nuvio-rust-0.1.13-windows-x64.zip".to_string(),
+                size: 50_000_000,
+            },
+            GitHubAsset {
+                name: "Nuvio-rust-0.1.13-windows-x64.exe".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v0.1.13/Nuvio-rust-0.1.13-windows-x64.exe".to_string(),
+                size: 87_000_000,
+            },
+        ];
+        let picked = select_windows_asset(&assets, false).expect("exe asset");
+        assert_eq!(picked.name, "Nuvio-rust-0.1.13-windows-x64.exe");
+        assert!(is_allowed_download_url(&picked.browser_download_url));
+        assert_eq!(
+            select_windows_asset(&assets, true).map(|a| a.name.as_str()),
+            Some("Nuvio-rust-0.1.13-windows-x64.exe")
         );
     }
 

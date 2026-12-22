@@ -135,6 +135,24 @@ pub struct SyncedWatchedItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncedWatchedDeltaEvent {
+    #[serde(default)]
+    pub event_id: i64,
+    #[serde(default)]
+    pub operation: String,
+    #[serde(default)]
+    pub content_id: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub title: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    #[serde(default)]
+    pub watched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncedPluginRow {
     pub url: String,
     #[serde(default)]
@@ -886,6 +904,31 @@ impl SupabaseClient {
                 "p_profile_id": profile_id,
                 "p_page": page,
                 "p_page_size": page_size,
+            }),
+        )
+        .await
+    }
+
+    pub async fn watched_delta_cursor(&self, profile_id: i32) -> Result<i64> {
+        self.rpc(
+            "sync_get_watched_items_delta_cursor",
+            &serde_json::json!({ "p_profile_id": profile_id }),
+        )
+        .await
+    }
+
+    pub async fn pull_watched_items_delta(
+        &self,
+        profile_id: i32,
+        since_event_id: i64,
+        limit: i32,
+    ) -> Result<Vec<SyncedWatchedDeltaEvent>> {
+        self.rpc(
+            "sync_pull_watched_items_delta",
+            &serde_json::json!({
+                "p_profile_id": profile_id,
+                "p_since_event_id": since_event_id,
+                "p_limit": limit,
             }),
         )
         .await

@@ -31,8 +31,8 @@ use nuvio_core::plugins::{
 use nuvio_core::storage::{AppPaths, CacheStore, KvStore};
 use nuvio_core::supabase::{
     DeviceLinkStart, NuvioProfile, OFFICIAL_NUVIO_SERVER_URL, ServerCapabilities, SupabaseClient,
-    SupabaseConfig, SupabaseSession, SyncedAddonRow, SyncedWatchedItem, WatchProgressSyncEntry,
-    discover_custom_nuvio_server, discover_nuvio_server,
+    SupabaseConfig, SupabaseSession, SyncedAddonRow, SyncedWatchedDeltaEvent, SyncedWatchedItem,
+    WatchProgressSyncEntry, discover_custom_nuvio_server, discover_nuvio_server,
 };
 #[cfg(not(target_os = "android"))]
 use player::ViewportRect;
@@ -55,6 +55,14 @@ use crate::bridge::app_handle;
 const HOME_CATALOG_FRESH_SECS: u64 = 900;
 const HOME_CATALOG_CACHE_TTL_SECS: u64 = 24 * 3600;
 const DISCOVER_PAGE_CACHE_TTL_SECS: u64 = 1800;
+const WATCHED_PULL_PAGE_SIZE: i32 = 900;
+const WATCHED_DELTA_PAGE_SIZE: i32 = 900;
+const WATCHED_SYNC_MAX_PAGES: usize = 100;
+const LIBRARY_PULL_PAGE_SIZE: i32 = 500;
+const LIBRARY_PULL_MAX_PAGES: usize = 50;
+/// Continue-watching cards kept for Home and the Continue page (official
+/// desktop HomeContinueWatchingMaxRecentProgressItems = 300).
+const CONTINUE_WATCHING_LIMIT: usize = 300;
 
 pub struct AppState {
     paths: AppPaths,
@@ -86,6 +94,46 @@ struct AuthStatusResponse {
     server: Option<ServerConfigState>,
     profiles: Vec<NuvioProfile>,
     active_profile_index: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WatchedSyncState {
+    #[serde(default)]
+    cursor: i64,
+    #[serde(default)]
+    initialized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WatchedPendingOp {
+    delete: bool,
+    content_id: String,
+    content_type: String,
+    #[serde(default)]
+    title: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+    #[serde(default)]
+    watched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LibraryPendingOp {
+    delete: bool,
+    content_id: String,
+    content_type: String,
+    #[serde(default)]
+    item: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProgressPendingOp {
+    delete: bool,
+    progress_key: String,
+    #[serde(default)]
+    entry: Option<WatchProgressSyncEntry>,
+    #[serde(default)]
+    at: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -895,47 +943,8 @@ async fn select_profile(
         let addons_res = client.pull_addons(effective_profile_id);
         let (rows_res, _) = tokio::join!(addons_res, plugins_res);
 
-        if let Ok(mut rows) = rows_res {
-            rows.sort_by_key(|r| r.sort_order);
-            let mut results: Vec<Option<StoredAddon>> = vec![None; rows.len()];
-            let mut missing: Vec<(usize, String, bool)> = Vec::new();
-
-            for (idx, row) in rows.iter().enumerate() {
-                let normalized_url = ensure_manifest_suffix(&row.url);
-                if let Some(manifest) = load_cached_manifest(&state.kv, &normalized_url) {
-                    results[idx] = Some(StoredAddon {
-                        manifest_url: normalized_url,
-                        manifest,
-                        enabled: row.enabled,
-                    });
-                } else {
-                    missing.push((idx, normalized_url, row.enabled));
-                }
-            }
-
-            if !missing.is_empty() {
-                let shared_http = state.addons_http.clone();
-                let mut handles = Vec::with_capacity(missing.len());
-                for (idx, url, enabled) in missing {
-                    let http = shared_http.clone();
-                    handles.push(tokio::spawn(async move {
-                        let fetched = http.fetch_manifest(&url).await.ok();
-                        (idx, url, enabled, fetched)
-                    }));
-                }
-                for h in handles {
-                    if let Ok((idx, url, enabled, Some(manifest))) = h.await {
-                        save_cached_manifest(&state.kv, &url, &manifest);
-                        results[idx] = Some(StoredAddon {
-                            manifest_url: url,
-                            manifest,
-                            enabled,
-                        });
-                    }
-                }
-            }
-
-            let synced: Vec<StoredAddon> = results.into_iter().flatten().collect();
+        if let Ok(rows) = rows_res {
+            let (synced, _) = resolve_cloud_addons(&state, rows).await;
             if !synced.is_empty() {
                 save_addons_inner(&state.kv, &synced)?;
                 return Ok(synced);
@@ -959,9 +968,77 @@ async fn pull_account_library(state: State<'_, AppState>) -> Result<Vec<Value>, 
         current_supabase(&state),
         load_session_inner(&state.kv),
     ) {
+        let uid = sync_account_id(&session);
         client.import_session(session);
-        if let Ok(items) = client.pull_library(active_profile_index, 150, 0).await {
+        let pending = flush_library_pending(&client, &state.kv, active_profile_index, &uid).await;
+        let mut items = Vec::new();
+        let mut ok = true;
+        let mut complete = false;
+        let mut offset = 0i32;
+        for _ in 0..LIBRARY_PULL_MAX_PAGES {
+            match client
+                .pull_library(active_profile_index, LIBRARY_PULL_PAGE_SIZE, offset)
+                .await
+            {
+                Ok(mut rows) => {
+                    let full_page = rows.len() >= LIBRARY_PULL_PAGE_SIZE as usize;
+                    items.append(&mut rows);
+                    if !full_page {
+                        complete = true;
+                        break;
+                    }
+                    offset += LIBRARY_PULL_PAGE_SIZE;
+                }
+                Err(err) => {
+                    tracing::warn!("Library sync failed: {err}");
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !complete {
+            tracing::warn!("Library sync incomplete: page limit reached");
+        }
+        if ok && complete {
+            let flag = "library_initialized";
+            let initialized = sync_flag_get(&state.kv, &uid, active_profile_index, flag);
+            if items.is_empty() && !initialized {
+                let local = load_local_library_inner(&state.kv);
+                if !local.is_empty() {
+                    let payloads: Vec<Value> = local
+                        .iter()
+                        .map(library_sync_payload)
+                        .collect();
+                    match client
+                        .push_library_items(active_profile_index, &payloads)
+                        .await
+                    {
+                        Ok(()) => {
+                            sync_flag_set(
+                                &state.kv,
+                                &uid,
+                                active_profile_index,
+                                flag,
+                                true,
+                            );
+                            return Ok(local);
+                        }
+                        Err(err) => {
+                            tracing::warn!("Library migration failed: {err}");
+                            return Ok(local);
+                        }
+                    }
+                }
+            }
+            apply_library_pending_overlay(&mut items, &pending);
             let _ = save_local_library_inner(&state.kv, &items);
+            sync_flag_set(
+                &state.kv,
+                &uid,
+                active_profile_index,
+                flag,
+                true,
+            );
             return Ok(items);
         }
     }
@@ -1269,6 +1346,246 @@ async fn start_home_catalogs(
     })
 }
 
+/// Numeric id part of a `tmdb:<id>` content id.
+fn tmdb_numeric_id(content_id: &str) -> Option<&str> {
+    let rest = content_id.strip_prefix("tmdb:")?;
+    let id = rest.split(':').next().unwrap_or(rest);
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// User-Agent for the Wikidata lookups. Wikimedia throttles clients without
+/// contact information, so the project URL is part of it.
+const WIKI_UA: &str =
+    "NuvioDesktop-Rust/0.1.0 (+https://github.com/cronner/nuvio-rust)";
+/// Cache marker for a failed lookup; keeps retries 15 minutes apart.
+const TMDB_LOOKUP_MISS: &str = "-";
+
+/// One lookup at a time keeps the public Wikidata endpoints happy.
+fn tmdb_lookup_gate() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+/// Reads the IMDb binding out of a SPARQL JSON result.
+fn imdb_from_sparql(val: &Value) -> Option<String> {
+    let imdb = val
+        .get("results")?
+        .get("bindings")?
+        .as_array()?
+        .first()?
+        .get("imdb")?
+        .get("value")?
+        .as_str()?
+        .trim()
+        .to_string();
+    imdb.starts_with("tt").then_some(imdb)
+}
+
+/// Looks up the IMDb id for a TMDB id in Wikidata: P4983 is the TMDB series
+/// id, P4947 the TMDB movie id and P345 the IMDb id. No API key is needed.
+/// WDQS is asked first; the QLever mirror is the fallback when WDQS fails or
+/// throttles (HTTP 429).
+async fn wikidata_imdb_for_tmdb(tmdb: &str, media_type: &str) -> Option<String> {
+    let prop = if media_type == "movie" { "P4947" } else { "P4983" };
+    let query = format!(
+        "PREFIX wdt: <http://www.wikidata.org/prop/direct/> \
+         SELECT ?imdb WHERE {{ ?item wdt:{prop} \"{tmdb}\"; wdt:P345 ?imdb }} LIMIT 1"
+    );
+    let http = nuvio_core::integrations::shared_http_client().ok()?;
+    let endpoints = [
+        "https://query.wikidata.org/sparql",
+        "https://qlever.cs.uni-freiburg.de/api/wikidata",
+    ];
+    for url in endpoints {
+        let resp = http
+            .get(url)
+            .query(&[("query", query.as_str())])
+            .header(reqwest::header::USER_AGENT, WIKI_UA)
+            .header(reqwest::header::ACCEPT, "application/sparql-results+json")
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await;
+        let Ok(resp) = resp else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(val) = resp.json::<Value>().await
+            && let Some(imdb) = imdb_from_sparql(&val)
+        {
+            return Some(imdb);
+        }
+    }
+    None
+}
+
+/// Finds the IMDb id for a TMDB id: the TMDB API first when a key is set,
+/// else the Wikidata mapping. Results are cached for a week; failed lookups
+/// for 15 minutes so a refresh does not hammer the endpoints.
+async fn resolve_tmdb_imdb(
+    tmdb: &str,
+    media_type: &str,
+    api_key: &str,
+    cache: &CacheStore,
+) -> Option<String> {
+    let kind = if media_type == "movie" { "movie" } else { "tv" };
+    let key = format!("tmdb_imdb_v2:{kind}:{tmdb}");
+    if let Ok(Some(raw)) = cache.get(&key) {
+        match String::from_utf8(raw) {
+            Ok(id) if id.starts_with("tt") => return Some(id),
+            Ok(id) if id == TMDB_LOOKUP_MISS => return None,
+            _ => {}
+        }
+    }
+    let _permit = tmdb_lookup_gate().acquire().await.ok()?;
+    let mut imdb = None;
+    if !api_key.trim().is_empty()
+        && let Ok(client) =
+            nuvio_core::integrations::tmdb::TmdbClient::new(api_key, "en-US")
+        && let Ok(val) = client
+            .get(&format!("{kind}/{tmdb}/external_ids"), &[])
+            .await
+    {
+        imdb = val
+            .get("imdb_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("tt"))
+            .map(str::to_string);
+    }
+    if imdb.is_none() {
+        imdb = wikidata_imdb_for_tmdb(tmdb, media_type).await;
+    }
+    if let Some(imdb) = &imdb {
+        let _ = cache.set(&key, imdb.as_bytes(), Some(7 * 24 * 3600));
+    } else {
+        let _ = cache.set(&key, TMDB_LOOKUP_MISS.as_bytes(), Some(15 * 60));
+    }
+    imdb
+}
+
+/// First enabled addon `/meta` object with a name for this id, or None.
+async fn fetch_meta_from_addons(
+    http: &AddonClient,
+    addons: &[AddonManifest],
+    media_type: &str,
+    id: &str,
+) -> Option<Value> {
+    for manifest in addons
+        .iter()
+        .filter(|m| m.supports_resource("meta", media_type, id))
+    {
+        if let Ok(meta) = http.fetch_meta(manifest, media_type, id).await
+            && let Some(name) = meta.get("name").and_then(|v| v.as_str())
+            && !name.trim().is_empty()
+        {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+/// True when the image URL answers with a success status (follows redirects).
+async fn image_url_ok(url: &str) -> bool {
+    let Ok(http) = nuvio_core::integrations::shared_http_client() else {
+        return false;
+    };
+    let resp = http
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await;
+    resp.is_ok_and(|r| r.status().is_success())
+}
+
+/// Copies title, artwork, and episode info from an addon `/meta` object to a
+/// Continue Watching card. With `verify_still`, an episode still URL that
+/// does not load is skipped.
+async fn apply_cw_meta(
+    card: &mut ContinueWatchingCard,
+    meta: &Value,
+    verify_still: bool,
+) {
+    if let Some(name) = meta.get("name").and_then(|v| v.as_str()) {
+        card.title = name.to_string();
+    }
+    card.poster = meta
+        .get("poster")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    card.background = meta
+        .get("background")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    card.logo = meta
+        .get("logo")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let mut ep_thumb = None;
+    if let Some(videos) = meta.get("videos").and_then(|v| v.as_array()) {
+        let matched = videos.iter().find(|v| {
+            let vid_match =
+                v.get("id").and_then(|x| x.as_str()) == Some(card.video_id.as_str());
+            let se_match = card.season.is_some()
+                && card.episode.is_some()
+                && v.get("season").and_then(|x| x.as_i64()) == card.season.map(i64::from)
+                && (v.get("episode").and_then(|x| x.as_i64())
+                    == card.episode.map(i64::from)
+                    || v.get("number").and_then(|x| x.as_i64())
+                        == card.episode.map(i64::from));
+            vid_match || se_match
+        });
+        if let Some(ep) = matched {
+            card.episode_title = ep
+                .get("title")
+                .or_else(|| ep.get("name"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            ep_thumb = ep
+                .get("thumbnail")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+        }
+    }
+    // Some episode stills from the addon metadata 404. Only keep a still
+    // that really loads, else fall back to backdrop or poster.
+    if verify_still
+        && let Some(thumb) = ep_thumb.as_deref()
+        && !image_url_ok(thumb).await
+    {
+        ep_thumb = None;
+    }
+    card.artwork = ep_thumb
+        .or_else(|| card.background.clone())
+        .or_else(|| card.poster.clone());
+}
+
+/// Picks the newest unfinished entry per content id, up to `limit` cards.
+/// Entries without playback progress and entries >= 95 % complete are skipped.
+fn select_continue_watching(
+    mut entries: Vec<WatchProgressSyncEntry>,
+    limit: usize,
+) -> Vec<WatchProgressSyncEntry> {
+    entries.sort_by_key(|a| std::cmp::Reverse(a.last_watched));
+    let mut deduped = Vec::new();
+    let mut seen_content = HashSet::new();
+    for e in entries {
+        if e.position <= 0 {
+            continue;
+        }
+        if e.duration > 0 && (e.position as f64 / e.duration as f64) >= 0.95 {
+            continue;
+        }
+        if seen_content.insert(e.content_id.clone()) {
+            deduped.push(e);
+            if deduped.len() >= limit {
+                break;
+            }
+        }
+    }
+    deduped
+}
+
 /// Pulls `sync_pull_watch_progress` from Supabase and emits Continue Watching items
 /// progressively as addon `/meta` resolves titles, artwork, and episode thumbnails.
 async fn start_continue_watching(
@@ -1284,20 +1601,43 @@ async fn start_continue_watching(
         .flatten()
         .unwrap_or(1) as i32;
 
-    let local_entries: Vec<WatchProgressSyncEntry> = load_local_progress_inner(&state.kv)
-        .into_values()
-        .collect();
-
+    let progress_limit = CONTINUE_WATCHING_LIMIT as i32;
     let mut entries: Vec<WatchProgressSyncEntry> = Vec::new();
     let mut fetched_cloud = false;
     if let Some(session) = load_session_inner(&state.kv)
         && let Ok((client, _)) = ensure_supabase_client(&state).await
     {
+        let uid = sync_account_id(&session);
         client.import_session(session);
-        match client.pull_watch_progress(active_profile_index, 60).await {
+        let _ =
+            flush_progress_pending(&client, &state.kv, active_profile_index, &uid).await;
+        match client
+            .pull_watch_progress(active_profile_index, progress_limit)
+            .await
+        {
             Ok(cloud) => {
-                entries = cloud;
+                let pending = load_progress_pending(&state.kv, &uid, active_profile_index);
+                let local_changed = if (cloud.len() as i32) < progress_limit {
+                    replace_local_progress_with_cloud(&state.kv, &cloud, &pending)
+                } else {
+                    merge_cloud_progress_into_local(&state.kv, &cloud)
+                };
+                let deleted: HashSet<String> = pending
+                    .iter()
+                    .filter(|op| op.delete)
+                    .map(|op| op.progress_key.clone())
+                    .collect();
+                entries = load_local_progress_inner(&state.kv)
+                    .into_values()
+                    .filter(|e| {
+                        !deleted.contains(&e.progress_key)
+                            && !deleted.contains(&e.video_id)
+                    })
+                    .collect();
                 fetched_cloud = true;
+                if local_changed {
+                    let _ = app.emit("progress:synced", serde_json::json!({}));
+                }
             }
             Err(err) => tracing::warn!(
                 "Continue watching: failed to fetch cloud progress ({err}); using local progress"
@@ -1308,40 +1648,11 @@ async fn start_continue_watching(
     // Sem sessão, offline ou com a nuvem indisponível, o progresso local mantém
     // "Continuar Assistindo" funcionando em vez de esconder a fileira.
     if !fetched_cloud {
-        entries = local_entries;
-    } else if load_profiles_inner(&state.kv).len() <= 1 {
-        // Conta com um único perfil: preserva o que foi assistido sem rede e
-        // ainda não subiu para a nuvem.
-        let mut seen: HashSet<String> = entries
-            .iter()
-            .map(|e| e.progress_key.clone())
-            .collect();
-        for entry in local_entries {
-            if seen.insert(entry.progress_key.clone()) {
-                entries.push(entry);
-            }
-        }
+        entries = load_local_progress_inner(&state.kv).into_values().collect();
     }
 
-    entries.sort_by_key(|a| std::cmp::Reverse(a.last_watched));
-
-    // Keep most recent incomplete entry per content_id (matching HomeContinueWatchingSection)
-    let mut deduped = Vec::new();
-    let mut seen_content = std::collections::HashSet::new();
-    for e in entries {
-        if e.position <= 0 {
-            continue;
-        }
-        if e.duration > 0 && (e.position as f64 / e.duration as f64) >= 0.95 {
-            continue;
-        }
-        if seen_content.insert(e.content_id.clone()) {
-            deduped.push(e);
-            if deduped.len() >= 20 {
-                break;
-            }
-        }
-    }
+    // Keep most recent incomplete entry per content_id (matching HomeContinueWatchingSection).
+    let deduped = select_continue_watching(entries, CONTINUE_WATCHING_LIMIT);
 
     let total = deduped.len();
     if total == 0 {
@@ -1371,6 +1682,8 @@ async fn start_continue_watching(
         }
     };
 
+    let tmdb_api_key = load_settings_inner(&state.kv).tmdb_api_key;
+    let cache_store = state.cache.clone();
     let shared_http = state.addons_http.clone();
     tokio::spawn(async move {
         let mut handles = Vec::with_capacity(total);
@@ -1378,6 +1691,8 @@ async fn start_continue_watching(
             let app_clone = app.clone();
             let addons_clone = meta_addons.clone();
             let http = shared_http.clone();
+            let tmdb_key = tmdb_api_key.clone();
+            let cache = cache_store.clone();
             handles.push(tokio::spawn(async move {
                 let pct = if e.duration > 0 {
                     ((e.position as f64 / e.duration as f64) * 100.0)
@@ -1411,62 +1726,33 @@ async fn start_continue_watching(
                     last_watched: e.last_watched,
                 };
 
-                for manifest in addons_clone
-                    .iter()
-                    .filter(|m| m.supports_resource("meta", &e.content_type, &e.content_id))
+                let media_type = if e.content_type == "tv" {
+                    "series"
+                } else {
+                    e.content_type.as_str()
+                };
+                let mut meta = fetch_meta_from_addons(
+                    &http,
+                    &addons_clone,
+                    media_type,
+                    &e.content_id,
+                )
+                .await;
+                let mut verify_still = false;
+                // Entries synced from other devices can carry a `tmdb:<id>`
+                // content id. Cinemeta and other addons only know IMDb ids,
+                // so map the TMDB id to an IMDb id first.
+                if meta.is_none()
+                    && let Some(tmdb) = tmdb_numeric_id(&e.content_id)
+                    && let Some(imdb) =
+                        resolve_tmdb_imdb(tmdb, media_type, &tmdb_key, &cache).await
                 {
-                    if let Ok(meta) = http
-                        .fetch_meta(manifest, &e.content_type, &e.content_id)
-                        .await
-                    {
-                            if let Some(name) = meta.get("name").and_then(|v| v.as_str()) {
-                                card.title = name.to_string();
-                            }
-                            card.poster = meta
-                                .get("poster")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                            card.background = meta
-                                .get("background")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                            card.logo = meta
-                                .get("logo")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-
-                            let mut ep_thumb = None;
-                            if let Some(videos) = meta.get("videos").and_then(|v| v.as_array()) {
-                                let matched = videos.iter().find(|v| {
-                                    let vid_match = v.get("id").and_then(|x| x.as_str())
-                                        == Some(e.video_id.as_str());
-                                    let se_match = e.season.is_some()
-                                        && e.episode.is_some()
-                                        && v.get("season").and_then(|x| x.as_i64())
-                                            == e.season.map(i64::from)
-                                        && (v.get("episode").and_then(|x| x.as_i64())
-                                            == e.episode.map(i64::from)
-                                            || v.get("number").and_then(|x| x.as_i64())
-                                                == e.episode.map(i64::from));
-                                    vid_match || se_match
-                                });
-                                if let Some(ep) = matched {
-                                    card.episode_title = ep
-                                        .get("title")
-                                        .or_else(|| ep.get("name"))
-                                        .and_then(|x| x.as_str())
-                                        .map(str::to_string);
-                                    ep_thumb = ep
-                                        .get("thumbnail")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::to_string);
-                                }
-                            }
-                        card.artwork = ep_thumb
-                            .or_else(|| card.background.clone())
-                            .or_else(|| card.poster.clone());
-                        break;
-                    }
+                    meta = fetch_meta_from_addons(&http, &addons_clone, media_type, &imdb)
+                        .await;
+                    verify_still = meta.is_some();
+                }
+                if let Some(meta) = meta {
+                    apply_cw_meta(&mut card, &meta, verify_still).await;
                 }
 
                 let _ = app_clone.emit(
@@ -2240,8 +2526,8 @@ async fn install_app_update(
     asset_url: String,
     asset_size: Option<u64>,
 ) -> Result<(), String> {
-    if !updater::upstream_updates_enabled() {
-        return Err("Opdatering fra upstream er slaaet fra.".to_string());
+    if !updater::app_updates_enabled() {
+        return Err("Opdatering er slaaet fra.".to_string());
     }
     updater::download_and_install_update(&app, &state.paths.cache_dir, &asset_url, asset_size)
         .await?;
@@ -2734,16 +3020,18 @@ fn save_followed_people(
 
 // --- LIBRARY, WATCHED & WATCH PROGRESS SYNC ---
 async fn toggle_library_item(state: State<'_, AppState>, item: Value) -> Result<bool, String> {
-    let id = item
+    let payload = library_sync_payload(&item);
+    let id = payload
         .get("content_id")
-        .or_else(|| item.get("id"))
-        .and_then(|v| v.as_str())
-        .ok_or("Missing content_id")?
+        .and_then(Value::as_str)
+        .unwrap_or("")
         .to_string();
-    let ctype = item
+    if id.is_empty() {
+        return Err("Missing content_id".to_string());
+    }
+    let ctype = payload
         .get("content_type")
-        .or_else(|| item.get("type"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("movie")
         .to_string();
 
@@ -2759,23 +3047,51 @@ async fn toggle_library_item(state: State<'_, AppState>, item: Value) -> Result<
                 && x.get("content_type").and_then(|v| v.as_str()) == Some(ctype.as_str()))
         });
     } else {
-        list.insert(0, item.clone());
+        list.insert(0, payload.clone());
     }
     save_local_library_inner(&state.kv, &list)?;
 
-    if let (Some(client), Some(session)) = (current_supabase(&state), load_session_inner(&state.kv))
-    {
+    if let Some(session) = load_session_inner(&state.kv) {
         let pid = active_profile_idx(&state.kv);
-        client.import_session(session);
-        let sync_fut = async move {
-            if exists {
-                let key = serde_json::json!({ "content_id": id, "content_type": ctype });
-                let _ = client.delete_library_items(pid, &[key]).await;
-            } else {
-                let _ = client.push_library_items(pid, &[item]).await;
-            }
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), sync_fut).await;
+        let uid = sync_account_id(&session);
+        let mut delivered = false;
+        if let Some(client) = current_supabase(&state) {
+            client.import_session(session);
+            let push_item = payload.clone();
+            let del_id = id.clone();
+            let del_type = ctype.clone();
+            let sync_fut = async move {
+                if exists {
+                    let key = serde_json::json!({
+                        "content_id": del_id,
+                        "content_type": del_type,
+                    });
+                    client.delete_library_items(pid, &[key]).await
+                } else {
+                    client.push_library_items(pid, &[push_item]).await
+                }
+            };
+            delivered = matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(6), sync_fut).await,
+                Ok(Ok(()))
+            );
+        }
+        let key = library_item_key(&id, &ctype);
+        if delivered {
+            clear_library_pending(&state.kv, &uid, pid, &key);
+        } else {
+            record_library_pending(
+                &state.kv,
+                &uid,
+                pid,
+                LibraryPendingOp {
+                    delete: exists,
+                    content_id: id,
+                    content_type: ctype,
+                    item: if exists { Value::Null } else { payload },
+                },
+            );
+        }
     }
     Ok(!exists)
 }
@@ -2826,22 +3142,649 @@ fn set_library_status(
     Ok(())
 }
 
-async fn list_watched_keys(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let mut keys = load_watched_keys_inner(&state.kv);
-    if let (Some(client), Some(session)) = (current_supabase(&state), load_session_inner(&state.kv))
-    {
-        client.import_session(session);
-        let pid = active_profile_idx(&state.kv);
-        if let Ok(items) = client.pull_watched_items(pid, 1, 250).await {
-            let mut set: HashSet<String> = keys.into_iter().collect();
-            for it in items {
-                set.insert(watched_key(&it.content_id, it.season, it.episode));
-            }
-            keys = set.into_iter().collect();
-            let _ = save_watched_keys_inner(&state.kv, &keys);
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sync_account_id(session: &SupabaseSession) -> String {
+    session
+        .user
+        .as_ref()
+        .map(|u| u.id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "account".to_string())
+}
+
+fn sync_flag_get(kv: &KvStore, uid: &str, pid: i32, name: &str) -> bool {
+    kv.namespace("sync_state")
+        .get_bool(&format!("{name}_{pid}_{uid}"))
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+fn sync_flag_set(kv: &KvStore, uid: &str, pid: i32, name: &str, value: bool) {
+    let _ = kv
+        .namespace("sync_state")
+        .put_bool(&format!("{name}_{pid}_{uid}"), value);
+}
+
+/// Keeps local sync stores from leaking into another account. A different
+/// signed-in user starts from an empty local store; the first account keeps
+/// existing guest/pre-update local data so it can be migrated to the cloud.
+pub(crate) fn ensure_sync_account(kv: &KvStore, uid: &str) -> bool {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return false;
+    }
+    let ns = kv.namespace("sync_state");
+    let current = ns.get_string("owner_uid").ok().flatten();
+    if current.as_deref() == Some(uid) {
+        return false;
+    }
+    let switched = current.is_some();
+    if switched {
+        let _ = kv.namespace("watched").remove("keys_json");
+        let _ = kv.namespace("library").remove("items_json");
+        let _ = kv.namespace("watch_progress").remove("entries_json");
+        let _ = kv.namespace("addons").remove("installed_json");
+        let _ = ns.clear();
+    }
+    let _ = ns.put_string("owner_uid", Some(uid));
+    switched
+}
+
+fn load_watched_sync_state(kv: &KvStore, uid: &str, pid: i32) -> WatchedSyncState {
+    kv.namespace("sync_state")
+        .get_string(&format!("watched_{pid}_{uid}"))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_watched_sync_state(kv: &KvStore, uid: &str, pid: i32, st: &WatchedSyncState) {
+    if let Ok(json) = serde_json::to_string(st) {
+        let _ = kv
+            .namespace("sync_state")
+            .put_string(&format!("watched_{pid}_{uid}"), Some(&json));
+    }
+}
+
+fn load_watched_pending(kv: &KvStore, uid: &str, pid: i32) -> Vec<WatchedPendingOp> {
+    kv.namespace("sync_state")
+        .get_string(&format!("watched_pending_{pid}_{uid}"))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_watched_pending(kv: &KvStore, uid: &str, pid: i32, ops: &[WatchedPendingOp]) {
+    let key = format!("watched_pending_{pid}_{uid}");
+    let ns = kv.namespace("sync_state");
+    if ops.is_empty() {
+        let _ = ns.remove(&key);
+    } else if let Ok(json) = serde_json::to_string(ops) {
+        let _ = ns.put_string(&key, Some(&json));
+    }
+}
+
+fn record_watched_pending(kv: &KvStore, uid: &str, pid: i32, op: WatchedPendingOp) {
+    let mut ops = load_watched_pending(kv, uid, pid);
+    let key = watched_key(&op.content_id, op.season, op.episode);
+    ops.retain(|o| watched_key(&o.content_id, o.season, o.episode) != key);
+    ops.push(op);
+    save_watched_pending(kv, uid, pid, &ops);
+}
+
+fn clear_watched_pending(kv: &KvStore, uid: &str, pid: i32, key: &str) {
+    let mut ops = load_watched_pending(kv, uid, pid);
+    let before = ops.len();
+    ops.retain(|o| watched_key(&o.content_id, o.season, o.episode) != key);
+    if ops.len() != before {
+        save_watched_pending(kv, uid, pid, &ops);
+    }
+}
+
+fn library_item_key(content_id: &str, content_type: &str) -> String {
+    format!("{content_type}|{content_id}")
+}
+
+fn load_library_pending(kv: &KvStore, uid: &str, pid: i32) -> Vec<LibraryPendingOp> {
+    kv.namespace("sync_state")
+        .get_string(&format!("library_pending_{pid}_{uid}"))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_library_pending(kv: &KvStore, uid: &str, pid: i32, ops: &[LibraryPendingOp]) {
+    let key = format!("library_pending_{pid}_{uid}");
+    let ns = kv.namespace("sync_state");
+    if ops.is_empty() {
+        let _ = ns.remove(&key);
+    } else if let Ok(json) = serde_json::to_string(ops) {
+        let _ = ns.put_string(&key, Some(&json));
+    }
+}
+
+fn record_library_pending(kv: &KvStore, uid: &str, pid: i32, op: LibraryPendingOp) {
+    let mut ops = load_library_pending(kv, uid, pid);
+    let key = library_item_key(&op.content_id, &op.content_type);
+    ops.retain(|o| library_item_key(&o.content_id, &o.content_type) != key);
+    ops.push(op);
+    save_library_pending(kv, uid, pid, &ops);
+}
+
+fn clear_library_pending(kv: &KvStore, uid: &str, pid: i32, key: &str) {
+    let mut ops = load_library_pending(kv, uid, pid);
+    let before = ops.len();
+    ops.retain(|o| library_item_key(&o.content_id, &o.content_type) != key);
+    if ops.len() != before {
+        save_library_pending(kv, uid, pid, &ops);
+    }
+}
+
+fn apply_library_pending_overlay(items: &mut Vec<Value>, pending: &[LibraryPendingOp]) {
+    for op in pending {
+        let key = library_item_key(&op.content_id, &op.content_type);
+        items.retain(|x| {
+            let id = x
+                .get("content_id")
+                .or_else(|| x.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ct = x
+                .get("content_type")
+                .or_else(|| x.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("movie");
+            library_item_key(id.trim(), ct.trim()) != key
+        });
+        if !op.delete && op.item.is_object() {
+            items.insert(0, op.item.clone());
         }
     }
-    Ok(keys)
+}
+
+fn apply_watched_delta_events(
+    keys: &mut HashSet<String>,
+    events: &[SyncedWatchedDeltaEvent],
+) -> bool {
+    let mut changed = false;
+    for ev in events {
+        let key = watched_key(&ev.content_id, ev.season, ev.episode);
+        match ev.operation.to_ascii_lowercase().as_str() {
+            "upsert" => changed |= keys.insert(key),
+            "delete" => changed |= keys.remove(&key),
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn apply_watched_pending_overlay(
+    keys: &mut HashSet<String>,
+    pending: &[WatchedPendingOp],
+) -> bool {
+    let mut changed = false;
+    for op in pending {
+        let key = watched_key(&op.content_id, op.season, op.episode);
+        if op.delete {
+            changed |= keys.remove(&key);
+        } else {
+            changed |= keys.insert(key);
+        }
+    }
+    changed
+}
+
+fn save_watched_key_set(kv: &KvStore, keys: &HashSet<String>) -> Result<(), String> {
+    let mut list: Vec<String> = keys.iter().cloned().collect();
+    list.sort();
+    save_watched_keys_inner(kv, &list)
+}
+
+fn progress_entry_differs(a: &WatchProgressSyncEntry, b: &WatchProgressSyncEntry) -> bool {
+    a.content_id != b.content_id
+        || a.content_type != b.content_type
+        || a.video_id != b.video_id
+        || a.season != b.season
+        || a.episode != b.episode
+        || a.position != b.position
+        || a.duration != b.duration
+        || a.last_watched != b.last_watched
+}
+
+fn progress_key_of(entry: &WatchProgressSyncEntry) -> String {
+    if entry.progress_key.is_empty() {
+        entry.video_id.clone()
+    } else {
+        entry.progress_key.clone()
+    }
+}
+
+fn merge_cloud_progress_into_local(kv: &KvStore, cloud: &[WatchProgressSyncEntry]) -> bool {
+    let mut local = load_local_progress_inner(kv);
+    let mut changed = false;
+    for entry in cloud {
+        let pkey = progress_key_of(entry);
+        if pkey.is_empty() {
+            continue;
+        }
+        let mut stored = entry.clone();
+        stored.progress_key = pkey.clone();
+        let (replace, differs) = match local.get(&pkey) {
+            Some(cur) => (
+                stored.last_watched >= cur.last_watched,
+                progress_entry_differs(cur, &stored),
+            ),
+            None => (true, true),
+        };
+        if replace && differs {
+            local.insert(pkey, stored);
+            changed = true;
+        }
+    }
+    if changed && save_local_progress_inner(kv, &local).is_err() {
+        return false;
+    }
+    changed
+}
+
+/// Replaces the local map with a complete cloud list plus pending local
+/// operations, so deletions from other devices take effect too.
+fn replace_local_progress_with_cloud(
+    kv: &KvStore,
+    cloud: &[WatchProgressSyncEntry],
+    pending: &[ProgressPendingOp],
+) -> bool {
+    let old = load_local_progress_inner(kv);
+    let mut next: HashMap<String, WatchProgressSyncEntry> = HashMap::new();
+    for entry in cloud {
+        let pkey = progress_key_of(entry);
+        if pkey.is_empty() {
+            continue;
+        }
+        let mut stored = entry.clone();
+        stored.progress_key = pkey.clone();
+        next.insert(pkey, stored);
+    }
+    for op in pending {
+        if op.delete {
+            next.remove(&op.progress_key);
+        } else if let Some(entry) = &op.entry {
+            let mut stored = entry.clone();
+            if stored.progress_key.is_empty() {
+                stored.progress_key = op.progress_key.clone();
+            }
+            next.insert(op.progress_key.clone(), stored);
+        }
+    }
+    let same = old.len() == next.len()
+        && old
+            .iter()
+            .all(|(k, v)| next.get(k).is_some_and(|n| !progress_entry_differs(v, n)));
+    if same {
+        return false;
+    }
+    save_local_progress_inner(kv, &next).is_ok()
+}
+
+fn load_progress_pending(kv: &KvStore, uid: &str, pid: i32) -> Vec<ProgressPendingOp> {
+    kv.namespace("sync_state")
+        .get_string(&format!("progress_pending_{pid}_{uid}"))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_progress_pending(kv: &KvStore, uid: &str, pid: i32, ops: &[ProgressPendingOp]) {
+    let key = format!("progress_pending_{pid}_{uid}");
+    let ns = kv.namespace("sync_state");
+    if ops.is_empty() {
+        let _ = ns.remove(&key);
+    } else if let Ok(json) = serde_json::to_string(ops) {
+        let _ = ns.put_string(&key, Some(&json));
+    }
+}
+
+fn record_progress_pending(kv: &KvStore, uid: &str, pid: i32, op: ProgressPendingOp) {
+    let mut ops = load_progress_pending(kv, uid, pid);
+    ops.retain(|o| o.progress_key != op.progress_key);
+    ops.push(op);
+    save_progress_pending(kv, uid, pid, &ops);
+}
+
+fn clear_progress_pending_up_to(kv: &KvStore, uid: &str, pid: i32, key: &str, at: i64) {
+    let mut ops = load_progress_pending(kv, uid, pid);
+    let before = ops.len();
+    ops.retain(|o| !(o.progress_key == key && o.at <= at));
+    if ops.len() != before {
+        save_progress_pending(kv, uid, pid, &ops);
+    }
+}
+
+async fn flush_progress_pending(
+    client: &SupabaseClient,
+    kv: &KvStore,
+    pid: i32,
+    uid: &str,
+) -> Vec<ProgressPendingOp> {
+    let ops = load_progress_pending(kv, uid, pid);
+    for op in ops {
+        let ok = if op.delete {
+            client
+                .delete_watch_progress(pid, std::slice::from_ref(&op.progress_key))
+                .await
+                .is_ok()
+        } else if let Some(entry) = &op.entry {
+            client
+                .push_watch_progress(pid, std::slice::from_ref(entry))
+                .await
+                .is_ok()
+        } else {
+            true
+        };
+        if ok {
+            clear_progress_pending_up_to(kv, uid, pid, &op.progress_key, op.at);
+        }
+    }
+    load_progress_pending(kv, uid, pid)
+}
+
+fn opt_json_string(item: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| item.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn library_sync_payload(item: &Value) -> Value {
+    let content_id = opt_json_string(item, &["content_id", "id"]).unwrap_or_default();
+    let content_type = opt_json_string(item, &["content_type", "type"])
+        .unwrap_or_else(|| "movie".to_string());
+    let name = opt_json_string(item, &["name", "title"]).unwrap_or_default();
+    let poster = opt_json_string(item, &["poster", "poster_url", "image"]);
+    let poster_shape = opt_json_string(item, &["poster_shape", "posterShape"])
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "POSTER".to_string());
+    let background = opt_json_string(item, &["background", "banner"]);
+    let logo = opt_json_string(item, &["logo"]);
+    let description = opt_json_string(item, &["description"]);
+    let release_info = opt_json_string(item, &["release_info", "releaseInfo"]);
+    let imdb_rating = item
+        .get("imdb_rating")
+        .or_else(|| item.get("imdbRating"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        });
+    let genres: Vec<String> = item
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let addon_base_url = opt_json_string(item, &["addon_base_url", "addonBaseUrl"]);
+    let added_at = item
+        .get("added_at")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_unix_ms);
+    serde_json::json!({
+        "content_id": content_id,
+        "content_type": content_type,
+        "name": name,
+        "poster": poster,
+        "poster_shape": poster_shape,
+        "background": background,
+        "logo": logo,
+        "description": description,
+        "release_info": release_info,
+        "imdb_rating": imdb_rating,
+        "genres": genres,
+        "addon_base_url": addon_base_url,
+        "added_at": added_at,
+    })
+}
+
+async fn flush_watched_pending(
+    client: &SupabaseClient,
+    kv: &KvStore,
+    pid: i32,
+    uid: &str,
+) -> Vec<WatchedPendingOp> {
+    let ops = load_watched_pending(kv, uid, pid);
+    if ops.is_empty() {
+        return ops;
+    }
+    let mut deletes = Vec::new();
+    let mut pushes = Vec::new();
+    for op in ops {
+        if op.delete {
+            deletes.push(op);
+        } else {
+            pushes.push(op);
+        }
+    }
+    let mut remaining = Vec::new();
+    if !deletes.is_empty() {
+        let keys: Vec<Value> = deletes
+            .iter()
+            .map(|op| {
+                serde_json::json!({
+                    "content_id": op.content_id,
+                    "season": op.season,
+                    "episode": op.episode,
+                })
+            })
+            .collect();
+        if client.delete_watched_items(pid, &keys).await.is_err() {
+            remaining.extend(deletes);
+        }
+    }
+    if !pushes.is_empty() {
+        let items: Vec<SyncedWatchedItem> = pushes
+            .iter()
+            .map(|op| SyncedWatchedItem {
+                content_id: op.content_id.clone(),
+                content_type: op.content_type.clone(),
+                title: op.title.clone(),
+                season: op.season,
+                episode: op.episode,
+                watched_at: op.watched_at,
+            })
+            .collect();
+        if client.push_watched_items(pid, &items).await.is_err() {
+            remaining.extend(pushes);
+        }
+    }
+    save_watched_pending(kv, uid, pid, &remaining);
+    remaining
+}
+
+async fn flush_library_pending(
+    client: &SupabaseClient,
+    kv: &KvStore,
+    pid: i32,
+    uid: &str,
+) -> Vec<LibraryPendingOp> {
+    let ops = load_library_pending(kv, uid, pid);
+    if ops.is_empty() {
+        return ops;
+    }
+    let mut deletes = Vec::new();
+    let mut pushes = Vec::new();
+    for op in ops {
+        if op.delete {
+            deletes.push(op);
+        } else {
+            pushes.push(op);
+        }
+    }
+    let mut remaining = Vec::new();
+    if !deletes.is_empty() {
+        let keys: Vec<Value> = deletes
+            .iter()
+            .map(|op| {
+                serde_json::json!({
+                    "content_id": op.content_id,
+                    "content_type": op.content_type,
+                })
+            })
+            .collect();
+        if client.delete_library_items(pid, &keys).await.is_err() {
+            remaining.extend(deletes);
+        }
+    }
+    if !pushes.is_empty() {
+        let items: Vec<Value> = pushes.iter().map(|op| op.item.clone()).collect();
+        if client.push_library_items(pid, &items).await.is_err() {
+            remaining.extend(pushes);
+        }
+    }
+    save_library_pending(kv, uid, pid, &remaining);
+    remaining
+}
+
+async fn sync_watched_keys_with_cloud(
+    kv: &KvStore,
+    client: &SupabaseClient,
+    pid: i32,
+    uid: &str,
+) -> Result<Vec<String>, String> {
+    let mut keys: HashSet<String> = load_watched_keys_inner(kv).into_iter().collect();
+    let pending = flush_watched_pending(client, kv, pid, uid).await;
+    let state = load_watched_sync_state(kv, uid, pid);
+    let saved_cursor = state.cursor;
+
+    if state.initialized && saved_cursor > 0 {
+        let mut cursor = saved_cursor;
+        let mut cursor_changed = false;
+        let mut keys_changed = false;
+        for _ in 0..WATCHED_SYNC_MAX_PAGES {
+            let events = client
+                .pull_watched_items_delta(pid, cursor, WATCHED_DELTA_PAGE_SIZE)
+                .await
+                .map_err(|e| e.to_string())?;
+            if events.is_empty() {
+                break;
+            }
+            let full_page = events.len() >= WATCHED_DELTA_PAGE_SIZE as usize;
+            keys_changed |= apply_watched_delta_events(&mut keys, &events);
+            let page_max = events.iter().map(|e| e.event_id).max().unwrap_or(cursor);
+            if page_max <= cursor {
+                break;
+            }
+            cursor = page_max;
+            cursor_changed = true;
+            if !full_page {
+                break;
+            }
+        }
+        keys_changed |= apply_watched_pending_overlay(&mut keys, &pending);
+        if keys_changed {
+            save_watched_key_set(kv, &keys)?;
+        }
+        if cursor_changed {
+            save_watched_sync_state(
+                kv,
+                uid,
+                pid,
+                &WatchedSyncState {
+                    cursor,
+                    initialized: true,
+                },
+            );
+        }
+    } else {
+        let cursor_before = client.watched_delta_cursor(pid).await.ok();
+        let mut server_keys = HashSet::new();
+        let mut complete = false;
+        for page in 1..=WATCHED_SYNC_MAX_PAGES as i32 {
+            let items = client
+                .pull_watched_items(pid, page, WATCHED_PULL_PAGE_SIZE)
+                .await
+                .map_err(|e| e.to_string())?;
+            let full_page = items.len() >= WATCHED_PULL_PAGE_SIZE as usize;
+            for it in items {
+                server_keys.insert(watched_key(&it.content_id, it.season, it.episode));
+            }
+            if !full_page {
+                complete = true;
+                break;
+            }
+        }
+        if !complete {
+            return Err("watched pagination limit reached".to_string());
+        }
+        if server_keys.is_empty() && !keys.is_empty() {
+            // First sync against an empty cloud account: keep the local set
+            // and upload it instead of wiping it.
+            apply_watched_pending_overlay(&mut keys, &pending);
+            let items: Vec<SyncedWatchedItem> = keys
+                .iter()
+                .filter_map(|k| parse_watched_key_item(k))
+                .collect();
+            if !items.is_empty() {
+                client
+                    .push_watched_items(pid, &items)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            save_watched_key_set(kv, &keys)?;
+        } else {
+            let keys_changed = server_keys != keys;
+            keys = server_keys;
+            let overlay_changed = apply_watched_pending_overlay(&mut keys, &pending);
+            if keys_changed || overlay_changed {
+                save_watched_key_set(kv, &keys)?;
+            }
+        }
+        if let Some(cursor) = cursor_before {
+            save_watched_sync_state(
+                kv,
+                uid,
+                pid,
+                &WatchedSyncState {
+                    cursor,
+                    initialized: true,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<String> = keys.into_iter().collect();
+    out.sort();
+    Ok(out)
+}
+
+async fn list_watched_keys(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    if let (Some(client), Some(session)) = (current_supabase(&state), load_session_inner(&state.kv))
+    {
+        let uid = sync_account_id(&session);
+        client.import_session(session);
+        let pid = active_profile_idx(&state.kv);
+        match sync_watched_keys_with_cloud(&state.kv, &client, pid, &uid).await {
+            Ok(keys) => return Ok(keys),
+            Err(err) => tracing::warn!("Watched sync failed: {err}"),
+        }
+    }
+    Ok(load_watched_keys_inner(&state.kv))
 }
 
 async fn toggle_watched_item(
@@ -2858,39 +3801,56 @@ async fn toggle_watched_item(
     if was_watched {
         keys.retain(|k| k != &key);
     } else {
-        keys.push(key);
+        keys.push(key.clone());
     }
     save_watched_keys_inner(&state.kv, &keys)?;
 
-    if let (Some(client), Some(session)) = (current_supabase(&state), load_session_inner(&state.kv))
-    {
+    if let Some(session) = load_session_inner(&state.kv) {
         let pid = active_profile_idx(&state.kv);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        client.import_session(session);
-        let sync_fut = async move {
-            if was_watched {
-                let del = serde_json::json!({
-                    "content_id": content_id,
-                    "season": season,
-                    "episode": episode,
-                });
-                let _ = client.delete_watched_items(pid, &[del]).await;
-            } else {
-                let row = SyncedWatchedItem {
-                    content_id,
-                    content_type,
-                    title,
-                    season,
-                    episode,
-                    watched_at: now_ms,
-                };
-                let _ = client.push_watched_items(pid, &[row]).await;
-            }
+        let uid = sync_account_id(&session);
+        let now_ms = now_unix_ms();
+        let pending_op = WatchedPendingOp {
+            delete: was_watched,
+            content_id: content_id.clone(),
+            content_type: content_type.clone(),
+            title: title.clone(),
+            season,
+            episode,
+            watched_at: now_ms,
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), sync_fut).await;
+        let mut delivered = false;
+        if let Some(client) = current_supabase(&state) {
+            client.import_session(session);
+            let sync_fut = async move {
+                if was_watched {
+                    let del = serde_json::json!({
+                        "content_id": content_id,
+                        "season": season,
+                        "episode": episode,
+                    });
+                    client.delete_watched_items(pid, &[del]).await
+                } else {
+                    let row = SyncedWatchedItem {
+                        content_id,
+                        content_type,
+                        title,
+                        season,
+                        episode,
+                        watched_at: now_ms,
+                    };
+                    client.push_watched_items(pid, &[row]).await
+                }
+            };
+            delivered = matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(6), sync_fut).await,
+                Ok(Ok(()))
+            );
+        }
+        if delivered {
+            clear_watched_pending(&state.kv, &uid, pid, &key);
+        } else {
+            record_watched_pending(&state.kv, &uid, pid, pending_op);
+        }
     }
     Ok(!was_watched)
 }
@@ -2911,15 +3871,31 @@ fn upsert_watch_progress(
     map.insert(pkey, stored.clone());
     save_local_progress_inner(&state.kv, &map)?;
 
-    if sync_remote
-        && let (Some(client), Some(session)) =
-            (current_supabase(&state), load_session_inner(&state.kv))
-    {
+    if sync_remote && let Some(session) = load_session_inner(&state.kv) {
         let pid = active_profile_idx(&state.kv);
-        tokio::spawn(async move {
-            client.import_session(session);
-            let _ = client.push_watch_progress(pid, &[stored]).await;
-        });
+        let uid = sync_account_id(&session);
+        let at = now_unix_ms();
+        let pkey = stored.progress_key.clone();
+        record_progress_pending(
+            &state.kv,
+            &uid,
+            pid,
+            ProgressPendingOp {
+                delete: false,
+                progress_key: pkey.clone(),
+                entry: Some(stored.clone()),
+                at,
+            },
+        );
+        if let Some(client) = current_supabase(&state) {
+            let kv = state.kv.clone();
+            tokio::spawn(async move {
+                client.import_session(session);
+                if client.push_watch_progress(pid, &[stored]).await.is_ok() {
+                    clear_progress_pending_up_to(&kv, &uid, pid, &pkey, at);
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -2931,13 +3907,34 @@ fn remove_watch_progress(
     let mut map = load_local_progress_inner(&state.kv);
     map.remove(&progress_key);
     save_local_progress_inner(&state.kv, &map)?;
-    if let (Some(client), Some(session)) = (current_supabase(&state), load_session_inner(&state.kv))
-    {
+    if let Some(session) = load_session_inner(&state.kv) {
         let pid = active_profile_idx(&state.kv);
-        tokio::spawn(async move {
-            client.import_session(session);
-            let _ = client.delete_watch_progress(pid, &[progress_key]).await;
-        });
+        let uid = sync_account_id(&session);
+        let at = now_unix_ms();
+        record_progress_pending(
+            &state.kv,
+            &uid,
+            pid,
+            ProgressPendingOp {
+                delete: true,
+                progress_key: progress_key.clone(),
+                entry: None,
+                at,
+            },
+        );
+        if let Some(client) = current_supabase(&state) {
+            let kv = state.kv.clone();
+            tokio::spawn(async move {
+                client.import_session(session);
+                if client
+                    .delete_watch_progress(pid, std::slice::from_ref(&progress_key))
+                    .await
+                    .is_ok()
+                {
+                    clear_progress_pending_up_to(&kv, &uid, pid, &progress_key, at);
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -3563,17 +4560,15 @@ fn save_local_progress_inner(
         .map_err(|e| e.to_string())
 }
 
-fn spawn_cloud_addons_sync(state: &AppState, list: &[StoredAddon]) {
-    let Some(client) = current_supabase(state) else {
-        return;
-    };
-    let Some(session) = load_session_inner(&state.kv) else {
-        return;
-    };
-    let active_idx = active_profile_idx(&state.kv);
-    let effective_profile_id = resolve_effective_profile_id(&state.kv, active_idx);
-    let rows: Vec<SyncedAddonRow> = list
-        .iter()
+fn json_same<T: Serialize>(a: &T, b: &T) -> bool {
+    match (serde_json::to_string(a), serde_json::to_string(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn addon_rows(list: &[StoredAddon]) -> Vec<SyncedAddonRow> {
+    list.iter()
         .enumerate()
         .map(|(idx, item)| SyncedAddonRow {
             url: item.manifest_url.clone(),
@@ -3581,13 +4576,181 @@ fn spawn_cloud_addons_sync(state: &AppState, list: &[StoredAddon]) {
             enabled: item.enabled,
             sort_order: idx as i32,
         })
-        .collect();
+        .collect()
+}
 
-    // CRITICAL: tokio::spawn works safely from synchronous #[tauri::command] handlers.
+fn load_addons_pending(kv: &KvStore, uid: &str, pid: i32) -> Vec<SyncedAddonRow> {
+    kv.namespace("sync_state")
+        .get_string(&format!("addons_pending_{pid}_{uid}"))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_addons_pending(kv: &KvStore, uid: &str, pid: i32, rows: &[SyncedAddonRow]) {
+    let key = format!("addons_pending_{pid}_{uid}");
+    let ns = kv.namespace("sync_state");
+    if rows.is_empty() {
+        let _ = ns.remove(&key);
+    } else if let Ok(json) = serde_json::to_string(rows) {
+        let _ = ns.put_string(&key, Some(&json));
+    }
+}
+
+fn clear_addons_pending_if_matches(
+    kv: &KvStore,
+    uid: &str,
+    pid: i32,
+    rows: &[SyncedAddonRow],
+) {
+    let pending = load_addons_pending(kv, uid, pid);
+    if json_same(&pending, &rows.to_vec()) {
+        save_addons_pending(kv, uid, pid, &[]);
+    }
+}
+
+async fn resolve_cloud_addons(
+    state: &AppState,
+    mut rows: Vec<SyncedAddonRow>,
+) -> (Vec<StoredAddon>, bool) {
+    rows.sort_by_key(|r| r.sort_order);
+    let local = load_addons_inner(&state.kv).unwrap_or_default();
+    let mut results: Vec<Option<StoredAddon>> = vec![None; rows.len()];
+    let mut missing: Vec<(usize, String, bool)> = Vec::new();
+
+    for (idx, row) in rows.iter().enumerate() {
+        let normalized_url = ensure_manifest_suffix(&row.url);
+        if let Some(manifest) = load_cached_manifest(&state.kv, &normalized_url) {
+            results[idx] = Some(StoredAddon {
+                manifest_url: normalized_url,
+                manifest,
+                enabled: row.enabled,
+            });
+        } else if let Some(prev) = local
+            .iter()
+            .find(|a| ensure_manifest_suffix(&a.manifest_url) == normalized_url)
+        {
+            let mut item = prev.clone();
+            item.manifest_url = normalized_url.clone();
+            item.enabled = row.enabled;
+            save_cached_manifest(&state.kv, &normalized_url, &item.manifest);
+            results[idx] = Some(item);
+        } else {
+            missing.push((idx, normalized_url, row.enabled));
+        }
+    }
+
+    if !missing.is_empty() {
+        let shared_http = state.addons_http.clone();
+        let mut handles = Vec::with_capacity(missing.len());
+        for (idx, url, enabled) in missing {
+            let http = shared_http.clone();
+            handles.push(tokio::spawn(async move {
+                let fetched = http.fetch_manifest(&url).await.ok();
+                (idx, url, enabled, fetched)
+            }));
+        }
+        for h in handles {
+            if let Ok((idx, url, enabled, Some(manifest))) = h.await {
+                save_cached_manifest(&state.kv, &url, &manifest);
+                results[idx] = Some(StoredAddon {
+                    manifest_url: url,
+                    manifest,
+                    enabled,
+                });
+            }
+        }
+    }
+
+    let complete = results.iter().all(Option::is_some);
+    (results.into_iter().flatten().collect(), complete)
+}
+
+async fn sync_addons_from_cloud(
+    state: State<'_, AppState>,
+) -> Result<Option<Vec<StoredAddon>>, String> {
+    let (Some(client), Some(session)) =
+        (current_supabase(&state), load_session_inner(&state.kv))
+    else {
+        return Ok(None);
+    };
+    let uid = sync_account_id(&session);
+    client.import_session(session);
+    let profile_index = active_profile_idx(&state.kv);
+    let pid = resolve_effective_profile_id(&state.kv, profile_index);
+
+    // Retry local addon edits before pulling; a failed push must not be
+    // overwritten by the older cloud list.
+    let pending = load_addons_pending(&state.kv, &uid, pid);
+    if !pending.is_empty() {
+        if client.push_addons(pid, &pending).await.is_err() {
+            tracing::warn!("Failed to flush pending addons");
+            return Ok(None);
+        }
+        save_addons_pending(&state.kv, &uid, pid, &[]);
+    }
+
+    let flag = "addons_initialized";
+    let first_sync = !sync_flag_get(&state.kv, &uid, pid, flag);
+    let rows = client
+        .pull_addons(pid)
+        .await
+        .map_err(|e| e.to_string())?;
+    if rows.is_empty() {
+        if first_sync {
+            let local = load_addons_inner(&state.kv)?;
+            if !local.is_empty() {
+                let payload = addon_rows(&local);
+                if client.push_addons(pid, &payload).await.is_err() {
+                    return Ok(None);
+                }
+            }
+            sync_flag_set(&state.kv, &uid, pid, flag, true);
+            return Ok(None);
+        }
+        // The list was cleared on another device.
+        let local_empty = load_addons_inner(&state.kv)?.is_empty();
+        if !local_empty {
+            save_addons_inner(&state.kv, &[])?;
+            return Ok(Some(Vec::new()));
+        }
+        return Ok(None);
+    }
+    let (synced, complete) = resolve_cloud_addons(&state, rows).await;
+    if !complete {
+        tracing::warn!("Could not resolve all cloud addons; keeping local list");
+        return Ok(None);
+    }
+    save_addons_inner(&state.kv, &synced)?;
+    sync_flag_set(&state.kv, &uid, pid, flag, true);
+    Ok(Some(synced))
+}
+
+fn spawn_cloud_addons_sync(state: &AppState, list: &[StoredAddon]) {
+    let Some(session) = load_session_inner(&state.kv) else {
+        return;
+    };
+    let active_idx = active_profile_idx(&state.kv);
+    let effective_profile_id = resolve_effective_profile_id(&state.kv, active_idx);
+    let uid = sync_account_id(&session);
+    let rows = addon_rows(list);
+    // Queue the desired list first; a failed push is retried by the next sync.
+    save_addons_pending(&state.kv, &uid, effective_profile_id, &rows);
+    let Some(client) = current_supabase(state) else {
+        return;
+    };
+    let kv = state.kv.clone();
     tokio::spawn(async move {
         client.import_session(session);
-        if let Err(err) = client.push_addons(effective_profile_id, &rows).await {
-            tracing::warn!("Failed to push addons to cloud: {err}");
+        match client.push_addons(effective_profile_id, &rows).await {
+            Ok(()) => clear_addons_pending_if_matches(
+                &kv,
+                &uid,
+                effective_profile_id,
+                &rows,
+            ),
+            Err(err) => tracing::warn!("Failed to push addons to cloud: {err}"),
         }
     });
 }
@@ -3869,5 +5032,1041 @@ mod descriptions_tests {
         assert!(out.ends_with('…'), "{out}");
         assert!(out.chars().count() <= 122, "{}", out.chars().count());
         assert_eq!(truncate_description("Kort tekst.", 120), "Kort tekst.");
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use nuvio_core::supabase::SupabaseUser;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct MockState {
+        watched: Vec<SyncedWatchedItem>,
+        watched_events: Vec<SyncedWatchedDeltaEvent>,
+        watched_cursor: i64,
+        watched_page_calls: Vec<i32>,
+        delta_since_calls: Vec<i64>,
+        push_watched_calls: usize,
+        delete_watched_calls: usize,
+        library: Vec<Value>,
+        library_offsets: Vec<i64>,
+        last_library_push: Option<Vec<Value>>,
+        addons: Vec<Value>,
+        addons_push_calls: usize,
+        last_addons_push: Option<Value>,
+        manifest: Value,
+    }
+
+    struct MockServer {
+        url: String,
+        shared: Arc<Mutex<MockState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let shared = Arc::new(Mutex::new(MockState::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let shared_thread = shared.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => handle_mock_conn(stream, &shared_thread),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}"),
+                shared,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn handle_mock_conn(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let header_end = loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("");
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_len {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
+            }
+        }
+        let body_json: Value =
+            serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let (path, _query) = target.split_once('?').unwrap_or((target, ""));
+        let resp = {
+            let mut st = state.lock().unwrap();
+            match (method.as_str(), path) {
+                ("GET", "/rest/v1/addons") => {
+                    serde_json::to_value(st.addons.clone()).unwrap()
+                }
+                ("GET", "/manifest.json") => st.manifest.clone(),
+                ("POST", "/rest/v1/rpc/sync_get_watched_items_delta_cursor") => {
+                    serde_json::json!(st.watched_cursor)
+                }
+                ("POST", "/rest/v1/rpc/sync_pull_watched_items") => {
+                    let page = body_json
+                        .get("p_page")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1)
+                        .max(1);
+                    let size = body_json
+                        .get("p_page_size")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(900)
+                        .max(1);
+                    let page_i32 = page as i32;
+                    st.watched_page_calls.push(page_i32);
+                    let start = ((page - 1) * size) as usize;
+                    let end = (start + size as usize).min(st.watched.len());
+                    let slice = if start < st.watched.len() {
+                        st.watched[start..end].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    serde_json::to_value(slice).unwrap()
+                }
+                ("POST", "/rest/v1/rpc/sync_pull_watched_items_delta") => {
+                    let since = body_json
+                        .get("p_since_event_id")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let limit = body_json
+                        .get("p_limit")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(900)
+                        .max(1) as usize;
+                    st.delta_since_calls.push(since);
+                    let mut evs: Vec<SyncedWatchedDeltaEvent> = st
+                        .watched_events
+                        .iter()
+                        .filter(|e| e.event_id > since)
+                        .cloned()
+                        .collect();
+                    evs.sort_by_key(|e| e.event_id);
+                    evs.truncate(limit);
+                    serde_json::to_value(evs).unwrap()
+                }
+                ("POST", "/rest/v1/rpc/sync_push_watched_items") => {
+                    st.push_watched_calls += 1;
+                    let items = body_json
+                        .get("p_items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for it in items {
+                        if let Ok(item) =
+                            serde_json::from_value::<SyncedWatchedItem>(it)
+                        {
+                            let key = watched_key(
+                                &item.content_id,
+                                item.season,
+                                item.episode,
+                            );
+                            st.watched.retain(|x| {
+                                watched_key(&x.content_id, x.season, x.episode) != key
+                            });
+                            let event_id = st.watched_cursor + 1;
+                            st.watched_events.push(SyncedWatchedDeltaEvent {
+                                event_id,
+                                operation: "upsert".to_string(),
+                                content_id: item.content_id.clone(),
+                                content_type: item.content_type.clone(),
+                                title: item.title.clone(),
+                                season: item.season,
+                                episode: item.episode,
+                                watched_at: item.watched_at,
+                            });
+                            st.watched_cursor = event_id;
+                            st.watched.push(item);
+                        }
+                    }
+                    Value::Null
+                }
+                ("POST", "/rest/v1/rpc/sync_delete_watched_items") => {
+                    st.delete_watched_calls += 1;
+                    let keys = body_json
+                        .get("p_keys")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for k in keys {
+                        let cid = k
+                            .get("content_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let season = k
+                            .get("season")
+                            .and_then(Value::as_i64)
+                            .map(|v| v as i32);
+                        let episode = k
+                            .get("episode")
+                            .and_then(Value::as_i64)
+                            .map(|v| v as i32);
+                        let key = watched_key(&cid, season, episode);
+                        st.watched.retain(|x| {
+                            watched_key(&x.content_id, x.season, x.episode) != key
+                        });
+                        let event_id = st.watched_cursor + 1;
+                        st.watched_events.push(SyncedWatchedDeltaEvent {
+                            event_id,
+                            operation: "delete".to_string(),
+                            content_id: cid,
+                            content_type: "movie".to_string(),
+                            title: String::new(),
+                            season,
+                            episode,
+                            watched_at: 0,
+                        });
+                        st.watched_cursor = event_id;
+                    }
+                    Value::Null
+                }
+                ("POST", "/rest/v1/rpc/sync_pull_library") => {
+                    let offset = body_json
+                        .get("p_offset")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let limit = body_json
+                        .get("p_limit")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(500)
+                        .max(1);
+                    st.library_offsets.push(offset);
+                    let start = (offset.max(0) as usize).min(st.library.len());
+                    let end = (start + limit as usize).min(st.library.len());
+                    serde_json::to_value(st.library[start..end].to_vec()).unwrap()
+                }
+                ("POST", "/rest/v1/rpc/sync_push_library_items") => {
+                    let items = body_json
+                        .get("p_items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    st.last_library_push = Some(items.clone());
+                    for it in items {
+                        let id = it["content_id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let ct = it["content_type"]
+                            .as_str()
+                            .unwrap_or("movie")
+                            .to_string();
+                        st.library.retain(|x| {
+                            !(x["content_id"].as_str() == Some(id.as_str())
+                                && x["content_type"].as_str() == Some(ct.as_str()))
+                        });
+                        st.library.insert(0, it);
+                    }
+                    Value::Null
+                }
+                ("POST", "/rest/v1/rpc/sync_delete_library_items") => {
+                    let keys = body_json
+                        .get("p_keys")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for k in keys {
+                        let id = k["content_id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let ct = k["content_type"]
+                            .as_str()
+                            .unwrap_or("movie")
+                            .to_string();
+                        st.library.retain(|x| {
+                            !(x["content_id"].as_str() == Some(id.as_str())
+                                && x["content_type"].as_str() == Some(ct.as_str()))
+                        });
+                    }
+                    Value::Null
+                }
+                ("POST", "/rest/v1/rpc/sync_push_addons") => {
+                    st.addons_push_calls += 1;
+                    st.last_addons_push = body_json.get("p_addons").cloned();
+                    Value::Null
+                }
+                _ => Value::Null,
+            }
+        };
+        let payload = resp.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    struct TestEnv {
+        state: Option<Arc<AppState>>,
+        dir: PathBuf,
+        server: Option<MockServer>,
+    }
+
+    impl TestEnv {
+        fn state(&self) -> &AppState {
+            self.state.as_deref().unwrap()
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            self.state.take();
+            self.server.take();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn make_env() -> TestEnv {
+        let server = MockServer::start();
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir()
+            .join(format!("nuvio-sync-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kv = KvStore::open(dir.join("test.sqlite3")).unwrap();
+        let cache = CacheStore::open(dir.join("cache.redb")).unwrap();
+        let addons_http = AddonClient::new().unwrap();
+        let state = Arc::new(AppState {
+            paths: AppPaths {
+                config_dir: dir.clone(),
+                cache_dir: dir.clone(),
+            },
+            kv,
+            cache,
+            addons_http,
+            home_catalog_gen: Arc::new(AtomicU64::new(0)),
+            addon_search: Mutex::new((0, None)),
+            supabase: Arc::new(RwLock::new(None)),
+            player: EmbeddedPlayer::new(),
+            party: Arc::new(party::PartyRuntime::new()),
+        });
+        seed_session(&state, &server.url);
+        TestEnv {
+            state: Some(state),
+            dir,
+            server: Some(server),
+        }
+    }
+
+    fn seed_session(state: &AppState, url: &str) {
+        let session = SupabaseSession {
+            access_token: "test-token".to_string(),
+            refresh_token: None,
+            token_type: Some("bearer".to_string()),
+            expires_in: None,
+            user: Some(SupabaseUser {
+                id: "user-1".to_string(),
+                email: None,
+                role: None,
+                app_metadata: None,
+                user_metadata: None,
+            }),
+        };
+        let json = serde_json::to_string(&session).unwrap();
+        state
+            .kv
+            .namespace("auth")
+            .put_string("session_json", Some(&json))
+            .unwrap();
+        let client = SupabaseClient::new(SupabaseConfig::new(url, "anon")).unwrap();
+        *state.supabase.write().unwrap() = Some(client);
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
+    fn movie_item(id: &str) -> SyncedWatchedItem {
+        SyncedWatchedItem {
+            content_id: id.to_string(),
+            content_type: "movie".to_string(),
+            title: String::new(),
+            season: None,
+            episode: None,
+            watched_at: 0,
+        }
+    }
+
+    fn progress_entry(
+        content_id: &str,
+        key: &str,
+        pos: i64,
+        dur: i64,
+        last: i64,
+    ) -> WatchProgressSyncEntry {
+        WatchProgressSyncEntry {
+            content_id: content_id.to_string(),
+            content_type: "movie".to_string(),
+            video_id: content_id.to_string(),
+            season: None,
+            episode: None,
+            position: pos,
+            duration: dur,
+            last_watched: last,
+            progress_key: key.to_string(),
+        }
+    }
+
+    #[test]
+    fn sync_helpers_merge_delta_payload_and_progress() {
+        let mut keys: HashSet<String> = ["tt1".to_string(), "tt2".to_string()]
+            .into_iter()
+            .collect();
+        let events = vec![
+            SyncedWatchedDeltaEvent {
+                event_id: 1,
+                operation: "delete".into(),
+                content_id: "tt1".into(),
+                content_type: "movie".into(),
+                title: String::new(),
+                season: None,
+                episode: None,
+                watched_at: 0,
+            },
+            SyncedWatchedDeltaEvent {
+                event_id: 2,
+                operation: "upsert".into(),
+                content_id: "tt9".into(),
+                content_type: "series".into(),
+                title: String::new(),
+                season: Some(2),
+                episode: Some(3),
+                watched_at: 0,
+            },
+        ];
+        assert!(apply_watched_delta_events(&mut keys, &events));
+        assert!(!keys.contains("tt1"));
+        assert!(keys.contains("tt2"));
+        assert!(keys.contains("tt9:2:3"));
+
+        let pending = vec![
+            WatchedPendingOp {
+                delete: false,
+                content_id: "ttlocal".into(),
+                content_type: "movie".into(),
+                title: String::new(),
+                season: None,
+                episode: None,
+                watched_at: 1,
+            },
+            WatchedPendingOp {
+                delete: true,
+                content_id: "tt2".into(),
+                content_type: "movie".into(),
+                title: String::new(),
+                season: None,
+                episode: None,
+                watched_at: 1,
+            },
+        ];
+        assert!(apply_watched_pending_overlay(&mut keys, &pending));
+        assert!(keys.contains("ttlocal"));
+        assert!(!keys.contains("tt2"));
+        assert!(!apply_watched_pending_overlay(&mut keys, &pending));
+
+        let payload = library_sync_payload(&serde_json::json!({
+            "id": "tt100",
+            "type": "movie",
+            "title": "Dune",
+            "poster": "p.jpg",
+            "imdb_rating": "8.7",
+            "genres": ["Sci-Fi", " "],
+        }));
+        assert_eq!(payload["content_id"], "tt100");
+        assert_eq!(payload["content_type"], "movie");
+        assert_eq!(payload["name"], "Dune");
+        assert_eq!(payload["poster"], "p.jpg");
+        assert_eq!(payload["poster_shape"], "POSTER");
+        let rating = payload["imdb_rating"].as_f64().unwrap();
+        assert!((rating - 8.7).abs() < 1e-6);
+        assert_eq!(payload["genres"], serde_json::json!(["Sci-Fi"]));
+        assert!(payload["added_at"].as_i64().unwrap() > 0);
+        assert!(payload.get("title").is_none());
+        let shaped = library_sync_payload(&serde_json::json!({
+            "content_id": "x",
+            "poster_shape": "landscape",
+        }));
+        assert_eq!(shaped["poster_shape"], "LANDSCAPE");
+
+        let kv = KvStore::open_in_memory().unwrap();
+        let existing = progress_entry("a", "a", 100, 1000, 200);
+        let local_map = HashMap::from([("a".to_string(), existing)]);
+        save_local_progress_inner(&kv, &local_map).unwrap();
+        let cloud = vec![
+            progress_entry("a", "a", 50, 1000, 100),
+            progress_entry("b", "b", 400, 1000, 300),
+            progress_entry("c", "c_s1e2", 40, 100, 50),
+        ];
+        assert!(merge_cloud_progress_into_local(&kv, &cloud));
+        let map = load_local_progress_inner(&kv);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["a"].position, 100);
+        assert_eq!(map["b"].position, 400);
+        assert_eq!(map["c_s1e2"].position, 40);
+        assert!(!merge_cloud_progress_into_local(&kv, &cloud));
+
+        let cloud2 = vec![progress_entry("b", "b", 420, 1000, 350)];
+        let pending = vec![
+            ProgressPendingOp {
+                delete: false,
+                progress_key: "ttd".into(),
+                entry: Some(progress_entry("ttd", "ttd", 70, 100, 10)),
+                at: 1,
+            },
+            ProgressPendingOp {
+                delete: true,
+                progress_key: "b".into(),
+                entry: None,
+                at: 2,
+            },
+        ];
+        assert!(replace_local_progress_with_cloud(&kv, &cloud2, &pending));
+        let map = load_local_progress_inner(&kv);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("ttd"));
+        assert!(!map.contains_key("a"));
+        assert!(!map.contains_key("b"));
+        assert!(!replace_local_progress_with_cloud(&kv, &cloud2, &pending));
+    }
+
+    #[test]
+    fn sync_account_switch_clears_old_local_data_once() {
+        let kv = KvStore::open_in_memory().unwrap();
+        kv.namespace("watched")
+            .put_string("keys_json", Some("[\"tt1\"]"))
+            .unwrap();
+        kv.namespace("library")
+            .put_string("items_json", Some("[{\"content_id\":\"tt1\"}]"))
+            .unwrap();
+        kv.namespace("watch_progress")
+            .put_string("entries_json", Some("{}"))
+            .unwrap();
+        kv.namespace("addons")
+            .put_string("installed_json", Some("[]"))
+            .unwrap();
+        kv.namespace("sync_state")
+            .put_string("watched_1_a", Some("{}"))
+            .unwrap();
+        assert!(!ensure_sync_account(&kv, "a"));
+        assert_eq!(load_watched_keys_inner(&kv).len(), 1);
+        assert!(ensure_sync_account(&kv, "b"));
+        assert!(load_watched_keys_inner(&kv).is_empty());
+        assert!(load_local_library_inner(&kv).is_empty());
+        assert!(load_local_progress_inner(&kv).is_empty());
+        assert!(load_addons_inner(&kv).unwrap().is_empty());
+        assert!(!ensure_sync_account(&kv, "b"));
+        assert_eq!(
+            kv.namespace("sync_state")
+                .get_string("owner_uid")
+                .unwrap()
+                .as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn watched_sync_paginates_replaces_and_uses_delta_cursor() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        {
+            let mut st = server.shared.lock().unwrap();
+            st.watched_cursor = 50;
+            for i in 0..900 {
+                st.watched.push(movie_item(&format!("tt{i:07}")));
+            }
+            st.watched.push(SyncedWatchedItem {
+                content_id: "ttseries".into(),
+                content_type: "series".into(),
+                title: "S".into(),
+                season: Some(1),
+                episode: Some(2),
+                watched_at: 0,
+            });
+        }
+        save_watched_keys_inner(
+            &state.kv,
+            &["ttstale".to_string(), "tt0000000".to_string()],
+        )
+        .unwrap();
+        record_watched_pending(
+            &state.kv,
+            "user-1",
+            1,
+            WatchedPendingOp {
+                delete: false,
+                content_id: "ttlocal1".into(),
+                content_type: "movie".into(),
+                title: "Local".into(),
+                season: None,
+                episode: None,
+                watched_at: 10,
+            },
+        );
+        record_watched_pending(
+            &state.kv,
+            "user-1",
+            1,
+            WatchedPendingOp {
+                delete: true,
+                content_id: "tt0000005".into(),
+                content_type: "movie".into(),
+                title: String::new(),
+                season: None,
+                episode: None,
+                watched_at: 0,
+            },
+        );
+
+        let keys = block_on(list_watched_keys(bridge::State::new(state))).unwrap();
+        assert_eq!(keys.len(), 901);
+        assert!(keys.contains(&"ttseries:1:2".to_string()));
+        assert!(keys.contains(&"ttlocal1".to_string()));
+        assert!(keys.contains(&"tt0000000".to_string()));
+        assert!(!keys.contains(&"ttstale".to_string()));
+        assert!(!keys.contains(&"tt0000005".to_string()));
+        assert_eq!(load_watched_keys_inner(&state.kv), keys);
+        assert!(load_watched_pending(&state.kv, "user-1", 1).is_empty());
+        {
+            let st = server.shared.lock().unwrap();
+            assert_eq!(st.watched_page_calls, vec![1, 2]);
+            assert_eq!(st.push_watched_calls, 1);
+            assert_eq!(st.delete_watched_calls, 1);
+            assert_eq!(st.watched_cursor, 52);
+        }
+        let saved = load_watched_sync_state(&state.kv, "user-1", 1);
+        assert!(saved.initialized);
+        assert_eq!(saved.cursor, 52);
+
+        {
+            let mut st = server.shared.lock().unwrap();
+            st.watched_events.push(SyncedWatchedDeltaEvent {
+                event_id: 53,
+                operation: "delete".into(),
+                content_id: "tt0000001".into(),
+                content_type: "movie".into(),
+                title: String::new(),
+                season: None,
+                episode: None,
+                watched_at: 0,
+            });
+            st.watched_events.push(SyncedWatchedDeltaEvent {
+                event_id: 54,
+                operation: "upsert".into(),
+                content_id: "ttnew".into(),
+                content_type: "movie".into(),
+                title: "New".into(),
+                season: None,
+                episode: None,
+                watched_at: 20,
+            });
+            st.watched_cursor = 54;
+        }
+        let keys2 = block_on(list_watched_keys(bridge::State::new(state))).unwrap();
+        assert_eq!(keys2.len(), 901);
+        assert!(!keys2.contains(&"tt0000001".to_string()));
+        assert!(keys2.contains(&"ttnew".to_string()));
+        {
+            let st = server.shared.lock().unwrap();
+            assert_eq!(st.delta_since_calls, vec![52]);
+            assert_eq!(st.watched_page_calls, vec![1, 2]);
+        }
+        assert_eq!(load_watched_sync_state(&state.kv, "user-1", 1).cursor, 54);
+        assert_eq!(load_watched_keys_inner(&state.kv), keys2);
+    }
+
+    #[test]
+    fn watched_toggle_queues_pending_when_offline() {
+        let env = make_env();
+        let state = env.state();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead_url = format!("http://127.0.0.1:{dead_port}");
+        let client = SupabaseClient::new(SupabaseConfig::new(dead_url, "anon")).unwrap();
+        *state.supabase.write().unwrap() = Some(client);
+
+        let added = block_on(toggle_watched_item(
+            bridge::State::new(state),
+            "ttmovie".to_string(),
+            "movie".to_string(),
+            "Movie".to_string(),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert!(added);
+        let pending = load_watched_pending(&state.kv, "user-1", 1);
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].delete);
+        assert_eq!(pending[0].content_id, "ttmovie");
+
+        let keys = block_on(list_watched_keys(bridge::State::new(state))).unwrap();
+        assert!(keys.contains(&"ttmovie".to_string()));
+        assert_eq!(load_watched_pending(&state.kv, "user-1", 1).len(), 1);
+        assert!(!load_watched_sync_state(&state.kv, "user-1", 1).initialized);
+    }
+
+    #[test]
+    fn offline_changes_queue_pending_when_client_is_not_ready() {
+        let env = make_env();
+        let state = env.state();
+        *state.supabase.write().unwrap() = None;
+        let added = block_on(toggle_watched_item(
+            bridge::State::new(state),
+            "ttw".to_string(),
+            "movie".to_string(),
+            "W".to_string(),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert!(added);
+        assert_eq!(load_watched_pending(&state.kv, "user-1", 1).len(), 1);
+        let added_lib = block_on(toggle_library_item(
+            bridge::State::new(state),
+            serde_json::json!({
+                "content_id": "ttl",
+                "content_type": "movie",
+                "title": "L",
+            }),
+        ))
+        .unwrap();
+        assert!(added_lib);
+        assert_eq!(load_library_pending(&state.kv, "user-1", 1).len(), 1);
+        assert!(load_local_library_inner(&state.kv)[0].get("name").is_some());
+        let entry = progress_entry("ttp", "ttp", 500, 1000, 123);
+        upsert_watch_progress(bridge::State::new(state), entry, true).unwrap();
+        let pending = load_progress_pending(&state.kv, "user-1", 1);
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].delete);
+        assert_eq!(pending[0].progress_key, "ttp");
+        remove_watch_progress(bridge::State::new(state), "ttp".into()).unwrap();
+        let pending = load_progress_pending(&state.kv, "user-1", 1);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].delete);
+    }
+
+    #[test]
+    fn watched_sync_migrates_local_keys_to_empty_cloud() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        {
+            let mut st = server.shared.lock().unwrap();
+            st.watched_cursor = 7;
+        }
+        save_watched_keys_inner(
+            &state.kv,
+            &["tt1".to_string(), "tt2:1:2".to_string()],
+        )
+        .unwrap();
+        let keys = block_on(list_watched_keys(bridge::State::new(state))).unwrap();
+        assert_eq!(keys, vec!["tt1".to_string(), "tt2:1:2".to_string()]);
+        {
+            let st = server.shared.lock().unwrap();
+            assert_eq!(st.push_watched_calls, 1);
+            assert_eq!(st.watched.len(), 2);
+            assert_eq!(st.watched_cursor, 9);
+            assert_eq!(st.watched_page_calls, vec![1]);
+        }
+        let saved = load_watched_sync_state(&state.kv, "user-1", 1);
+        assert!(saved.initialized);
+        assert_eq!(saved.cursor, 7);
+        assert_eq!(load_watched_keys_inner(&state.kv).len(), 2);
+    }
+
+    #[test]
+    fn library_sync_migrates_empty_cloud_and_applies_remote_clear() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        save_local_library_inner(
+            &state.kv,
+            &[serde_json::json!({
+                "content_id": "tt1",
+                "content_type": "movie",
+                "title": "One",
+                "poster": "p",
+            })],
+        )
+        .unwrap();
+        let items = block_on(pull_account_library(bridge::State::new(state))).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "One");
+        {
+            let st = server.shared.lock().unwrap();
+            let pushed = st.last_library_push.as_ref().unwrap();
+            assert_eq!(pushed.len(), 1);
+            assert_eq!(pushed[0]["content_id"], "tt1");
+            assert_eq!(pushed[0]["name"], "One");
+            assert_eq!(pushed[0]["poster_shape"], "POSTER");
+        }
+        server.shared.lock().unwrap().library.clear();
+        let items2 = block_on(pull_account_library(bridge::State::new(state))).unwrap();
+        assert!(items2.is_empty());
+        assert!(load_local_library_inner(&state.kv).is_empty());
+    }
+
+    #[test]
+    fn library_pull_paginates_and_push_uses_server_fields() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        {
+            let mut st = server.shared.lock().unwrap();
+            for i in 0..501 {
+                st.library.push(serde_json::json!({
+                    "content_id": format!("ttlib{i:04}"),
+                    "content_type": "movie",
+                    "name": format!("Movie {i}"),
+                    "poster_shape": "POSTER",
+                    "added_at": 1700000000 + i,
+                }));
+            }
+        }
+        save_local_library_inner(
+            &state.kv,
+            &[serde_json::json!({
+                "content_id": "old",
+                "content_type": "movie",
+                "title": "Old",
+            })],
+        )
+        .unwrap();
+        let items = block_on(pull_account_library(bridge::State::new(state))).unwrap();
+        assert_eq!(items.len(), 501);
+        assert_eq!(load_local_library_inner(&state.kv).len(), 501);
+        assert!(items.iter().all(|x| x["content_id"] != "old"));
+        assert_eq!(server.shared.lock().unwrap().library_offsets, vec![0, 500]);
+
+        let added = block_on(toggle_library_item(
+            bridge::State::new(state),
+            serde_json::json!({
+                "content_id": "tt999",
+                "content_type": "movie",
+                "title": "Dune",
+                "poster": "https://img/dune.jpg",
+                "imdb_rating": "8.7",
+            }),
+        ))
+        .unwrap();
+        assert!(added);
+        {
+            let st = server.shared.lock().unwrap();
+            let pushed = st.last_library_push.as_ref().unwrap();
+            assert_eq!(pushed.len(), 1);
+            let p = &pushed[0];
+            assert_eq!(p["content_id"], "tt999");
+            assert_eq!(p["name"], "Dune");
+            assert_eq!(p["poster"], "https://img/dune.jpg");
+            assert_eq!(p["poster_shape"], "POSTER");
+            assert!(p["added_at"].as_i64().unwrap() > 0);
+            let rating = p["imdb_rating"].as_f64().unwrap();
+            assert!((rating - 8.7).abs() < 1e-6);
+            assert!(p.get("title").is_none());
+            assert_eq!(st.library.len(), 502);
+        }
+        let local = load_local_library_inner(&state.kv);
+        assert_eq!(local.len(), 502);
+        assert_eq!(local[0]["content_id"], "tt999");
+        assert!(load_library_pending(&state.kv, "user-1", 1).is_empty());
+
+        let removed = block_on(toggle_library_item(
+            bridge::State::new(state),
+            serde_json::json!({"content_id": "tt999", "content_type": "movie"}),
+        ))
+        .unwrap();
+        assert!(!removed);
+        assert_eq!(load_local_library_inner(&state.kv).len(), 501);
+        assert_eq!(server.shared.lock().unwrap().library.len(), 501);
+    }
+
+    #[test]
+    fn addons_sync_migrates_empty_cloud_and_tracks_remote_clear() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        let manifest_url = format!("{}/manifest.json", server.url);
+        let manifest_json = serde_json::json!({
+            "id": "org.test",
+            "name": "Test Addon",
+            "description": "Test",
+            "version": "1.0.0",
+            "resources": ["catalog"],
+            "types": ["movie"],
+            "catalogs": [{"type": "movie", "id": "top", "name": "Top"}],
+            "idPrefixes": ["tt"],
+        });
+        {
+            let mut st = server.shared.lock().unwrap();
+            st.manifest = manifest_json.clone();
+        }
+        let manifest = AddonManifest::parse(&manifest_url, &manifest_json.to_string()).unwrap();
+        let local_list = vec![StoredAddon {
+            manifest_url: manifest_url.clone(),
+            manifest,
+            enabled: true,
+        }];
+        save_addons_inner(&state.kv, &local_list).unwrap();
+
+        // Fresh empty cloud profile: local addons migrate up.
+        let none = block_on(sync_addons_from_cloud(bridge::State::new(state))).unwrap();
+        assert!(none.is_none());
+        {
+            let st = server.shared.lock().unwrap();
+            assert_eq!(st.addons_push_calls, 1);
+            let pushed = st.last_addons_push.as_ref().unwrap();
+            assert_eq!(pushed.as_array().unwrap().len(), 1);
+            assert_eq!(pushed[0]["url"], manifest_url);
+            assert_eq!(pushed[0]["enabled"], true);
+        }
+        assert_eq!(load_addons_inner(&state.kv).unwrap().len(), 1);
+
+        // Same account, cloud list cleared remotely: local list clears too.
+        let cleared = block_on(sync_addons_from_cloud(bridge::State::new(state))).unwrap();
+        assert!(cleared.expect("empty list pushed").is_empty());
+        assert!(load_addons_inner(&state.kv).unwrap().is_empty());
+
+        // Cloud list returns: manifests resolve and get saved.
+        {
+            let mut st = server.shared.lock().unwrap();
+            st.addons = vec![serde_json::json!({
+                "url": manifest_url.clone(),
+                "name": "Test Addon",
+                "enabled": true,
+                "sort_order": 0,
+            })];
+        }
+        let synced = block_on(sync_addons_from_cloud(bridge::State::new(state))).unwrap();
+        let list = synced.expect("cloud addons saved");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].manifest.name, "Test Addon");
+        assert_eq!(list[0].manifest_url, manifest_url);
+        assert!(list[0].enabled);
+        assert_eq!(load_addons_inner(&state.kv).unwrap().len(), 1);
+        assert!(load_addons_pending(&state.kv, "user-1", 1).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod continue_tests {
+    use super::*;
+
+    fn entry(
+        cid: &str,
+        position: i64,
+        duration: i64,
+        last_watched: i64,
+    ) -> WatchProgressSyncEntry {
+        WatchProgressSyncEntry {
+            content_id: cid.to_string(),
+            content_type: "movie".to_string(),
+            video_id: cid.to_string(),
+            season: None,
+            episode: None,
+            position,
+            duration,
+            last_watched,
+            progress_key: cid.to_string(),
+        }
+    }
+
+    #[test]
+    fn select_continue_watching_keeps_more_than_twenty_and_caps_at_limit() {
+        let entries: Vec<_> = (0..25)
+            .map(|i| entry(&format!("tt{i}"), 1000, 10000, i))
+            .collect();
+        let picked = select_continue_watching(entries, CONTINUE_WATCHING_LIMIT);
+        assert_eq!(picked.len(), 25);
+        assert_eq!(picked[0].content_id, "tt24");
+
+        let many: Vec<_> = (0..305)
+            .map(|i| entry(&format!("tt{i}"), 1000, 10000, i))
+            .collect();
+        assert_eq!(
+            select_continue_watching(many, CONTINUE_WATCHING_LIMIT).len(),
+            CONTINUE_WATCHING_LIMIT
+        );
+    }
+
+    #[test]
+    fn select_continue_watching_skips_finished_and_keeps_newest_per_title() {
+        let entries = vec![
+            entry("tt1", 0, 10000, 50),
+            entry("tt2", 9500, 10000, 40),
+            entry("tt3", 2000, 10000, 30),
+            entry("tt3", 6000, 10000, 10),
+            entry("tt4", 1000, 0, 20),
+        ];
+        let picked = select_continue_watching(entries, CONTINUE_WATCHING_LIMIT);
+        let ids: Vec<&str> = picked.iter().map(|e| e.content_id.as_str()).collect();
+        assert_eq!(ids, vec!["tt3", "tt4"]);
+        assert_eq!(picked[0].position, 2000);
     }
 }

@@ -22,15 +22,24 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 
 - Nativt UI i Rust med Slint. Ingen WebView, ingen browserproces.
 - **Hjem**: kataloger fra installerede addons og "Fortsæt med at se".
+- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med (op til 300).
 - **Søg**: søgning på film og serier med gemt søgehistorik.
+- **Opdatering**: appen tjekker GitHub for en ny release ved opstart og viser en bjælke med "Opdater".
 - **Detalje**: backdrop, beskrivelse, sæsoner og afsnit, bibliotek og
   set-markering.
+- Set-markerede film og serier har et hak i øverste højre hjørne af
+  plakaten.
 - **Streams**: streams fra addons, klar til afspilning i den indbyggede
   libmpv-afspiller.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
   hastighed, undertekstforsinkelse, Auto Sync (hent tekstlinjer og vælg den
   linje der passer til tiden), fuldskærm og en kontrolbar der kan maksimeres
-  med dobbeltklik.
+  med dobbeltklik. Klik på videoen skifter mellem play og pause. I et
+  almindeligt vindue bliver kontrolbaren liggende, så længe musen er over
+  videoen; i fuldskærm vises den, når musen rører sig, og skjules efter 4
+  sekunder uden bevægelse. Kontrolbaren skjules, når et andet program er det
+  aktive vindue. Knapperne på kontrolbaren følger med, mens man trækker i
+  vinduets kanter.
 - **GPU til video**: vælg adapter i Indstillinger → GPU til video (sendes til
   mpv som `d3d11-adapter`).
 - **Buffer**: vælg bufferstørrelse (36–768 MB) og forspring (10–60 s) i
@@ -40,7 +49,10 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
 - **Konto**: log ind med Nuvio-konto eller fortsæt som gæst. Server-URL kan
-  skiftes.
+  skiftes. Set-markering, "Fortsæt med at se", bibliotek og addons
+  synkroniseres med kontoen (set-historik i sider à 900 med delta, bibliotek
+  i sider à 500). Ændringer, der ikke kan sendes, prøves igen ved næste
+  synkronisering.
 - **Sprog**: dansk og engelsk. Dansk er standard.
 - **Crash-log**: panics og hændelser skrives til `crash.log`.
 
@@ -83,7 +95,9 @@ Ved manuel release:
 
 ## Tastatur og mus
 
-Afspilleren (video):
+Afspilleren (video og kontrolbar). Tastaturgenvejene virker, uanset om
+videoen, kontrolbaren eller hovedvinduet har fokus. Mus virker kun på
+videoen:
 
 | Handling | Effekt |
 | --- | --- |
@@ -91,11 +105,16 @@ Afspilleren (video):
 | ← / → | Spring −10 s / +10 s |
 | ↑ / ↓ | Lydstyrke +5 % / −5 % |
 | M | Slå lyd fra/til |
+| N eller Shift+N | Næste afsnit (søger kilde, ellers streamlisten) |
 | F eller Enter | Fuldskærm |
 | Esc | Luk afspilleren |
 | Højreklik | Vis kontrolbaren |
 | Dobbeltklik | Fuldskærm |
 | Musehjul | Lydstyrke |
+
+I et almindeligt vindue bliver kontrolbaren liggende, så længe musen er
+over videoen. I fuldskærm vises den, når musen rører sig, og skjules efter
+4 sekunder uden bevægelse.
 
 Hovedvinduet:
 
@@ -106,9 +125,13 @@ Hovedvinduet:
 
 ## Opdateringer
 
-Appen henter ikke automatisk opdateringer fra upstream-repoet, fordi det ville
-overskrive denne exe. Sæt miljøvariablen `NUVIO_UPSTREAM_UPDATES=1` for at slå
-opdateringstjek mod upstream til igen.
+Appen tjekker GitHub-repoet `cronner/nuvio-rust` for en ny release ved opstart.
+Er der en ny version, viser den en bjælke øverst med "Opdater" og "Senere".
+Indstillinger → Om viser status og knapper. "Opdater" henter den nye exe,
+udskifter den og genstarter appen. Repoet skal være offentligt, og der skal
+være en publiceret GitHub Release. Ved en ny udgivelse skal versionen i
+`Cargo.toml` hæves, og der skal pushes et tag `vX.Y.Z`, så release-workflowen
+bygger den rigtige exe. Sæt `NUVIO_DISABLE_UPDATES=1` for at slå opdatering fra.
 
 ## Data og log
 

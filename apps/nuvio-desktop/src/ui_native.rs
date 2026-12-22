@@ -1,7 +1,8 @@
 //! Native Slint front end (no WebView2 / Chromium).
 //!
 //! The UI is Slint. Video is drawn by libmpv in a child window of the main
-//! window, and the player controls are a second Slint window on top.
+//! window, and the player controls are an owned Slint overlay window that
+//! stays glued to the bottom of the main window.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,6 +44,12 @@ mod win {
     pub fn install_subclass(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
     pub fn install_shell_hook(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
     pub fn hook_bar_window(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
+    pub fn set_bar_height(_h: u32) {}
+    pub fn release_bar() {}
+    pub fn hook_banner_window(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
+    pub fn set_banner_region(_w: u32, _h: u32, _radius: u32) {}
+    pub fn set_banner_rect(_x: i32, _y: i32, _w: u32, _h: u32) {}
+    pub fn release_banner() {}
     pub fn hook_child_windows(_parent: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
     pub fn set_player_active(_on: bool) {}
     pub fn set_bar_menu_open(_on: bool) {}
@@ -56,6 +63,12 @@ mod win {
     pub fn main_visible(_hwnd: Hwnd) -> bool {
         true
     }
+    pub fn app_is_active(_hwnd: Hwnd) -> bool {
+        true
+    }
+    pub fn local_date() -> Option<(i32, i32, i32)> {
+        None
+    }
     pub fn focus(_hwnd: Hwnd) {}
     pub fn focus_raw(_hwnd: Hwnd) {}
 }
@@ -68,16 +81,34 @@ const PAGE_DETAIL: i32 = 4;
 const PAGE_STREAMS: i32 = 5;
 const PAGE_SETTINGS: i32 = 6;
 const PAGE_ADDONS: i32 = 7;
+const PAGE_CONTINUE: i32 = 8;
 
-const GRID_COLS: usize = 6;
-const HISTORY_COLS: usize = GRID_COLS;
 const HISTORY_MAX: usize = 8;
+// All recent searches go into one row; the view wraps it like the poster grids.
+const HISTORY_COLS: usize = HISTORY_MAX;
 
 /// Auto Sync: the viewer reacts a little after the line starts, so the chosen
 /// subtitle line is aligned 300 ms before the captured time (same as the
 /// official Nuvio player).
 const SUB_AUTO_SYNC_COMPENSATION_MS: i64 = 300;
 const SUB_SYNC_NEAREST_MAX: usize = 5;
+
+// Next-episode card: logical size at bar scale 1.0 (292 px wide, 62 px tall,
+// 77 px with a status line — the official desktop card's width and content).
+const BANNER_W: f32 = 292.0;
+const BANNER_H: f32 = 62.0;
+const BANNER_H_STATUS: f32 = 77.0;
+// Official default threshold: position / duration >= 99 % (official clamps
+// 97..100 %) of an episode longer than 60 s.
+const NEXT_EPISODE_THRESHOLD: f64 = 0.99;
+// Official next-episode source search: settles after this long with the
+// streams that have arrived (streamAutoPlayTimeoutSeconds default is 3 s).
+const NEXT_EPISODE_SEARCH_MS: u64 = 3000;
+// Next-episode countdown before the matching stream starts (official: 3 s).
+const NEXT_EPISODE_COUNTDOWN_SECS: u8 = 3;
+// Next-episode stream events use their own generation range so they never
+// collide with the streams page search (which counts from 0).
+const NEXT_SEARCH_GEN_BASE: u64 = 1 << 40;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum VideoAction {
@@ -87,6 +118,8 @@ pub(crate) enum VideoAction {
     ToggleFullscreen,
     ShowBar,
     Mute,
+    NextEpisode,
+    DismissNext,
     Close,
 }
 
@@ -102,6 +135,7 @@ enum BarAct {
     SeekBack,
     SeekForward,
     SeekTo(f64),
+    SeekPreview(f64),
     Volume(f64),
     ToggleMenu(i32),
     AudioPicked(String),
@@ -114,6 +148,7 @@ enum BarAct {
     SyncCuePicked(String),
     ToggleFullscreen,
     ToggleMaximize,
+    NextEpisode,
     Close,
 }
 
@@ -125,6 +160,13 @@ enum Msg {
     SearchAck { seq: u64, result: Result<usize, String> },
     Detail(String, String, Result<Value, String>),
     StreamAck { search_gen: u64, result: Result<usize, String> },
+    NextStreamAck { search_gen: u64, result: Result<usize, String> },
+    NextEp {
+        content_id: String,
+        season: i32,
+        episode: i32,
+        result: Result<Value, String>,
+    },
     WatchedKeys(Result<Vec<String>, String>),
     WatchedToggled(Result<bool, String>),
     LibraryPulled(Result<Vec<Value>, String>),
@@ -134,6 +176,8 @@ enum Msg {
     AddonSubs(Result<Vec<AddonSubDto>, String>),
     SubtitleCues { generation: u64, result: Result<Vec<crate::player_assets::SubtitleCueItem>, String> },
     SettingsSaved(Result<(), String>),
+    UpdateChecked(Result<crate::updater::AppUpdateInfo, String>),
+    UpdateInstalled(Result<(), String>),
     Image { url: String, result: Result<ImgPayload, String> },
     Video(VideoAction),
     Bar(BarAct),
@@ -298,32 +342,6 @@ struct TrackDto {
     external: bool,
 }
 
-#[derive(Deserialize, Default)]
-struct PlayerStateDto {
-    #[serde(default)]
-    paused: bool,
-    #[serde(default)]
-    buffering: bool,
-    #[serde(default)]
-    loading: bool,
-    #[serde(default)]
-    ended: bool,
-    #[serde(default)]
-    position_secs: f64,
-    #[serde(default)]
-    duration_secs: f64,
-    #[serde(default)]
-    buffered_secs: f64,
-    #[serde(default)]
-    volume: f64,
-    #[serde(default)]
-    speed: f64,
-    #[serde(default)]
-    audio_tracks: Vec<TrackDto>,
-    #[serde(default)]
-    subtitle_tracks: Vec<TrackDto>,
-}
-
 #[derive(Deserialize, Clone, Default)]
 struct AddonSubDto {
     #[serde(default)]
@@ -367,9 +385,12 @@ struct StreamChoice {
     provider: String,
     name: String,
     detail: String,
+    meta: String,
+    quality: &'static str,
     playable: bool,
     url: String,
     headers: Option<HashMap<String, String>>,
+    binge_group: Option<String>,
 }
 
 #[derive(Clone)]
@@ -380,6 +401,7 @@ struct EpisodeData {
     title: String,
     overview: String,
     thumb: Option<String>,
+    released: Option<String>,
 }
 
 #[derive(Clone)]
@@ -417,15 +439,13 @@ struct GridSection {
 struct CardGrid {
     model: Rc<VecModel<Section>>,
     sections: Vec<GridSection>,
-    cols: usize,
 }
 
 impl CardGrid {
-    fn new(cols: usize) -> Self {
+    fn new() -> Self {
         Self {
             model: Rc::new(VecModel::from(Vec::<Section>::new())),
             sections: Vec::new(),
-            cols,
         }
     }
 
@@ -434,22 +454,18 @@ impl CardGrid {
         self.model.set_vec(Vec::<Section>::new());
     }
 
+    /// One row per section. The Slint FlexboxLayout wraps the cards to the
+    /// available width, so a section can hold any number of cards.
     fn build_section(
-        cols: usize,
         title: String,
         subtitle: String,
         items: Vec<CardItem>,
         urls: Vec<Option<String>>,
     ) -> (Section, GridSection) {
-        let mut row_models = Vec::new();
-        let mut rows = Vec::new();
-        for chunk in items.chunks(cols.max(1)) {
-            let m = Rc::new(VecModel::from(chunk.to_vec()));
-            rows.push(CardRow {
-                cards: ModelRc::from(m.clone()),
-            });
-            row_models.push(m);
-        }
+        let m = Rc::new(VecModel::from(items.clone()));
+        let rows = vec![CardRow {
+            cards: ModelRc::from(m.clone()),
+        }];
         let section = Section {
             title: title.into(),
             subtitle: subtitle.into(),
@@ -460,7 +476,7 @@ impl CardGrid {
             GridSection {
                 items,
                 urls,
-                row_models,
+                row_models: vec![m],
             },
         )
     }
@@ -475,8 +491,7 @@ impl CardGrid {
         if items.is_empty() {
             return;
         }
-        let (section, grid) =
-            Self::build_section(self.cols, title, subtitle, items, urls);
+        let (section, grid) = Self::build_section(title, subtitle, items, urls);
         self.model.push(section);
         self.sections.push(grid);
     }
@@ -488,8 +503,7 @@ impl CardGrid {
             if items.is_empty() {
                 continue;
             }
-            let (section, grid) =
-                Self::build_section(self.cols, title, subtitle, items, urls);
+            let (section, grid) = Self::build_section(title, subtitle, items, urls);
             out.push(section);
             self.sections.push(grid);
         }
@@ -497,17 +511,31 @@ impl CardGrid {
     }
 
     fn apply_image(&mut self, url: &str, image: &Image) {
-        let cols = self.cols.max(1);
         for sec in &mut self.sections {
             for (i, u) in sec.urls.iter().enumerate() {
                 if u.as_deref() == Some(url) {
                     if let Some(item) = sec.items.get_mut(i) {
                         item.image = image.clone();
-                        let row = i / cols;
-                        let col = i % cols;
-                        if let Some(m) = sec.row_models.get(row) {
-                            m.set_row_data(col, item.clone());
+                        if let Some(m) = sec.row_models.first() {
+                            m.set_row_data(i, item.clone());
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Updates the watched check on the existing cards in place, so the
+    /// grid keeps its scroll position (no section rebuild).
+    fn set_watched(&mut self, watched: &HashSet<String>) {
+        for sec in &mut self.sections {
+            for (i, item) in sec.items.iter_mut().enumerate() {
+                let id = item.key.rsplit('|').next().unwrap_or("");
+                let want = watched.contains(id);
+                if item.watched != want {
+                    item.watched = want;
+                    if let Some(m) = sec.row_models.first() {
+                        m.set_row_data(i, item.clone());
                     }
                 }
             }
@@ -721,8 +749,10 @@ fn load_icons(ico: Ico) {
     ico.set_home(svg(include_bytes!("../ui-native/icons/home.svg")));
     ico.set_search(svg(include_bytes!("../ui-native/icons/search.svg")));
     ico.set_library(svg(include_bytes!("../ui-native/icons/library.svg")));
+    ico.set_continue_watching(svg(include_bytes!("../ui-native/icons/continue.svg")));
     ico.set_settings(svg(include_bytes!("../ui-native/icons/settings.svg")));
     ico.set_logout(svg(include_bytes!("../ui-native/icons/logout.svg")));
+    ico.set_login(svg(include_bytes!("../ui-native/icons/login.svg")));
     ico.set_play(svg(include_bytes!("../ui-native/icons/play.svg")));
     ico.set_play_light(svg(include_bytes!("../ui-native/icons/play-light.svg")));
     ico.set_pause(svg(include_bytes!("../ui-native/icons/pause.svg")));
@@ -730,11 +760,26 @@ fn load_icons(ico: Ico) {
     ico.set_audio(svg(include_bytes!("../ui-native/icons/audio.svg")));
     ico.set_subtitles(svg(include_bytes!("../ui-native/icons/subtitles.svg")));
     ico.set_fullscreen(svg(include_bytes!("../ui-native/icons/fullscreen.svg")));
+    ico.set_fullscreen_exit(svg(include_bytes!(
+        "../ui-native/icons/fullscreen-exit.svg"
+    )));
     ico.set_close(svg(include_bytes!("../ui-native/icons/close.svg")));
     ico.set_refresh(svg(include_bytes!("../ui-native/icons/refresh.svg")));
     ico.set_trash(svg(include_bytes!("../ui-native/icons/trash.svg")));
     ico.set_back(svg(include_bytes!("../ui-native/icons/back.svg")));
     ico.set_add(svg(include_bytes!("../ui-native/icons/add.svg")));
+    ico.set_back10(svg(include_bytes!("../ui-native/icons/back10.svg")));
+    ico.set_forward10(svg(include_bytes!("../ui-native/icons/forward10.svg")));
+    ico.set_mute(svg(include_bytes!("../ui-native/icons/mute.svg")));
+    ico.set_speed(svg(include_bytes!("../ui-native/icons/speed.svg")));
+    ico.set_check(svg(include_bytes!("../ui-native/icons/check.svg")));
+    ico.set_bookmark(svg(include_bytes!("../ui-native/icons/bookmark.svg")));
+    ico.set_bookmark_fill(svg(include_bytes!("../ui-native/icons/bookmark-fill.svg")));
+    ico.set_sync(svg(include_bytes!("../ui-native/icons/sync.svg")));
+    ico.set_spinner(svg(include_bytes!("../ui-native/icons/spinner.svg")));
+    ico.set_arrow_up(svg(include_bytes!("../ui-native/icons/arrow-up.svg")));
+    ico.set_arrow_down(svg(include_bytes!("../ui-native/icons/arrow-down.svg")));
+    ico.set_skip_next(svg(include_bytes!("../ui-native/icons/skip-next.svg")));
     ico.set_logo(app_icon());
 }
 
@@ -763,10 +808,271 @@ fn fmt_speed(speed: f64) -> String {
     format!("{rounded}x")
 }
 
+/// FNV-1a step for the cheap content signatures of the player menu models.
+fn fnv1a(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+/// Hashes the track fields that the player menu shows.
+fn fnv_tracks(h: &mut u64, tracks: &[TrackDto]) {
+    for t in tracks {
+        fnv1a(h, &t.id.to_le_bytes());
+        fnv1a(h, t.title.as_bytes());
+        fnv1a(h, t.lang.as_bytes());
+        fnv1a(h, &[t.selected as u8, t.external as u8]);
+    }
+}
+
 fn progress_key_for(content_id: &str, season: Option<i32>, episode: Option<i32>) -> String {
     match (season, episode) {
         (Some(s), Some(e)) => format!("{content_id}_s{s}e{e}"),
         _ => content_id.to_string(),
+    }
+}
+
+/// Quality buckets, best first. "other" holds streams with no quality tag.
+const STREAM_QUALITIES: [&str; 6] = [
+    "4K", "1440p", "1080p", "720p", "SD", "other",
+];
+
+/// Quality bucket of a stream, read from its name, title and description.
+/// Returns "4K", "1440p", "1080p", "720p", "SD" or "other" when the text has
+/// no quality tag. The best tag wins when a text holds more than one.
+fn stream_quality(text: &str) -> &'static str {
+    let mut best = 9u8;
+    let mut out = "other";
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let (rank, label) = match tok.to_ascii_lowercase().as_str() {
+            "2160p" | "4k" | "uhd" => (0u8, "4K"),
+            "1440p" => (1, "1440p"),
+            "1080p" | "fhd" => (2, "1080p"),
+            "720p" => (3, "720p"),
+            "480p" | "360p" | "sd" => (4, "SD"),
+            _ => continue,
+        };
+        if rank < best {
+            best = rank;
+            out = label;
+        }
+    }
+    out
+}
+
+/// Splits the raw stream lines into the long text lines (title, file name)
+/// and the short info lines marked with an emoji (size, language).
+fn split_stream_detail(parts: &[String]) -> (String, String) {
+    let is_meta = |l: &str| {
+        l.chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii() && !c.is_alphanumeric())
+            && l.chars().count() <= 32
+    };
+    let lines: Vec<&str> = parts
+        .iter()
+        .flat_map(|p| p.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let all_meta = lines.iter().all(|l| is_meta(l));
+    let body: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| all_meta || !is_meta(l))
+        .collect();
+    let meta: Vec<&str> = if all_meta {
+        Vec::new()
+    } else {
+        lines.iter().copied().filter(|l| is_meta(l)).collect()
+    };
+    (body.join("\n"), meta.join(" · "))
+}
+
+/// Groups meta `videos` into seasons with sorted, de-duplicated episodes.
+/// Used by the detail page and by the next-episode lookup.
+fn parse_episode_groups(id: &str, videos: &[Value]) -> Vec<SeasonGroup> {
+    let mut eps_by_season: BTreeMap<i32, Vec<EpisodeData>> = BTreeMap::new();
+    for v in videos {
+        let season = v
+            .get("season")
+            .or_else(|| v.get("season_number"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0) as i32;
+        let episode = v
+            .get("episode")
+            .or_else(|| v.get("number"))
+            .or_else(|| v.get("episode_number"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0) as i32;
+        let vid = vstr(v, &["id"]).unwrap_or_default();
+        let entry = EpisodeData {
+            id: if vid.is_empty() {
+                format!("{}:{}:{}", id, season, episode)
+            } else {
+                vid
+            },
+            season,
+            episode,
+            title: vstr(v, &["title", "name"]).unwrap_or_default(),
+            overview: vstr(v, &["overview", "description"]).unwrap_or_default(),
+            thumb: url_opt(&vstr(v, &["thumbnail"])),
+            released: vstr(v, &["released", "air_date"]),
+        };
+        let list = eps_by_season.entry(season).or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.episode == entry.episode) {
+            *existing = entry;
+        } else {
+            list.push(entry);
+        }
+    }
+    for list in eps_by_season.values_mut() {
+        list.sort_by_key(|e| e.episode);
+    }
+    eps_by_season
+        .into_iter()
+        .map(|(number, episodes)| SeasonGroup { number, episodes })
+        .filter(|s| !s.episodes.is_empty())
+        .collect()
+}
+
+/// All episodes of all seasons, sorted like the official player's
+/// `computeNextEpisode`: by season number, then episode number.
+fn flatten_episodes(seasons: &[SeasonGroup]) -> Vec<EpisodeData> {
+    let mut all: Vec<EpisodeData> = seasons
+        .iter()
+        .flat_map(|s| s.episodes.iter().cloned())
+        .collect();
+    all.sort_by_key(|e| (e.season, e.episode));
+    all
+}
+
+/// The episode right after `(season, episode)` in the flattened list.
+fn next_episode_after(
+    all: &[EpisodeData],
+    season: i32,
+    episode: i32,
+) -> Option<EpisodeData> {
+    let idx = all
+        .iter()
+        .position(|e| e.season == season && e.episode == episode)?;
+    all.get(idx + 1).cloned()
+}
+
+/// Turns one addon's stream group into list choices (shared by the streams
+/// page and the next-episode source search).
+fn stream_choices(group: &StreamGroupDto) -> Vec<StreamChoice> {
+    let mut out = Vec::with_capacity(group.streams.len());
+    for s in &group.streams {
+        let url = match (&s.url, &s.info_hash) {
+            (Some(u), _) if !u.trim().is_empty() => u.trim().to_string(),
+            (_, Some(h)) if !h.trim().is_empty() => {
+                format!("magnet:?xt=urn:btih:{}", h.trim())
+            }
+            _ => String::new(),
+        };
+        let playable = !url.is_empty();
+        let name = s
+            .name
+            .clone()
+            .or_else(|| s.title.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Stream".to_string());
+        let mut detail_parts: Vec<String> = Vec::new();
+        if let Some(t) = s
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != name)
+        {
+            detail_parts.push(t.to_string());
+        }
+        if let Some(d) = s
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            detail_parts.push(d.to_string());
+        }
+        let (detail, meta) = split_stream_detail(&detail_parts);
+        let mut qtext = name.clone();
+        for extra in [&s.title, &s.description].into_iter().flatten() {
+            qtext.push(' ');
+            qtext.push_str(extra);
+        }
+        let quality = stream_quality(&qtext);
+        let hints = s.behavior_hints.as_ref();
+        let headers: Option<HashMap<String, String>> = hints
+            .and_then(|h| h.get("proxyHeaders"))
+            .and_then(|p| p.get("request"))
+            .and_then(|r| r.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str().map(|sv| (k.clone(), sv.to_string()))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .filter(|m| !m.is_empty());
+        let binge_group = hints
+            .and_then(|h| h.get("bingeGroup"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
+        out.push(StreamChoice {
+            provider: group.addon_name.clone(),
+            name,
+            detail,
+            meta,
+            quality,
+            playable,
+            url,
+            headers,
+            binge_group,
+        });
+    }
+    out
+}
+
+/// Official `hasEpisodeAired`: a missing or unreadable date counts as aired;
+/// otherwise YYYY-MM-DD must not be after today (local date).
+fn has_episode_aired(released: Option<&str>) -> bool {
+    let Some(raw) = released.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(head) = raw.get(..10) else {
+        return true;
+    };
+    let mut parts = head.split('-');
+    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return true;
+    };
+    let (Ok(y), Ok(m), Ok(d)) =
+        (y.parse::<i32>(), m.parse::<i32>(), d.parse::<i32>())
+    else {
+        return true;
+    };
+    let Some(today) = win::local_date() else {
+        return true;
+    };
+    (y, m, d) <= today
+}
+
+/// Responsive bar scale: `(k, pad, compact)` from the logical client width,
+/// with the same breakpoints as the official player's layout tiers.
+fn bar_tier(log_cw: f32) -> (f32, f32, bool) {
+    if log_cw >= 1440.0 {
+        (1.12, 28.0, false)
+    } else if log_cw >= 1024.0 {
+        (1.0, 24.0, false)
+    } else if log_cw >= 900.0 {
+        (0.92, 20.0, false)
+    } else {
+        (0.86, 14.0, true)
     }
 }
 
@@ -968,6 +1274,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_device_open(t("Åbn side", "Open page"));
     l.set_lang_switch(t("English", "Dansk"));
     l.set_nav_home(t("Hjem", "Home"));
+    l.set_nav_continue(t("Fortsæt", "Continue"));
     l.set_nav_search(t("Søg", "Search"));
     l.set_nav_library(t("Bibliotek", "Library"));
     l.set_nav_settings(t("Indstillinger", "Settings"));
@@ -975,6 +1282,10 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_home_title(t("Hjem", "Home"));
     l.set_refresh(t("Opdater", "Refresh"));
     l.set_home_continue(t("Fortsæt", "Continue watching"));
+    l.set_continue_empty(t(
+        "Du er ikke i gang med noget endnu.",
+        "You are not watching anything right now.",
+    ));
     l.set_home_loading(t("Indlæser…", "Loading…"));
     l.set_home_empty_title(t("Intet indhold endnu", "No content yet"));
     l.set_home_empty_body(t(
@@ -1048,10 +1359,9 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_settings_about(t("Om", "About"));
     l.set_settings_addons(t("Addons", "Addons"));
     l.set_settings_addons_open(t("Administrer addons", "Manage addons"));
-    l.set_settings_updates_off(t(
-        "Opdateringer fra upstream er slået fra i denne udgave.",
-        "Upstream updates are disabled in this build.",
-    ));
+    l.set_update_now(t("Opdater", "Update"));
+    l.set_update_later(t("Senere", "Later"));
+    l.set_update_check(t("Tjek for opdatering", "Check for updates"));
     l.set_addons_title(t("Addons", "Addons"));
     l.set_addons_placeholder(t("https://.../manifest.json", "https://.../manifest.json"));
     l.set_addons_add(t("Tilføj", "Add"));
@@ -1093,6 +1403,9 @@ fn player_labels(en: bool) -> PlayerLabels {
         loading: t("Indlæser…", "Loading…"),
         buffering: t("Bufferer…", "Buffering…"),
         fullscreen: t("Fuldskærm", "Fullscreen"),
+        exit_fullscreen: t("Forlad fuldskærm", "Exit fullscreen"),
+        next_episode: t("Næste afsnit", "Next episode"),
+        watch: t("Se", "Watch"),
         close: t("Luk", "Close"),
         play: t("Afspil", "Play"),
         pause: t("Pause", "Pause"),
@@ -1114,6 +1427,7 @@ fn player_labels(en: bool) -> PlayerLabels {
 struct Ctl {
     app: Rc<AppWindow>,
     bar: Rc<PlayerBar>,
+    banner: Rc<NextBanner>,
     rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
     rx_msg: Receiver<Msg>,
@@ -1124,6 +1438,9 @@ struct Ctl {
     detail_return_page: i32,
     // auth / account
     account_email: Option<String>,
+    /// True while the backend session is a guest session
+    /// (`AuthStatusResponse::is_guest`), not derived from the email.
+    account_is_guest: bool,
     account_profile: String,
     account_label: String,
     account_text: String,
@@ -1140,8 +1457,8 @@ struct Ctl {
     previews: HashMap<String, MetaDto>,
     cw_cards: BTreeMap<usize, CwCardDto>,
     cw_by_key: HashMap<String, usize>,
-    cw_model: Rc<VecModel<CardItem>>,
-    cw_items: Vec<CardItem>,
+    cw_model: Rc<VecModel<ContinueItem>>,
+    cw_items: Vec<ContinueItem>,
     cw_urls: Vec<Option<String>>,
     /// Generation of the newest Continue-watching refresh.
     cw_gen: u64,
@@ -1173,6 +1490,13 @@ struct Ctl {
     watched: HashSet<String>,
     library_ids: HashSet<String>,
     progress: HashMap<String, crate::WatchProgressSyncEntry>,
+    // app update (GitHub releases)
+    update_info: Option<crate::updater::AppUpdateInfo>,
+    update_checking: bool,
+    update_busy: bool,
+    update_progress: f32,
+    update_error: Option<String>,
+    update_dismissed: bool,
     // detail
     detail: Option<DetailData>,
     detail_req: Option<(String, String)>,
@@ -1186,6 +1510,8 @@ struct Ctl {
     // streams
     streams: Vec<StreamChoice>,
     streams_model: Rc<VecModel<StreamItem>>,
+    streams_cats_model: Rc<VecModel<StreamCat>>,
+    streams_filter: &'static str,
     streams_ctx: Option<PlayTarget>,
     streams_gen: u64,
     streams_loading: bool,
@@ -1208,6 +1534,10 @@ struct Ctl {
     addon_subs: Vec<AddonSubDto>,
     player_menu: i32,
     sub_delay_ms: i64,
+    // Signatures of the player menu models (see sync_bar_models)
+    audio_sig: u64,
+    subs_sig: u64,
+    speed_sig: u64,
     // Auto Sync state for the subtitle menu
     sync_gen: u64,
     sync_for: Option<usize>,
@@ -1217,9 +1547,27 @@ struct Ctl {
     sync_cues: Vec<crate::player_assets::SubtitleCueItem>,
     bar_visible: bool,
     last_activity_seen: u64,
+    last_cursor_pos: (i32, i32),
     last_bar_geom: (i32, i32, u32, u32),
     last_pos_secs: u64,
     last_dur_secs: u64,
+    // next episode button + card
+    next_ep: Option<PlayTarget>,
+    next_thumb_url: Option<String>,
+    next_released: Option<String>,
+    next_aired: bool,
+    current_binge_group: Option<String>,
+    next_search_gen: u64,
+    next_searching: bool,
+    next_search_deadline: u64,
+    next_candidates: Vec<StreamChoice>,
+    next_picked: Option<StreamChoice>,
+    next_countdown: Option<u8>,
+    next_countdown_at: u64,
+    next_dismissed: bool,
+    banner_visible: bool,
+    banner_enabled: bool,
+    last_banner_geom: (i32, i32, u32, u32),
     main_hwnd: isize,
     last_main_size: (u32, u32),
     // page history for the mouse back/forward buttons
@@ -1229,6 +1577,7 @@ struct Ctl {
     video_host_hwnd: isize,
     last_child_scan_ms: u64,
     streams_from_detail: bool,
+    streams_from_page: i32,
     addon_logos: Vec<Option<String>>,
     auto_marked: bool,
     last_progress_sync: Instant,
@@ -1306,17 +1655,17 @@ impl Ctl {
         }
     }
 
-    /// Sidebar and settings account label. The guest name follows the language.
+    /// Sidebar and settings account card. The guest name follows the language
+    /// and `is-guest` comes from the backend auth status, not from the email.
+    /// Safe to call at any time.
     fn update_account_label(&mut self) {
-        if self.account_email.is_none()
-            && self.account_profile.is_empty()
-            && self.account_label.is_empty()
-        {
-            return;
-        }
-        let who = match &self.account_email {
-            Some(email) => email.clone(),
-            None => self.t("Gæst", "Guest"),
+        self.app.set_is_guest(self.account_is_guest);
+        let who = if self.account_is_guest {
+            self.t("Gæst", "Guest")
+        } else if let Some(email) = &self.account_email {
+            email.clone()
+        } else {
+            self.t("Konto", "Account")
         };
         let label = if self.account_profile.is_empty() {
             who.clone()
@@ -1333,10 +1682,12 @@ impl Ctl {
         self.app.set_account_text(shared(&self.account_text));
     }
 
-    fn apply_all_labels(&self) {
+    fn apply_all_labels(&mut self) {
         apply_labels(&self.app, self.lang_en);
         self.bar.set_labels(player_labels(self.lang_en));
+        self.banner.set_labels(player_labels(self.lang_en));
         self.bar.set_win_title(player_window_title(self.lang_en));
+        self.refresh_banner_status();
         self.push_sync_state();
         self.app
             .set_account_lang(shared(if self.lang_en { "en" } else { "da" }));
@@ -1348,6 +1699,7 @@ impl Ctl {
             };
             self.app.global::<L>().set_home_empty_body(shared(&body));
         }
+        self.refresh_update_ui();
     }
 
     // ----- images -----
@@ -1451,6 +1803,10 @@ impl Ctl {
                 if self.detail_backdrop_url.as_deref() == Some(url) {
                     self.app.set_detail_backdrop(image.clone());
                 }
+                // next-episode card thumbnail
+                if self.next_thumb_url.as_deref() == Some(url) {
+                    self.banner.set_thumb(image.clone());
+                }
                 // episode thumbnails
                 for (i, ep) in self.detail_episodes.iter().enumerate() {
                     if ep.thumb.as_deref() == Some(url) {
@@ -1529,6 +1885,7 @@ impl Ctl {
                 } else {
                     String::new()
                 };
+                let watched = self.card_watched(&item.id);
                 items.push(CardItem {
                     key: shared(&format!("m|{}|{}", mt, item.id)),
                     title: shared(&item.name),
@@ -1536,6 +1893,7 @@ impl Ctl {
                     image,
                     progress: 0.0,
                     badge: shared(&badge),
+                    watched,
                 });
                 urls.push(poster);
             }
@@ -1552,22 +1910,23 @@ impl Ctl {
         for (idx, card) in cards.iter().enumerate() {
             let key = cw_key(card);
             self.cw_by_key.insert(key.clone(), *self.cw_cards.keys().nth(idx).unwrap_or(&idx));
+            // Landscape artwork first: episode thumb and backdrop are 16:9,
+            // the poster is only a last resort for the landscape card.
             let img_url = url_opt(&card.artwork)
-                .or_else(|| url_opt(&card.poster))
-                .or_else(|| url_opt(&card.background));
+                .or_else(|| url_opt(&card.background))
+                .or_else(|| url_opt(&card.poster));
             let image = self.image_for(img_url.as_deref(), 500);
-            let mut caption_parts: Vec<String> = Vec::new();
-            if let (Some(s), Some(e)) = (card.season, card.episode) {
-                caption_parts.push(format!("S{s}E{e}"));
-            }
-            if let Some(t) = card.episode_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                caption_parts.push(t.to_string());
-            }
+            let code = match (card.season, card.episode) {
+                (Some(s), Some(e)) => format!("S{s}E{e}"),
+                _ => String::new(),
+            };
+            let episode = card.episode_title.as_deref().map(str::trim).unwrap_or("");
             let pct = card.progress_percent as f32 / 100.0;
-            items.push(CardItem {
+            items.push(ContinueItem {
                 key: shared(&key),
+                code: shared(&code),
                 title: shared(&card.title),
-                caption: shared(&caption_parts.join(" · ")),
+                episode: shared(episode),
                 image,
                 progress: pct,
                 badge: shared(&format!("{}%", card.progress_percent)),
@@ -1577,6 +1936,7 @@ impl Ctl {
         self.cw_items = items.clone();
         self.cw_urls = urls;
         self.cw_model.set_vec(items);
+        self.update_continue_flags();
     }
 
     fn refresh_cw(&mut self) {
@@ -1586,6 +1946,7 @@ impl Ctl {
         // into the fresh list.
         self.cw_gen = self.cw_gen.wrapping_add(1);
         self.cw_pending = true;
+        self.update_continue_flags();
         let run_id = self.cw_gen;
         let app = crate::bridge::app_handle();
         let state = crate::bridge::app_state();
@@ -1600,6 +1961,14 @@ impl Ctl {
         self.cw_pending = false;
         self.cw_cards.clear();
         self.rebuild_cw();
+    }
+
+    /// Loading/empty state for the dedicated Continue page. Old cards stay
+    /// visible during a refresh, so the spinner only shows when there are none.
+    fn update_continue_flags(&mut self) {
+        let empty = self.cw_cards.is_empty();
+        self.app.set_continue_loading(self.cw_pending && empty);
+        self.app.set_continue_empty(!self.cw_pending && empty);
     }
 
     fn update_home_flags(&mut self) {
@@ -1726,6 +2095,190 @@ impl Ctl {
         self.update_home_flags();
     }
 
+    // ----- app update (GitHub releases) -----
+
+    fn spawn_update_check(&mut self) {
+        if self.update_checking || self.update_busy {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        self.update_dismissed = false;
+        self.refresh_update_ui();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::check_app_update().await;
+            let _ = tx.send(Msg::UpdateChecked(res));
+        });
+    }
+
+    fn on_update_checked(&mut self, res: Result<crate::updater::AppUpdateInfo, String>) {
+        self.update_checking = false;
+        match res {
+            Ok(info) => {
+                self.update_error = None;
+                self.update_info = Some(info);
+            }
+            Err(e) => self.update_error = Some(e),
+        }
+        self.refresh_update_ui();
+    }
+
+    fn install_update(&mut self) {
+        if self.update_busy || self.update_checking {
+            return;
+        }
+        let Some(info) = self.update_info.as_ref() else {
+            return;
+        };
+        if !info.update_available || !info.can_self_install {
+            return;
+        }
+        let Some(asset_url) = info.asset_url.clone() else {
+            return;
+        };
+        let asset_size = info.asset_size;
+        self.update_busy = true;
+        self.update_progress = 0.0;
+        self.update_error = None;
+        self.update_dismissed = false;
+        self.refresh_update_ui();
+        let app = crate::bridge::app_handle();
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::install_app_update(app, state, asset_url, asset_size).await;
+            let _ = tx.send(Msg::UpdateInstalled(res));
+        });
+    }
+
+    fn on_update_installed(&mut self, res: Result<(), String>) {
+        match res {
+            Ok(()) => {
+                self.update_progress = 100.0;
+                self.update_error = None;
+            }
+            Err(e) => {
+                self.update_busy = false;
+                self.update_error = Some(e);
+            }
+        }
+        self.refresh_update_ui();
+    }
+
+    fn on_update_progress(&mut self, payload: Value) {
+        if !self.update_busy {
+            return;
+        }
+        if let Some(percent) = payload.get("percent").and_then(Value::as_f64) {
+            self.update_progress = percent.clamp(0.0, 100.0) as f32;
+            self.refresh_update_ui();
+        }
+    }
+
+    fn dismiss_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_dismissed = true;
+        self.refresh_update_ui();
+    }
+
+    fn refresh_update_ui(&mut self) {
+        let updates_enabled = crate::updater::app_updates_enabled();
+        let info = self.update_info.as_ref();
+        let available = updates_enabled && info.is_some_and(|i| i.update_available);
+        let latest = info
+            .map(|i| i.latest_version.clone())
+            .unwrap_or_default();
+        let can_install = available
+            && info.is_some_and(|i| i.can_self_install)
+            && !self.update_busy
+            && !self.update_checking;
+        let visible = (available && !self.update_dismissed) || self.update_busy;
+        let pct = self.update_progress.round().clamp(0.0, 100.0) as i32;
+        let download_status = if self.update_progress > 0.0 {
+            self.t(
+                &format!("Henter opdatering… {pct} %"),
+                &format!("Downloading update… {pct} %"),
+            )
+        } else {
+            self.t("Henter opdatering…", "Downloading update…")
+        };
+        let title = if available {
+            self.t(
+                &format!("Ny version {latest} er klar"),
+                &format!("Version {latest} is ready"),
+            )
+        } else {
+            String::new()
+        };
+        let banner_status = if self.update_busy {
+            download_status.clone()
+        } else if available && self.update_error.is_some() {
+            self.t(
+                "Opdateringen kunne ikke hentes. Prøv igen.",
+                "The update could not be downloaded. Try again.",
+            )
+        } else if available && !info.is_some_and(|i| i.can_self_install) {
+            self.t(
+                &format!("Hent version {latest} på GitHub."),
+                &format!("Download version {latest} on GitHub."),
+            )
+        } else {
+            String::new()
+        };
+        let settings_status = if !updates_enabled {
+            self.t(
+                "Automatiske opdateringer er slået fra.",
+                "Automatic updates are disabled.",
+            )
+        } else if self.update_busy {
+            download_status
+        } else if self.update_error.is_some() {
+            if available {
+                self.t(
+                    "Opdateringen kunne ikke hentes. Prøv igen.",
+                    "The update could not be downloaded. Try again.",
+                )
+            } else {
+                self.t(
+                    "Kunne ikke tjekke for opdateringer.",
+                    "Could not check for updates.",
+                )
+            }
+        } else if available {
+            if info.is_some_and(|i| i.can_self_install) {
+                self.t(
+                    &format!("Ny version {latest} er klar."),
+                    &format!("Version {latest} is ready."),
+                )
+            } else {
+                self.t(
+                    &format!("Ny version {latest} er klar. Hent den på GitHub."),
+                    &format!("Version {latest} is ready. Download it on GitHub."),
+                )
+            }
+        } else if self.update_checking {
+            self.t("Tjekker for opdatering…", "Checking for updates…")
+        } else if self.update_info.is_some() {
+            self.t(
+                "Du har den nyeste version.",
+                "You have the latest version.",
+            )
+        } else {
+            String::new()
+        };
+        self.app.set_update_banner_visible(visible);
+        self.app.set_update_enabled(updates_enabled);
+        self.app.set_update_busy(self.update_busy);
+        self.app.set_update_progress(self.update_progress);
+        self.app.set_update_can_install(can_install);
+        self.app.set_update_title_text(shared(&title));
+        self.app.set_update_banner_status(shared(&banner_status));
+        self.app.set_update_status(shared(&settings_status));
+    }
+
     // ----- auth / account -----
 
     fn spawn_auth_status(&mut self) {
@@ -1756,10 +2309,21 @@ impl Ctl {
         self.detail_req = None;
         self.streams.clear();
         self.streams_model.set_vec(Vec::new());
+        self.streams_cats_model.set_vec(Vec::new());
+        self.streams_filter = "";
         self.streams_ctx = None;
         self.nav_hist.clear();
         self.nav_idx = 0;
         self.nav_silent = false;
+        // Signed out (or no valid session): drop the account card state.
+        self.account_email = None;
+        self.account_is_guest = false;
+        self.account_profile.clear();
+        self.account_label.clear();
+        self.account_text.clear();
+        self.app.set_is_guest(false);
+        self.app.set_account_label(shared(""));
+        self.app.set_account_text(shared(""));
     }
 
     fn on_auth(&mut self, res: Result<crate::AuthStatusResponse, String>) {
@@ -1776,16 +2340,30 @@ impl Ctl {
                         .map(|p| p.name.trim().to_string())
                         .unwrap_or_default();
                     self.account_email = st.email.clone();
+                    self.account_is_guest = st.is_guest;
                     self.account_profile = profile_name;
                     self.update_account_label();
                     self.app.set_account_lang(shared(if self.lang_en { "en" } else { "da" }));
+                    if st.signed_in
+                        && let Some(uid) = st.user_id.as_deref()
+                    {
+                        let state = crate::bridge::state_ref();
+                        crate::ensure_sync_account(&state.kv, uid);
+                    }
                     self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
                     self.enter_page(PAGE_HOME);
                     if !self.home_loading {
                         self.load_home(false);
                     }
                     self.spawn_load_watched();
-                    self.load_library_local();
+                    self.load_library();
+                    if st.signed_in {
+                        let state = crate::bridge::app_state();
+                        if let Ok(list) = crate::list_addons(state) {
+                            self.set_addons(list);
+                        }
+                        self.spawn_cloud_addons_pull();
+                    }
                 } else {
                     self.reset_session_data();
                     self.page = PAGE_LOGIN;
@@ -1822,6 +2400,7 @@ impl Ctl {
                     self.refresh_cw();
                 }
             }
+            PAGE_CONTINUE => self.refresh_cw(),
             PAGE_SEARCH => self.start_history_backfill(),
             PAGE_LIBRARY => self.load_library(),
             PAGE_SETTINGS => self.fill_settings(),
@@ -1932,15 +2511,42 @@ impl Ctl {
         });
     }
 
+    fn spawn_cloud_addons_pull(&mut self) {
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(Some(list)) = crate::sync_addons_from_cloud(state).await {
+                let _ = tx.send(Msg::Addons(Ok(list)));
+            }
+        });
+    }
+
     fn on_watched_keys(&mut self, res: Result<Vec<String>, String>) {
         if let Ok(keys) = res {
-            self.watched = keys.into_iter().collect();
+            let next: HashSet<String> = keys.into_iter().collect();
+            let changed = next != self.watched;
+            self.watched = next;
             self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
             self.refresh_detail_flags();
             if self.detail.is_some() {
                 self.apply_detail_season();
             }
+            if changed {
+                self.refresh_watched_cards();
+            }
         }
+    }
+
+    fn card_watched(&self, content_id: &str) -> bool {
+        self.watched
+            .contains(&crate::watched_key(content_id, None, None))
+    }
+
+    /// Updates the watched check on the card grids in place (keeps scroll).
+    fn refresh_watched_cards(&mut self) {
+        self.home_grid.set_watched(&self.watched);
+        self.library_grid.set_watched(&self.watched);
+        self.search_grid.set_watched(&self.watched);
     }
 
     // ----- search -----
@@ -2214,6 +2820,7 @@ impl Ctl {
             } else {
                 String::new()
             };
+            let watched = self.card_watched(&item.id);
             items.push(CardItem {
                 key: shared(&format!("m|{}|{}", mt, item.id)),
                 title: shared(&item.name),
@@ -2221,6 +2828,7 @@ impl Ctl {
                 image,
                 progress: 0.0,
                 badge: shared(&badge),
+                watched,
             });
             urls.push(poster);
         }
@@ -2365,9 +2973,7 @@ impl Ctl {
         self.app.set_library_loading(false);
         match res {
             Ok(items) => {
-                if !items.is_empty() {
-                    self.library_items = items;
-                }
+                self.library_items = items;
                 self.library_ids.clear();
                 for item in &self.library_items {
                     if let Some(id) = item
@@ -2426,6 +3032,7 @@ impl Ctl {
                 .filter(|s| !s.trim().is_empty());
             let image = self.image_for(poster.as_deref(), 300);
             let is_series = ctype == "series" || ctype == "tv";
+            let watched = self.card_watched(&id);
             let card = CardItem {
                 key: shared(&format!(
                     "m|{}|{}",
@@ -2437,6 +3044,7 @@ impl Ctl {
                 image,
                 progress: 0.0,
                 badge: SharedString::default(),
+                watched,
             };
             if is_series {
                 series.push(card);
@@ -2540,7 +3148,7 @@ impl Ctl {
         self.detail_busy = true;
         self.detail_status.clear();
         self.detail_return_page = match self.page {
-            PAGE_HOME | PAGE_SEARCH | PAGE_LIBRARY => self.page,
+            PAGE_HOME | PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE => self.page,
             _ => PAGE_HOME,
         };
         self.app.set_detail_busy(true);
@@ -2661,47 +3269,7 @@ impl Ctl {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut eps_by_season: BTreeMap<i32, Vec<EpisodeData>> = BTreeMap::new();
-        for v in &videos {
-            let season = v
-                .get("season")
-                .or_else(|| v.get("season_number"))
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0) as i32;
-            let episode = v
-                .get("episode")
-                .or_else(|| v.get("number"))
-                .or_else(|| v.get("episode_number"))
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0) as i32;
-            let vid = vstr(v, &["id"]).unwrap_or_default();
-            let entry = EpisodeData {
-                id: if vid.is_empty() {
-                    format!("{}:{}:{}", id, season, episode)
-                } else {
-                    vid
-                },
-                season,
-                episode,
-                title: vstr(v, &["title", "name"]).unwrap_or_default(),
-                overview: vstr(v, &["overview", "description"]).unwrap_or_default(),
-                thumb: url_opt(&vstr(v, &["thumbnail"])),
-            };
-            let list = eps_by_season.entry(season).or_default();
-            if let Some(existing) = list.iter_mut().find(|e| e.episode == entry.episode) {
-                *existing = entry;
-            } else {
-                list.push(entry);
-            }
-        }
-        for list in eps_by_season.values_mut() {
-            list.sort_by_key(|e| e.episode);
-        }
-        let seasons: Vec<SeasonGroup> = eps_by_season
-            .into_iter()
-            .map(|(number, episodes)| SeasonGroup { number, episodes })
-            .filter(|s| !s.episodes.is_empty())
-            .collect();
+        let seasons = parse_episode_groups(id, &videos);
         let is_series = meta_type != "movie" || !seasons.is_empty();
         let imdb = vstr(meta, &["imdb_id", "imdbId"]);
         let tmdb = tmdb_from_id(id).or_else(|| vstr(meta, &["tmdb_id", "tmdbId"]));
@@ -2901,12 +3469,23 @@ impl Ctl {
             .previews
             .get(&format!("{}|{}", d.media_type, d.content_id))
             .cloned();
-        let item = serde_json::json!({
+        let mut item = serde_json::json!({
             "content_id": d.content_id,
             "content_type": d.media_type,
             "title": d.title,
+            "name": d.title,
             "poster": preview.as_ref().and_then(|p| p.poster.clone()),
         });
+        if let Some(p) = preview
+            && let Some(obj) = item.as_object_mut()
+        {
+            obj.insert("background".into(), serde_json::json!(p.banner));
+            obj.insert("logo".into(), serde_json::json!(p.logo));
+            obj.insert("description".into(), serde_json::json!(p.description));
+            obj.insert("release_info".into(), serde_json::json!(p.release_info));
+            obj.insert("imdb_rating".into(), serde_json::json!(p.imdb_rating));
+            obj.insert("genres".into(), serde_json::json!(p.genres));
+        }
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -2979,11 +3558,13 @@ impl Ctl {
         self.streams_gen = self.streams_gen.wrapping_add(1);
         let search_gen = self.streams_gen;
         self.streams.clear();
+        self.streams_filter = "";
         self.rebuild_streams_model();
         self.streams_loading = true;
         self.streams_status.clear();
         self.streams_ctx = Some(target.clone());
         self.streams_from_detail = self.page == PAGE_DETAIL;
+        self.streams_from_page = self.page;
         self.nav_push(PAGE_STREAMS);
         self.page = PAGE_STREAMS;
         self.app.set_page(PAGE_STREAMS);
@@ -3041,82 +3622,90 @@ impl Ctl {
     }
 
     fn rebuild_streams_model(&mut self) {
-        let items: Vec<StreamItem> = self
-            .streams
-            .iter()
-            .enumerate()
-            .map(|(i, s)| StreamItem {
-                index: i as i32,
-                provider: shared(&s.provider),
-                name: shared(&s.name),
-                detail: shared(&s.detail),
-                playable: s.playable,
-            })
-            .collect();
+        let other = self.t("Andet", "Other");
+        let label = |q: &str| -> String {
+            if q == "other" { other.clone() } else { q.to_string() }
+        };
+        let active = self.streams_filter;
+        let all = format!("{} {}", self.t("Alle", "All"), self.streams.len());
+        let mut cats = vec![StreamCat {
+            key: shared(""),
+            text: shared(&all),
+            active: active.is_empty(),
+        }];
+        let mut items: Vec<StreamItem> = Vec::new();
+        for q in STREAM_QUALITIES {
+            let pill = if q == "other" { "" } else { q };
+            let mut rows: Vec<StreamItem> = Vec::new();
+            for (i, s) in self.streams.iter().enumerate() {
+                if s.quality != q {
+                    continue;
+                }
+                rows.push(StreamItem {
+                    index: i as i32,
+                    provider: shared(&s.provider),
+                    name: shared(&s.name),
+                    detail: shared(&s.detail),
+                    meta: shared(&s.meta),
+                    quality: shared(pill),
+                    header: shared(""),
+                    count_text: shared(""),
+                    playable: s.playable,
+                });
+            }
+            let n = rows.len();
+            if n == 0 {
+                continue;
+            }
+            let q_label = label(q);
+            cats.push(StreamCat {
+                key: shared(q),
+                text: shared(&format!("{} {}", q_label, n)),
+                active: active == q,
+            });
+            if !active.is_empty() && active != q {
+                continue;
+            }
+            // A header row, then the cards of the category.
+            items.push(StreamItem {
+                index: -1,
+                provider: shared(""),
+                name: shared(""),
+                detail: shared(""),
+                meta: shared(""),
+                quality: shared(""),
+                header: shared(&q_label),
+                count_text: shared(&format!("· {n}")),
+                playable: false,
+            });
+            items.extend(rows);
+        }
+        self.streams_cats_model.set_vec(cats);
         self.streams_model.set_vec(items);
+    }
+
+    /// Picks a quality filter chip (key "" = all). Unknown keys reset to all.
+    fn pick_stream_quality(&mut self, key: &str) {
+        self.streams_filter = STREAM_QUALITIES
+            .into_iter()
+            .find(|q| *q == key)
+            .unwrap_or("");
+        self.rebuild_streams_model();
     }
 
     fn on_streams_addon(&mut self, payload: Value) {
         let Ok(group) = serde_json::from_value::<StreamGroupDto>(payload) else {
             return;
         };
+        // Next-episode search: collect candidates for the card flow.
+        if group.search_gen == self.next_search_gen && self.next_searching {
+            self.next_candidates.extend(stream_choices(&group));
+            return;
+        }
         if group.search_gen != self.streams_gen || self.page != PAGE_STREAMS {
             return;
         }
-        for s in &group.streams {
-            let url = match (&s.url, &s.info_hash) {
-                (Some(u), _) if !u.trim().is_empty() => u.trim().to_string(),
-                (_, Some(h)) if !h.trim().is_empty() => {
-                    format!("magnet:?xt=urn:btih:{}", h.trim())
-                }
-                _ => String::new(),
-            };
-            let playable = !url.is_empty();
-            let name = s
-                .name
-                .clone()
-                .or_else(|| s.title.clone())
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "Stream".to_string());
-            let mut detail_parts: Vec<String> = Vec::new();
-            if let Some(t) = s
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && *t != name)
-            {
-                detail_parts.push(t.to_string());
-            }
-            if let Some(d) = s
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|d| !d.is_empty())
-            {
-                detail_parts.push(d.to_string());
-            }
-            let detail = detail_parts.join(" · ");
-            let headers: Option<HashMap<String, String>> = s
-                .behavior_hints
-                .as_ref()
-                .and_then(|h| h.get("proxyHeaders"))
-                .and_then(|p| p.get("request"))
-                .and_then(|r| r.as_object())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|sv| (k.clone(), sv.to_string())))
-                        .collect::<HashMap<_, _>>()
-                })
-                .filter(|m| !m.is_empty());
-            self.streams.push(StreamChoice {
-                provider: group.addon_name.clone(),
-                name,
-                detail,
-                playable,
-                url,
-                headers,
-            });
-        }
+        self.streams.extend(stream_choices(&group));
         self.rebuild_streams_model();
     }
 
@@ -3249,11 +3838,79 @@ impl Ctl {
         model_rc(items)
     }
 
+    /// Content signatures for the player menu models. `push_bar_state` runs on
+    /// every player update (five times a second while playing); a fresh model
+    /// each time made Slint re-lay out the open menu (and could reset its
+    /// scroll position), so a model is rebuilt only when its content changed.
+    fn audio_model_sig(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(self.lang_en);
+        fnv_tracks(&mut h, &self.player_audio);
+        h
+    }
+
+    fn subs_model_sig(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(self.lang_en);
+        let ext = self.external_sub_selected.map_or(0, |i| i as u64 + 1);
+        fnv1a(&mut h, &ext.to_le_bytes());
+        fnv_tracks(&mut h, &self.player_subs);
+        for s in &self.addon_subs {
+            fnv1a(&mut h, s.url.as_bytes());
+            fnv1a(&mut h, s.lang.as_bytes());
+            if let Some(name) = s.addon_name.as_deref() {
+                fnv1a(&mut h, name.as_bytes());
+            }
+        }
+        h
+    }
+
+    fn speed_model_sig(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let speed = (self.player_speed * 100.0).round();
+        fnv1a(&mut h, &speed.to_bits().to_le_bytes());
+        h
+    }
+
+    fn sync_bar_models(&mut self) {
+        let sig = self.audio_model_sig();
+        if sig != self.audio_sig {
+            self.audio_sig = sig;
+            self.bar.set_audio_tracks(self.build_audio_model());
+        }
+        let sig = self.subs_model_sig();
+        if sig != self.subs_sig {
+            self.subs_sig = sig;
+            self.bar.set_subtitle_tracks(self.build_sub_model());
+        }
+        let sig = self.speed_model_sig();
+        if sig != self.speed_sig {
+            self.speed_sig = sig;
+            self.bar.set_speed_options(self.build_speed_model());
+        }
+    }
+
     fn start_play(&mut self, target: PlayTarget, choice: StreamChoice) {
-        let size = self.app.window().size();
+        let switching = self.player_active;
+        // Switching episodes while the player is open: drop the old mpv child
+        // hooks before `player_play_native` destroys that child window.
+        if switching {
+            win::release_subclass();
+        }
         if self.main_hwnd == 0 {
             self.main_hwnd = win::hwnd_from_window(&self.app.window());
+            if self.main_hwnd != 0 {
+                MAIN_HWND.store(self.main_hwnd, std::sync::atomic::Ordering::SeqCst);
+                win::install_shell_hook(self.main_hwnd, self.tx.clone());
+            }
         }
+        // Use the real client size (physical pixels) for the video surface and
+        // the bounds tracking, not Slint's logical window size.
+        let (video_w, video_h) = win::client_geometry(self.main_hwnd)
+            .map(|(_, _, w, h)| (w.max(16), h.max(16)))
+            .unwrap_or_else(|| {
+                let s = self.app.window().size();
+                (s.width.max(16), s.height.max(16))
+            });
+        self.last_main_size = (video_w, video_h);
         let start = target.start_secs.filter(|v| *v > 1.0);
         let res = crate::player_play_native(
             choice.url.clone(),
@@ -3262,8 +3919,8 @@ impl Ctl {
             false,
             None,
             self.main_hwnd,
-            size.width.max(16),
-            size.height.max(16),
+            video_w,
+            video_h,
         );
         match res {
             Ok(mode) if mode.starts_with("embedded") => {
@@ -3293,6 +3950,8 @@ impl Ctl {
                 self.player_subs.clear();
                 self.addon_subs.clear();
                 self.external_sub_selected = None;
+                self.sub_delay_ms = 0;
+                self.bar.set_sub_delay_text(shared("0.0 s"));
                 self.reset_sub_sync();
                 self.player_menu = 0;
                 self.bar_visible = false;
@@ -3327,14 +3986,14 @@ impl Ctl {
                 self.bar.set_volume(1.0);
                 self.bar.set_vol_text(shared("100%"));
                 self.bar.set_speed_text(shared("1x"));
-                self.bar.set_speed_options(self.build_speed_model());
-                self.bar.set_audio_tracks(self.build_audio_model());
-                self.bar.set_subtitle_tracks(self.build_sub_model());
+                self.sync_bar_models();
                 self.bar.set_menu(0);
                 self.bar.set_dragging(false);
                 self.bar.set_drag_fraction(0.0);
                 self.last_pos_secs = self.player_pos.max(0.0) as u64;
                 self.last_dur_secs = 0;
+                self.current_binge_group = choice.binge_group.clone();
+                self.init_next_episode(&target);
                 if let Some(child) = crate::player_child_hwnd() {
                     self.video_host_hwnd = child;
                     self.last_child_scan_ms = 0;
@@ -3345,7 +4004,7 @@ impl Ctl {
                 let bar_h = win::hwnd_from_window(&self.bar.window());
                 win::hook_bar_window(bar_h, self.tx.clone());
                 win::set_player_active(true);
-                self.layout_bar(true);
+                self.layout_bar(true, None);
                 crate::player_focus_video();
                 win::touch();
                 self.last_activity_seen = win::last_activity_ms();
@@ -3381,6 +4040,12 @@ impl Ctl {
             Err(e) => {
                 self.streams_status = self.err(&e);
                 self.app.set_streams_status(shared(&self.streams_status));
+                if switching {
+                    // The next-episode switch failed: do not leave the old
+                    // bar/card with no video behind them. Open the stream
+                    // list for the target instead.
+                    self.open_next_streams(target);
+                }
             }
         }
     }
@@ -3393,34 +4058,45 @@ impl Ctl {
         } else {
             String::new()
         };
-        self.bar.set_status_text(shared(&status));
+        if self.bar.get_status_text().as_str() != status.as_str() {
+            self.bar.set_status_text(shared(&status));
+        }
+        // Slint's setters skip equal values, so only the guards that avoid a
+        // format! allocation are worth having here.
         self.bar.set_paused(self.player_paused);
         self.bar.set_buffered(self.player_buffered as f32);
         if !self.bar.get_dragging() {
             self.bar.set_position(self.player_pos as f32);
             self.bar.set_duration(self.player_dur as f32);
-            self.bar.set_pos_text(shared(&fmt_time(self.player_pos)));
-            self.bar.set_dur_text(shared(&fmt_time(self.player_dur)));
+            // The time labels change once per second, not on every update.
+            let pos_secs = self.player_pos.max(0.0) as u64;
+            let dur_secs = self.player_dur.max(0.0) as u64;
+            if pos_secs != self.last_pos_secs {
+                self.last_pos_secs = pos_secs;
+                self.bar.set_pos_text(shared(&fmt_time(self.player_pos)));
+            }
+            if dur_secs != self.last_dur_secs {
+                self.last_dur_secs = dur_secs;
+                self.bar.set_dur_text(shared(&fmt_time(self.player_dur)));
+            }
         }
-                let vol = ((self.player_volume / 100.0) as f32).clamp(0.0, 2.0);
+        let vol = ((self.player_volume / 100.0) as f32).clamp(0.0, 2.0);
         if (self.bar.get_volume() - vol).abs() > 0.005 {
             self.bar.set_volume(vol);
         }
-        self.bar
-            .set_vol_text(shared(&format!("{:.0}%", self.player_volume)));
-        self.bar
-            .set_speed_text(shared(&fmt_speed(self.player_speed)));
-        let audio = self.build_audio_model();
-        let subs = self.build_sub_model();
-        let speeds = self.build_speed_model();
-        self.bar.set_audio_tracks(audio);
-        self.bar.set_subtitle_tracks(subs);
-        self.bar.set_speed_options(speeds);
-        self.last_pos_secs = self.player_pos.max(0.0) as u64;
-        self.last_dur_secs = self.player_dur.max(0.0) as u64;
+        let vol_text = format!("{:.0}%", self.player_volume);
+        if self.bar.get_vol_text().as_str() != vol_text.as_str() {
+            self.bar.set_vol_text(shared(&vol_text));
+        }
+        let speed_text = fmt_speed(self.player_speed);
+        if self.bar.get_speed_text().as_str() != speed_text.as_str() {
+            self.bar.set_speed_text(shared(&speed_text));
+        }
+        self.sync_bar_models();
+        self.update_banner();
     }
 
-    fn apply_player_state(&mut self, st: PlayerStateDto) {
+    fn apply_player_state(&mut self, st: crate::player::PlayerStatePayload) {
         if !self.player_active {
             return;
         }
@@ -3439,8 +4115,15 @@ impl Ctl {
         if st.speed > 0.0 {
             self.player_speed = st.speed;
         }
-        self.player_audio = st.audio_tracks;
-        self.player_subs = st.subtitle_tracks;
+        let to_dto = |t: &crate::player::MediaTrack| TrackDto {
+            id: t.id,
+            title: t.title.clone(),
+            lang: t.lang.clone(),
+            selected: t.selected,
+            external: t.external,
+        };
+        self.player_audio = st.audio_tracks.iter().map(to_dto).collect();
+        self.player_subs = st.subtitle_tracks.iter().map(to_dto).collect();
         if self.player_subs.iter().any(|t| t.selected && !t.external) {
             self.external_sub_selected = None;
         }
@@ -3459,6 +4142,9 @@ impl Ctl {
         if !self.player_active {
             return;
         }
+        // Search timeout and countdown keep running while another window is
+        // in front (the official player's countdown is not paused by focus).
+        self.tick_next_episode();
         // mpv creates its own child window for drawing: hook it for wheel and
         // back/forward as soon as it appears (it can be recreated per stream).
         let now_ms = win::epoch_ms();
@@ -3466,32 +4152,83 @@ impl Ctl {
             self.last_child_scan_ms = now_ms;
             win::hook_child_windows(self.video_host_hwnd, self.tx.clone());
         }
-        let size = self.app.window().size();
-        if (size.width, size.height) != self.last_main_size {
-            self.last_main_size = (size.width, size.height);
-            crate::player_set_bounds_native(0, 0, size.width.max(16), size.height.max(16));
+        // Follow the real client size (physical pixels) of the main window so
+        // the video surface keeps filling the window while it is resized. Other
+        // platforms have no client_geometry and use Slint's window size instead.
+        // Geometry and cursor are read once per tick and reused for the hover
+        // check and the bar layout.
+        let geom = win::client_geometry(self.main_hwnd);
+        let has_geom = geom.is_some();
+        let (ox, oy, cw, ch) = geom
+            .map(|(ox, oy, cw, ch)| (ox, oy, cw.max(16), ch.max(16)))
+            .unwrap_or_else(|| {
+                let s = self.app.window().size();
+                (0, 0, s.width.max(16), s.height.max(16))
+            });
+        if (cw, ch) != self.last_main_size {
+            self.last_main_size = (cw, ch);
+            crate::player_set_bounds_native(0, 0, cw, ch);
             self.last_bar_geom = (0, 0, 0, 0);
         }
-        if !win::main_visible(self.main_hwnd) {
+        if self.banner_visible {
+            self.position_banner(Some((ox, oy, cw, ch)));
+        }
+        // Hide the bar when the main window is minimized or hidden, and when
+        // another app is the active window: the controls belong to the active
+        // player and must not sit over other windows while the player is not
+        // the active window. `touch()` marks the return as new activity, so
+        // the bar comes back when the player is active again (paused,
+        // loading, open menu, or briefly while playing on any activity).
+        if !win::main_visible(self.main_hwnd)
+            || !win::app_is_active(self.main_hwnd)
+        {
             if self.bar_visible {
                 let _ = self.bar.window().hide();
                 self.bar_visible = false;
             }
+            self.hide_banner();
+            win::touch();
             return;
+        }
+        self.update_banner();
+        // Real mouse movement counts as activity: sample the cursor position
+        // every tick (WM_MOUSEMOVE also fires synthetically when the bar
+        // hides under a stationary cursor, see ui_native_win.rs).
+        let cursor = win::cursor_pos();
+        if cursor != self.last_cursor_pos {
+            self.last_cursor_pos = cursor;
+            win::touch();
+        }
+        // In a normal window the controls stay up while the mouse is over the
+        // video (the client area). In fullscreen the whole screen is video, so
+        // hover cannot keep the bar up there: it shows on mouse activity and
+        // hides again after the idle check below.
+        // Without a real client geometry (non-Windows stubs) there is no
+        // hover tracking; the cursor position is a dummy (0, 0) there.
+        let hover_video = has_geom
+            && !self.app.window().is_fullscreen()
+            && cursor.0 >= ox
+            && cursor.0 < ox + cw as i32
+            && cursor.1 >= oy
+            && cursor.1 < oy + ch as i32;
+        if hover_video {
+            win::touch();
         }
         let activity = win::last_activity_ms();
         if activity != self.last_activity_seen {
             self.last_activity_seen = activity;
-            if !self.bar_visible && self.player_paused {
+            // Any new activity (mouse move, click, resize, wheel) shows the bar
+            // again, also while the video keeps playing.
+            if !self.bar_visible {
                 self.show_bar();
             }
         }
         if self.bar_visible {
-            self.layout_bar(false);
+            self.layout_bar(false, Some((ox, oy, cw, ch)));
             let cursor_over = {
                 let (x, y, w, h) = self.last_bar_geom;
-                let (cx, cy) = win::cursor_pos();
-                cx >= x && cx < x + w as i32 && cy >= y && cy < y + h as i32
+                cursor.0 >= x && cursor.0 < x + w as i32
+                    && cursor.1 >= y && cursor.1 < y + h as i32
             };
             if cursor_over {
                 win::touch();
@@ -3503,6 +4240,8 @@ impl Ctl {
                 && !self.player_loading
                 && self.player_menu == 0
                 && !cursor_over
+                && !hover_video
+                && !self.bar.get_dragging()
             {
                 let _ = self.bar.window().hide();
                 self.bar_visible = false;
@@ -3536,15 +4275,19 @@ impl Ctl {
             let bar_h = win::hwnd_from_window(&self.bar.window());
             win::hook_bar_window(bar_h, self.tx.clone());
         }
-        self.layout_bar(true);
+        self.layout_bar(true, None);
         self.bar.set_paused(self.player_paused);
     }
 
-    fn layout_bar(&mut self, force: bool) {
+    /// Places the bar on the bottom edge of the client area. `geom` carries the
+    /// client geometry `tick_player` already read this tick; other callers
+    /// pass `None`.
+    fn layout_bar(&mut self, force: bool, geom: Option<(i32, i32, u32, u32)>) {
         if !self.player_active || self.main_hwnd == 0 {
             return;
         }
-        let Some((ox, oy, cw, ch)) = win::client_geometry(self.main_hwnd) else {
+        let Some((ox, oy, cw, ch)) = geom.or_else(|| win::client_geometry(self.main_hwnd))
+        else {
             return;
         };
         if cw < 64 || ch < 64 {
@@ -3554,26 +4297,20 @@ impl Ctl {
         let menu_open = self.player_menu != 0;
         // Responsive bar like the official player's layout breakpoints: the bar
         // spans the video width, controls grow on big windows and shrink (with
-        // a compact row) on narrow windows so nothing gets clipped. The full
-        // row is ~870 logical px wide with English labels, so compact starts
-        // below 860 to keep a margin.
-        let log_cw = cw as f32 / scale;
-        let (k, pad, compact) = if log_cw >= 1440.0 {
-            (1.12f32, 28.0f32, false)
-        } else if log_cw >= 1024.0 {
-            (1.0, 24.0, false)
-        } else if log_cw >= 860.0 {
-            (0.92, 20.0, false)
-        } else {
-            (0.86, 14.0, true)
-        };
+        // icon-only buttons in a compact row) on narrow windows so nothing gets
+        // clipped. The centered transport controls need room beside the volume
+        // and menu groups, so the compact tier starts below 900 logical px.
+        let (k, pad, compact) = bar_tier(cw as f32 / scale);
         let w = cw.max(200);
-        let base_h = if menu_open { 520.0 } else { 140.0 };
+        let base_h = if menu_open { 600.0 } else { 148.0 };
         let h = ((base_h * k) * scale).round() as u32;
         let h = h.min(ch.max(80));
         let x = ox;
         let y = oy + ch as i32 - h as i32;
         let geom = (x, y, w, h);
+        // Stored in the Win32 layer too, so the bar window can follow the main
+        // window while it is moved or resized (see win::sync_player).
+        win::set_bar_height(h);
         if force || geom != self.last_bar_geom {
             self.last_bar_geom = geom;
             self.bar.window().set_size(PhysicalSize::new(w, h));
@@ -3600,6 +4337,480 @@ impl Ctl {
         if self.bar.get_bar_compact() != compact {
             self.bar.set_bar_compact(compact);
         }
+        let fullscreen = self.app.window().is_fullscreen();
+        if self.bar.get_fullscreen() != fullscreen {
+            self.bar.set_fullscreen(fullscreen);
+        }
+    }
+
+    /// Sets up the "next episode" button and card for the series being played.
+    /// The episode list comes from the open detail page when it is the same
+    /// series (started from the detail page); otherwise the meta addon is
+    /// asked in the background (e.g. playback started from "Fortsæt").
+    fn init_next_episode(&mut self, target: &PlayTarget) {
+        self.next_ep = None;
+        self.next_thumb_url = None;
+        self.next_released = None;
+        self.next_aired = true;
+        self.next_dismissed = false;
+        self.cancel_next_flow();
+        self.bar.set_has_next(false);
+        self.hide_banner();
+        let (Some(season), Some(episode)) = (target.season, target.episode) else {
+            return;
+        };
+        let state = crate::bridge::app_state();
+        self.banner_enabled =
+            crate::load_settings_inner(&state.kv).next_episode_enabled;
+        if let Some(d) = self
+            .detail
+            .clone()
+            .filter(|d| d.is_series && d.content_id == target.content_id)
+        {
+            let all = flatten_episodes(&d.seasons);
+            if let Some(next) = next_episode_after(&all, season, episode) {
+                let nt = PlayTarget {
+                    content_id: d.content_id.clone(),
+                    media_type: d.media_type.clone(),
+                    video_id: next.id.clone(),
+                    play_id: next.id.clone(),
+                    tmdb_id: d.tmdb_id.clone(),
+                    season: Some(next.season),
+                    episode: Some(next.episode),
+                    title: d.title.clone(),
+                    episode_title: next.title.clone(),
+                    start_secs: None,
+                };
+                let thumb = next.thumb.or_else(|| d.backdrop_url.clone());
+                self.set_next_episode(nt, thumb, next.released.clone());
+            }
+            return;
+        }
+        let tx = self.tx.clone();
+        let (mt, id) = (target.media_type.clone(), target.content_id.clone());
+        self.rt.spawn(async move {
+            let res = crate::fetch_meta_details(state, mt, id.clone()).await;
+            let _ = tx.send(Msg::NextEp {
+                content_id: id,
+                season,
+                episode,
+                result: res,
+            });
+        });
+    }
+
+    /// Stores the next episode: shows the bar button when it has aired and
+    /// fills the card (title "S1 E2 • title", episode still or series
+    /// backdrop, aired status).
+    fn set_next_episode(
+        &mut self,
+        target: PlayTarget,
+        thumb: Option<String>,
+        released: Option<String>,
+    ) {
+        let (Some(season), Some(episode)) = (target.season, target.episode) else {
+            return;
+        };
+        let code = format!("S{season} E{episode}");
+        let ep_title = target.episode_title.trim();
+        let title = if ep_title.is_empty() {
+            code
+        } else {
+            format!("{code} • {ep_title}")
+        };
+        self.banner.set_title_text(shared(&title));
+        let thumb = thumb.filter(|u| !u.trim().is_empty());
+        let img = self.image_for(thumb.as_deref(), 360);
+        self.banner.set_has_thumb(thumb.is_some());
+        self.banner.set_thumb(img);
+        self.next_thumb_url = thumb;
+        self.next_ep = Some(target);
+        self.next_aired = has_episode_aired(released.as_deref());
+        self.next_released = released;
+        self.next_dismissed = false;
+        self.cancel_next_flow();
+        self.bar.set_has_next(self.next_aired);
+        self.update_banner();
+    }
+
+    /// Meta arrived for a series started outside the detail page. Ignored when
+    /// the user has closed the player or moved to another episode.
+    fn on_next_ep_meta(
+        &mut self,
+        content_id: String,
+        season: i32,
+        episode: i32,
+        res: Result<Value, String>,
+    ) {
+        let Some(play) = self.play.as_ref() else {
+            return;
+        };
+        if !self.player_active
+            || play.content_id != content_id
+            || play.season != Some(season)
+            || play.episode != Some(episode)
+            || self.next_ep.is_some()
+        {
+            return;
+        }
+        let Ok(meta) = res else {
+            return;
+        };
+        let videos: Vec<Value> = meta
+            .get("videos")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let groups = parse_episode_groups(&content_id, &videos);
+        let all = flatten_episodes(&groups);
+        let Some(next) = next_episode_after(&all, season, episode) else {
+            return;
+        };
+        let series_title =
+            vstr(&meta, &["name", "title"]).unwrap_or_else(|| play.title.clone());
+        let media_type = play.content_type.clone();
+        let tmdb = tmdb_from_id(&content_id)
+            .or_else(|| vstr(&meta, &["tmdb_id", "tmdbId"]));
+        let backdrop = vstr(&meta, &["background", "banner"]);
+        let nt = PlayTarget {
+            content_id,
+            media_type,
+            video_id: next.id.clone(),
+            play_id: next.id.clone(),
+            tmdb_id: tmdb,
+            season: Some(next.season),
+            episode: Some(next.episode),
+            title: series_title,
+            episode_title: next.title.clone(),
+            start_secs: None,
+        };
+        let thumb = next.thumb.or(backdrop);
+        self.set_next_episode(nt, thumb, next.released.clone());
+    }
+
+    /// Pushes the card's status line and action pill from the current state:
+    /// "Finding source…" while searching, "Playing via X in 3s…" during the
+    /// countdown, "Airs date" for an unaired episode, and "Watch"/"Unaired"
+    /// as the pill text. The card grows by one line while a status is shown.
+    fn refresh_banner_status(&mut self) {
+        let mut status = String::new();
+        if self.next_searching {
+            status = self.t("Finder kilde…", "Finding source…");
+        } else if let (Some(left), Some(picked)) =
+            (self.next_countdown, self.next_picked.as_ref())
+        {
+            let raw = picked.name.trim();
+            let name = if raw.is_empty() {
+                picked.provider.trim()
+            } else {
+                raw
+            };
+            status = if self.lang_en {
+                format!("Playing via {name} in {left}s…")
+            } else {
+                format!("Afspiller via {name} om {left}s…")
+            };
+        } else if !self.next_aired {
+            let date = self
+                .next_released
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("TBA");
+            status = if self.lang_en {
+                format!("Airs {date}")
+            } else {
+                format!("Sendes {date}")
+            };
+        }
+        let action = if self.next_aired {
+            self.t("Se", "Watch")
+        } else {
+            self.t("Ikke udsendt", "Unaired")
+        };
+        self.banner.set_status_text(shared(&status));
+        self.banner.set_action_text(shared(&action));
+        self.banner.set_playable(self.next_aired);
+        let has_status = !status.is_empty();
+        if self.banner.get_has_status() != has_status {
+            self.banner.set_has_status(has_status);
+            self.last_banner_geom = (0, 0, 0, 0);
+            self.position_banner(None);
+        }
+    }
+
+    /// Stops a running next-episode search or countdown and bumps the search
+    /// generation so late stream events from it are ignored.
+    fn cancel_next_flow(&mut self) {
+        self.next_search_gen = self.next_search_gen.wrapping_add(1);
+        self.next_searching = false;
+        self.next_search_deadline = 0;
+        self.next_candidates.clear();
+        self.next_picked = None;
+        self.next_countdown = None;
+        self.next_countdown_at = 0;
+        self.refresh_banner_status();
+    }
+
+    /// Swipe right on the card (official `dismissNextEpisode`): cancels any
+    /// search or countdown and keeps the card hidden for this episode. The bar
+    /// pill (or N) starts the next-episode flow again.
+    fn dismiss_next_banner(&mut self) {
+        self.cancel_next_flow();
+        self.next_dismissed = true;
+        self.update_banner();
+    }
+
+    /// Picks the stream to auto-play: official manual-mode default (prefer
+    /// binge group) accepts only a playable stream from the same release
+    /// group as the stream now playing.
+    fn pick_next_stream(&self) -> Option<StreamChoice> {
+        let group = self.current_binge_group.as_deref()?.trim();
+        if group.is_empty() {
+            return None;
+        }
+        self.next_candidates
+            .iter()
+            .find(|c| {
+                c.playable
+                    && !c.url.trim().starts_with("magnet:")
+                    && c.binge_group.as_deref().map(str::trim) == Some(group)
+            })
+            .cloned()
+    }
+
+    /// Settles a running next-episode search: a stream from the current
+    /// binge group starts the 3 s countdown; otherwise the player closes and
+    /// the stream list for the next episode opens (official manual selection).
+    fn decide_next_episode(&mut self) {
+        if !self.next_searching {
+            return;
+        }
+        self.next_searching = false;
+        self.next_search_deadline = 0;
+        if let Some(picked) = self.pick_next_stream() {
+            self.next_picked = Some(picked);
+            self.next_countdown = Some(NEXT_EPISODE_COUNTDOWN_SECS);
+            self.next_countdown_at = win::epoch_ms() + 1000;
+            self.refresh_banner_status();
+            return;
+        }
+        let Some(target) = self.next_ep.clone() else {
+            self.cancel_next_flow();
+            return;
+        };
+        self.next_candidates.clear();
+        self.open_next_streams(target);
+    }
+
+    /// Advances the next-episode search timeout and countdown. Runs every
+    /// tick while the player is active, also when another window is in front.
+    fn tick_next_episode(&mut self) {
+        let now = win::epoch_ms();
+        if self.next_searching && now >= self.next_search_deadline {
+            self.decide_next_episode();
+            return;
+        }
+        let Some(left) = self.next_countdown else {
+            return;
+        };
+        if now < self.next_countdown_at {
+            return;
+        }
+        if left <= 1 {
+            if let Some(picked) = self.next_picked.clone() {
+                self.start_next_episode(picked);
+            }
+            return;
+        }
+        self.next_countdown = Some(left - 1);
+        self.next_countdown_at = now + 1000;
+        self.refresh_banner_status();
+    }
+
+    /// Countdown finished: saves progress (which marks the episode watched),
+    /// keeps the player open and starts the next episode with the picked
+    /// stream (official `switchToEpisodeStream`).
+    fn start_next_episode(&mut self, picked: StreamChoice) {
+        let Some(mut target) = self.next_ep.clone() else {
+            self.cancel_next_flow();
+            return;
+        };
+        target.start_secs =
+            self.resume_secs(&target.content_id, target.season, target.episode);
+        self.next_searching = false;
+        self.next_search_deadline = 0;
+        self.next_picked = None;
+        self.next_countdown = None;
+        self.next_countdown_at = 0;
+        self.next_candidates.clear();
+        self.next_search_gen = self.next_search_gen.wrapping_add(1);
+        self.save_progress(true);
+        self.start_play(target, picked);
+    }
+
+    /// Next-episode button/card (official `playNextEpisode`): the current
+    /// episode keeps playing while the card shows "Finding source…". A stream
+    /// from the same binge group plays after a 3 s countdown; otherwise the
+    /// stream list for the next episode opens. Ignored while a search or
+    /// countdown runs and for an episode that has not aired.
+    fn request_next_episode(&mut self) {
+        if !self.player_active || !self.next_aired {
+            return;
+        }
+        if self.next_searching || self.next_countdown.is_some() {
+            return;
+        }
+        let Some(target) = self.next_ep.clone() else {
+            return;
+        };
+        if !self.banner_enabled {
+            self.open_next_streams(target);
+            return;
+        }
+        self.cancel_next_flow();
+        self.next_dismissed = false;
+        self.next_searching = true;
+        self.next_search_gen = self.next_search_gen.wrapping_add(1);
+        let search_gen = self.next_search_gen;
+        self.next_search_deadline = win::epoch_ms() + NEXT_EPISODE_SEARCH_MS;
+        self.refresh_banner_status();
+        self.update_banner();
+        let app = crate::bridge::app_handle();
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::start_stream_search(
+                app,
+                state,
+                target.media_type.clone(),
+                target.play_id.clone(),
+                target.tmdb_id.clone(),
+                target.season,
+                target.episode,
+                search_gen,
+            )
+            .await
+            .map(|a| a.total);
+            let _ = tx.send(Msg::NextStreamAck {
+                search_gen,
+                result: res,
+            });
+        });
+    }
+
+    /// Result of starting the next-episode search: an error settles the
+    /// search at once (the streams page then reports the error).
+    fn on_next_stream_ack(
+        &mut self,
+        search_gen: u64,
+        res: Result<usize, String>,
+    ) {
+        if search_gen != self.next_search_gen || !self.next_searching {
+            return;
+        }
+        if res.is_err() {
+            self.decide_next_episode();
+        }
+    }
+
+    /// Saves progress, closes the player and opens the stream list for the
+    /// next episode (resumes it when partly watched).
+    fn open_next_streams(&mut self, mut target: PlayTarget) {
+        target.start_secs =
+            self.resume_secs(&target.content_id, target.season, target.episode);
+        self.close_player();
+        self.open_streams(target);
+    }
+
+    /// Shows the next-episode card when the video is in its last 1 % (official
+    /// default threshold 99 %; also when the video ended), and while a search
+    /// or countdown runs. A dismissed card stays hidden at the threshold until
+    /// the next episode. Hidden while a menu is open or the player is not the
+    /// active window.
+    fn update_banner(&mut self) {
+        let at_end = self.player_dur > 60.0
+            && (self.player_ended
+                || self.player_pos / self.player_dur >= NEXT_EPISODE_THRESHOLD);
+        let flow = self.next_searching || self.next_countdown.is_some();
+        let show = self.player_active
+            && self.main_hwnd != 0
+            && self.next_ep.is_some()
+            && self.banner_enabled
+            && (flow || (at_end && !self.next_dismissed))
+            && self.player_menu == 0
+            && win::main_visible(self.main_hwnd)
+            && win::app_is_active(self.main_hwnd);
+        if show == self.banner_visible {
+            return;
+        }
+        if !show {
+            self.hide_banner();
+            return;
+        }
+        self.banner_visible = true;
+        self.last_banner_geom = (0, 0, 0, 0);
+        let _ = self.banner.window().show();
+        let bh = win::hwnd_from_window(&self.banner.window());
+        win::hook_banner_window(bh, self.tx.clone());
+        self.position_banner(None);
+    }
+
+    fn hide_banner(&mut self) {
+        if self.banner_visible {
+            self.banner_visible = false;
+            let _ = self.banner.window().hide();
+            self.last_banner_geom = (0, 0, 0, 0);
+        }
+    }
+
+    /// Places the card above the bar's area in the bottom-right corner of the
+    /// video, with the same right padding as the bar. `geom` carries the client
+    /// geometry `tick_player` already read this tick.
+    fn position_banner(&mut self, geom: Option<(i32, i32, u32, u32)>) {
+        if !self.banner_visible || self.main_hwnd == 0 {
+            return;
+        }
+        let Some((ox, oy, cw, ch)) = geom.or_else(|| win::client_geometry(self.main_hwnd))
+        else {
+            return;
+        };
+        if cw < 64 || ch < 64 {
+            return;
+        }
+        let scale = self.app.window().scale_factor().max(0.5);
+        let (k, pad, _compact) = bar_tier(cw as f32 / scale);
+        let bh_log = if self.banner.get_has_status() {
+            BANNER_H_STATUS
+        } else {
+            BANNER_H
+        };
+        let bw = (BANNER_W * k * scale).round() as u32;
+        let bh = (bh_log * k * scale).round() as u32;
+        let gap = (12.0 * k * scale).round() as i32;
+        let bar_h = (148.0 * k * scale).round() as i32;
+        let x = ox + cw as i32 - bw as i32 - (pad * scale).round() as i32;
+        let y = oy + ch as i32 - bar_h - bh as i32 - gap;
+        let rect = (x, y, bw, bh);
+        if rect == self.last_banner_geom {
+            return;
+        }
+        self.last_banner_geom = rect;
+        win::set_banner_rect(x - ox, y - oy, bw, bh);
+        win::set_banner_region(bw, bh, (16.0 * k * scale).round() as u32);
+        let log_w = (bw as f32 / scale).round();
+        let log_h = (bh as f32 / scale).round();
+        if (self.banner.get_win_w() - log_w).abs() > 0.5 {
+            self.banner.set_win_w(log_w);
+        }
+        if (self.banner.get_win_h() - log_h).abs() > 0.5 {
+            self.banner.set_win_h(log_h);
+        }
+        if (self.banner.get_k() - k).abs() > 0.001 {
+            self.banner.set_k(k);
+        }
+        self.banner.window().set_size(PhysicalSize::new(bw, bh));
+        self.banner.window().set_position(PhysicalPosition::new(x, y));
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -3629,12 +4840,14 @@ impl Ctl {
             let _ = crate::player_set_paused(crate::bridge::app_state(), false);
             self.player_paused = false;
             self.player_ended = false;
+            self.player_pos = 0.0;
+            self.player_buffered = 0.0;
         } else {
             let target = !self.player_paused;
             let _ = crate::player_set_paused(state, target);
             self.player_paused = target;
         }
-        self.bar.set_paused(self.player_paused);
+        self.push_bar_state();
         self.show_bar();
     }
 
@@ -3676,7 +4889,7 @@ impl Ctl {
             }
         }
         self.reset_sub_sync();
-        self.bar.set_subtitle_tracks(self.build_sub_model());
+        self.sync_bar_models();
         self.show_bar();
     }
 
@@ -3694,6 +4907,7 @@ impl Ctl {
                 }
                 let _ = crate::player_seek(state, target);
                 self.player_pos = target;
+                self.push_bar_state();
                 self.show_bar();
             }
             VideoAction::VolumeDelta(d) => self.change_volume(d),
@@ -3707,6 +4921,8 @@ impl Ctl {
                 self.bar.set_vol_text(shared(&format!("{:.0}%", target)));
                 self.show_bar();
             }
+            VideoAction::NextEpisode => self.request_next_episode(),
+            VideoAction::DismissNext => self.dismiss_next_banner(),
             VideoAction::Close => self.close_player(),
         }
     }
@@ -3869,6 +5085,8 @@ impl Ctl {
         let refocus = !matches!(
             &act,
             BarAct::Volume(_)
+                | BarAct::SeekPreview(_)
+                | BarAct::NextEpisode
                 | BarAct::Close
                 | BarAct::SyncReload
                 | BarAct::SyncCapture
@@ -3880,6 +5098,7 @@ impl Ctl {
                 let target = (self.player_pos - 10.0).max(0.0);
                 let _ = crate::player_seek(state, target);
                 self.player_pos = target;
+                self.push_bar_state();
                 self.show_bar();
             }
             BarAct::SeekForward => {
@@ -3889,6 +5108,7 @@ impl Ctl {
                 }
                 let _ = crate::player_seek(state, target);
                 self.player_pos = target;
+                self.push_bar_state();
                 self.show_bar();
             }
             BarAct::SeekTo(f) => {
@@ -3898,6 +5118,11 @@ impl Ctl {
                 self.player_pos = target;
                 self.push_bar_state();
                 self.show_bar();
+            }
+            BarAct::SeekPreview(f) => {
+                let frac = (f as f64).clamp(0.0, 1.0);
+                self.bar
+                    .set_pos_text(shared(&fmt_time(frac * self.player_dur)));
             }
             BarAct::Volume(v) => {
                 let pct = ((v as f64) * 100.0).clamp(0.0, 200.0);
@@ -3912,14 +5137,14 @@ impl Ctl {
                 self.bar.set_menu(self.player_menu);
                 win::set_bar_menu_open(self.player_menu != 0);
                 self.show_bar();
-                self.layout_bar(true);
+                self.layout_bar(true, None);
             }
             BarAct::AudioPicked(id) => {
                 let _ = crate::player_set_audio(state, id.clone());
                 for t in &mut self.player_audio {
                     t.selected = t.id.to_string() == id;
                 }
-                self.bar.set_audio_tracks(self.build_audio_model());
+                self.sync_bar_models();
                 self.show_bar();
             }
             BarAct::SubtitlePicked(id) => self.pick_subtitle(&id),
@@ -3928,7 +5153,7 @@ impl Ctl {
                     let _ = crate::player_set_speed(state, v);
                     self.player_speed = v;
                     self.bar.set_speed_text(shared(&fmt_speed(v)));
-                    self.bar.set_speed_options(self.build_speed_model());
+                    self.sync_bar_models();
                 }
                 self.show_bar();
             }
@@ -3955,10 +5180,14 @@ impl Ctl {
             }
             BarAct::ToggleFullscreen => self.toggle_fullscreen(),
             BarAct::ToggleMaximize => self.toggle_maximize(),
+            BarAct::NextEpisode => self.request_next_episode(),
             BarAct::Close => self.close_player(),
         }
-        if refocus && self.player_active {
-            crate::player_focus_video();
+        if self.player_active {
+            self.update_banner();
+            if refocus {
+                crate::player_focus_video();
+            }
         }
     }
 
@@ -3992,11 +5221,15 @@ impl Ctl {
         let state = crate::bridge::app_state();
         let _ = crate::upsert_watch_progress(state, entry.clone(), true);
         self.progress.insert(entry.progress_key.clone(), entry);
+        let mut marked = false;
         if dur_ms > 0 && (pos_ms as f64 / dur_ms as f64) >= 0.92 && !self.auto_marked {
             self.auto_marked = true;
             let wk = crate::watched_key(&play.content_id, play.season, play.episode);
             if !self.watched.contains(&wk) {
                 self.watched.insert(wk);
+                // Only a movie key changes a poster badge; episode keys
+                // do not (series posters use the content-id key).
+                marked = play.season.is_none() && play.episode.is_none();
                 let (cid, ctype, title, season, episode) = (
                     play.content_id.clone(),
                     play.content_type.clone(),
@@ -4013,6 +5246,9 @@ impl Ctl {
                 });
             }
         }
+        if marked {
+            self.refresh_watched_cards();
+        }
     }
 
     fn close_player(&mut self) {
@@ -4022,6 +5258,7 @@ impl Ctl {
         self.save_progress(true);
         let _ = crate::player_stop_native();
         win::release_subclass();
+        win::release_bar();
         win::set_player_active(false);
         win::set_bar_menu_open(false);
         self.video_host_hwnd = 0;
@@ -4031,6 +5268,16 @@ impl Ctl {
         self.player_menu = 0;
         self.bar.set_menu(0);
         self.bar.set_dragging(false);
+        self.hide_banner();
+        self.next_ep = None;
+        self.next_thumb_url = None;
+        self.next_released = None;
+        self.next_aired = true;
+        self.next_dismissed = false;
+        self.current_binge_group = None;
+        self.cancel_next_flow();
+        self.bar.set_has_next(false);
+        win::release_banner();
         self.addon_subs.clear();
         self.external_sub_selected = None;
         self.reset_sub_sync();
@@ -4038,9 +5285,12 @@ impl Ctl {
         let _ = self.app.window().set_fullscreen(false);
         self.last_bar_geom = (0, 0, 0, 0);
         // Back to the detail page only when streams was opened from it;
-        // otherwise to Home (a stale detail page must not capture the return).
+        // playback started from the Continue page returns there; otherwise Home
+        // (a stale detail page must not capture the return).
         let page = if self.streams_from_detail && self.detail.is_some() {
             PAGE_DETAIL
+        } else if self.streams_from_page == PAGE_CONTINUE {
+            PAGE_CONTINUE
         } else {
             PAGE_HOME
         };
@@ -4108,6 +5358,7 @@ impl Ctl {
         self.app.set_settings_status(shared(""));
         let version = format!("Nuvio-rust {} (Slint)", env!("CARGO_PKG_VERSION"));
         self.app.set_version_text(shared(&version));
+        self.refresh_update_ui();
     }
 
     fn pick_lang(&mut self, code: &str) {
@@ -4244,6 +5495,8 @@ impl Ctl {
         });
     }
 
+    /// Signs out, or for a guest ends the guest state and returns to the login
+    /// page so the guest can sign in or create an account.
     fn do_sign_out(&mut self) {
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
@@ -4455,6 +5708,9 @@ impl Ctl {
             // Still on Home (e.g. addons changed in the background): reload so
             // the page and the Continue-watching row come straight back.
             self.load_home(false);
+        } else if self.page == PAGE_CONTINUE {
+            // The Continue page uses the same cleared list; rebuild its cards.
+            self.refresh_cw();
         }
     }
 
@@ -4606,7 +5862,9 @@ impl Ctl {
             PAGE_DETAIL => self.detail_back(),
             PAGE_STREAMS => self.streams_back(),
             PAGE_ADDONS => self.nav_back_or(PAGE_SETTINGS),
-            PAGE_SEARCH | PAGE_LIBRARY | PAGE_SETTINGS => self.nav_back_or(PAGE_HOME),
+            PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE | PAGE_SETTINGS => {
+                self.nav_back_or(PAGE_HOME)
+            }
             _ => {}
         }
     }
@@ -4614,32 +5872,43 @@ impl Ctl {
     // ----- events from the backend -----
 
     fn on_ui_event(&mut self, ev: bridge::UiEvent) {
-        match ev.event.as_str() {
-            "home:section" => self.on_home_section(ev.payload),
-            "home:continue-watching-item" => self.on_cw_item(ev.payload),
-            "home:continue-watching-done" => self.on_cw_done(ev.payload),
+        let (event, payload) = match ev {
+            bridge::UiEvent::PlayerState(st) => {
+                if self.player_active {
+                    self.apply_player_state(st);
+                }
+                return;
+            }
+            bridge::UiEvent::Json { event, payload } => (event, payload),
+        };
+        match event.as_str() {
+            "home:section" => self.on_home_section(payload),
+            "home:continue-watching-item" => self.on_cw_item(payload),
+            "home:continue-watching-done" => self.on_cw_done(payload),
+            "progress:synced" => {
+                self.progress =
+                    crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
+                self.refresh_detail_flags();
+            }
+            "app:update_progress" => self.on_update_progress(payload),
             "home:done" => self.on_home_done(),
-            "search:section" => self.on_search_section(ev.payload),
-            "search:done" => self.on_search_done(ev.payload),
-            "streams:addon" => self.on_streams_addon(ev.payload),
-            "streams:active_scrapers" => self.on_active_scrapers(ev.payload),
+            "search:section" => self.on_search_section(payload),
+            "search:done" => self.on_search_done(payload),
+            "streams:addon" => self.on_streams_addon(payload),
+            "streams:active_scrapers" => self.on_active_scrapers(payload),
             "streams:done" => {
-                let search_gen = ev.payload.get("gen").and_then(|v| v.as_u64()).unwrap_or(0);
-                if search_gen == self.streams_gen && self.page == PAGE_STREAMS {
+                let search_gen = payload.get("gen").and_then(|v| v.as_u64()).unwrap_or(0);
+                if search_gen == self.next_search_gen && self.next_searching {
+                    self.decide_next_episode();
+                } else if search_gen == self.streams_gen
+                    && self.page == PAGE_STREAMS
+                {
                     self.streams_loading = false;
                     self.app.set_streams_loading(false);
                 }
             }
-            "player:state" => {
-                if self.player_active {
-                    if let Ok(st) = serde_json::from_value::<PlayerStateDto>(ev.payload) {
-                        self.apply_player_state(st);
-                    }
-                }
-            }
             "player:ui_event" => {
-                let et = ev
-                    .payload
+                let et = payload
                     .get("event_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
@@ -4697,6 +5966,15 @@ impl Ctl {
             Msg::SearchAck { seq, result } => self.on_search_ack(seq, result),
             Msg::Detail(mt, id, res) => self.on_detail(mt, id, res),
             Msg::StreamAck { search_gen, result } => self.on_stream_ack(search_gen, result),
+            Msg::NextStreamAck { search_gen, result } => {
+                self.on_next_stream_ack(search_gen, result)
+            }
+            Msg::NextEp {
+                content_id,
+                season,
+                episode,
+                result,
+            } => self.on_next_ep_meta(content_id, season, episode, result),
             Msg::WatchedKeys(res) => self.on_watched_keys(res),
             Msg::WatchedToggled(res) => self.on_watched_toggled(res),
             Msg::LibraryPulled(res) => self.on_library_pulled(res),
@@ -4710,8 +5988,7 @@ impl Ctl {
                             .into_iter()
                             .filter(|s| !s.url.trim().is_empty())
                             .collect();
-                        let subs = self.build_sub_model();
-                        self.bar.set_subtitle_tracks(subs);
+                        self.sync_bar_models();
                         self.push_sync_state();
                     }
                 }
@@ -4736,6 +6013,8 @@ impl Ctl {
                 self.push_sync_state();
             }
             Msg::SettingsSaved(_) => {}
+            Msg::UpdateChecked(res) => self.on_update_checked(res),
+            Msg::UpdateInstalled(res) => self.on_update_installed(res),
             Msg::Image { url, result } => self.on_image(&url, result),
             Msg::Video(action) => self.on_video_action(action),
             Msg::Bar(action) => self.on_bar(action),
@@ -4839,12 +6118,17 @@ pub fn run() {
     let app = Rc::new(AppWindow::new().expect("Failed to create Slint window"));
     app.set_app_icon(app_icon());
     let bar = Rc::new(PlayerBar::new().expect("Failed to create player bar window"));
+    let banner = Rc::new(NextBanner::new().expect("Failed to create next episode window"));
     let lang_en = settings.app_language.eq_ignore_ascii_case("en");
     apply_labels(&app, lang_en);
     bar.set_labels(player_labels(lang_en));
     bar.set_win_title(player_window_title(lang_en));
+    banner.set_labels(player_labels(lang_en));
+    banner.set_action_text(player_labels(lang_en).watch);
+    banner.set_playable(true);
     load_icons(app.global::<Ico>());
     load_icons(bar.global::<Ico>());
+    load_icons(banner.global::<Ico>());
 
     {
         let t = tx.clone();
@@ -4862,6 +6146,10 @@ pub fn run() {
         let t = tx.clone();
         bar.on_seek_to(move |f| {
             let _ = t.send(Msg::Bar(BarAct::SeekTo(f as f64)));
+        });
+        let t = tx.clone();
+        bar.on_seek_preview(move |f| {
+            let _ = t.send(Msg::Bar(BarAct::SeekPreview(f as f64)));
         });
         let t = tx.clone();
         bar.on_volume_changed(move |v| {
@@ -4915,18 +6203,34 @@ pub fn run() {
         bar.on_toggle_maximize(move || {
             let _ = t.send(Msg::Bar(BarAct::ToggleMaximize));
         });
+        let t = tx.clone();
+        bar.on_next_episode(move || {
+            let _ = t.send(Msg::Bar(BarAct::NextEpisode));
+        });
+        let t = tx.clone();
+        banner.on_watch(move || {
+            let _ = t.send(Msg::Video(VideoAction::NextEpisode));
+        });
+        let t = tx.clone();
+        banner.on_dismissed(move || {
+            let _ = t.send(Msg::Video(VideoAction::DismissNext));
+        });
     }
 
-    let cw_model: Rc<VecModel<CardItem>> = Rc::new(VecModel::from(Vec::<CardItem>::new()));
+    let cw_model: Rc<VecModel<ContinueItem>> =
+        Rc::new(VecModel::from(Vec::<ContinueItem>::new()));
     let episodes_model: Rc<VecModel<EpisodeItem>> =
         Rc::new(VecModel::from(Vec::<EpisodeItem>::new()));
     let streams_model: Rc<VecModel<StreamItem>> = Rc::new(VecModel::from(Vec::<StreamItem>::new()));
-    let home_grid = CardGrid::new(GRID_COLS);
-    let search_grid = CardGrid::new(GRID_COLS);
-    let library_grid = CardGrid::new(GRID_COLS);
+    let streams_cats_model: Rc<VecModel<StreamCat>> =
+        Rc::new(VecModel::from(Vec::<StreamCat>::new()));
+    let home_grid = CardGrid::new();
+    let search_grid = CardGrid::new();
+    let library_grid = CardGrid::new();
     app.set_continue_cards(ModelRc::from(cw_model.clone()));
     app.set_detail_episodes(ModelRc::from(episodes_model.clone()));
     app.set_stream_items(ModelRc::from(streams_model.clone()));
+    app.set_streams_cats(ModelRc::from(streams_cats_model.clone()));
     app.set_home_sections(home_grid.model());
     app.set_search_sections(search_grid.model());
     app.set_library_sections(library_grid.model());
@@ -4941,6 +6245,7 @@ pub fn run() {
     let ctl = Rc::new(RefCell::new(Ctl {
         app: app.clone(),
         bar: bar.clone(),
+        banner: banner.clone(),
         // (Rc handles: Slint components themselves are not Clone)
         rt: rt_handle,
         tx: tx.clone(),
@@ -4951,11 +6256,18 @@ pub fn run() {
         page: PAGE_LOGIN,
         detail_return_page: PAGE_HOME,
         account_email: None,
+        account_is_guest: true,
         account_profile: String::new(),
         account_label: String::new(),
         account_text: String::new(),
         login_error_src: None,
         login_status_src: None,
+        update_info: None,
+        update_checking: false,
+        update_busy: false,
+        update_progress: 0.0,
+        update_error: None,
+        update_dismissed: false,
         home_sections: HashMap::new(),
         home_loading: false,
         home_loaded: false,
@@ -5002,6 +6314,8 @@ pub fn run() {
         detail_backdrop_url: None,
         streams: Vec::new(),
         streams_model,
+        streams_cats_model,
+        streams_filter: "",
         streams_ctx: None,
         streams_gen: 0,
         streams_loading: false,
@@ -5023,6 +6337,9 @@ pub fn run() {
         addon_subs: Vec::new(),
         player_menu: 0,
         sub_delay_ms: 0,
+        audio_sig: u64::MAX,
+        subs_sig: u64::MAX,
+        speed_sig: u64::MAX,
         sync_gen: 0,
         sync_for: None,
         sync_loading: false,
@@ -5031,9 +6348,26 @@ pub fn run() {
         sync_cues: Vec::new(),
         bar_visible: false,
         last_activity_seen: 0,
+        last_cursor_pos: (0, 0),
         last_bar_geom: (0, 0, 0, 0),
         last_pos_secs: 0,
         last_dur_secs: 0,
+        next_ep: None,
+        next_thumb_url: None,
+        next_released: None,
+        next_aired: true,
+        current_binge_group: None,
+        next_search_gen: NEXT_SEARCH_GEN_BASE,
+        next_searching: false,
+        next_search_deadline: 0,
+        next_candidates: Vec::new(),
+        next_picked: None,
+        next_countdown: None,
+        next_countdown_at: 0,
+        next_dismissed: false,
+        banner_visible: false,
+        banner_enabled: true,
+        last_banner_geom: (0, 0, 0, 0),
         main_hwnd: 0,
         last_main_size: (0, 0),
         nav_hist: Vec::new(),
@@ -5042,6 +6376,7 @@ pub fn run() {
         video_host_hwnd: 0,
         last_child_scan_ms: 0,
         streams_from_detail: false,
+        streams_from_page: PAGE_HOME,
         addon_logos: Vec::new(),
         auto_marked: false,
         last_progress_sync: Instant::now(),
@@ -5094,6 +6429,22 @@ pub fn run() {
         let c = ctl.clone();
         app.on_home_refresh(move || {
             guard(|| c.borrow_mut().load_home(true));
+        });
+        let c = ctl.clone();
+        app.on_continue_refresh(move || {
+            guard(|| c.borrow_mut().refresh_cw());
+        });
+        let c = ctl.clone();
+        app.on_update_install(move || {
+            guard(|| c.borrow_mut().install_update());
+        });
+        let c = ctl.clone();
+        app.on_update_check(move || {
+            guard(|| c.borrow_mut().spawn_update_check());
+        });
+        let c = ctl.clone();
+        app.on_update_dismiss(move || {
+            guard(|| c.borrow_mut().dismiss_update());
         });
         let c = ctl.clone();
         app.on_library_refresh(move || {
@@ -5154,6 +6505,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_stream_picked(move |index| {
             guard(|| c.borrow_mut().pick_stream(index));
+        });
+        let c = ctl.clone();
+        app.on_stream_quality_picked(move |key| {
+            guard(|| c.borrow_mut().pick_stream_quality(&key));
         });
         let c = ctl.clone();
         app.on_lang_picked(move |code| {
@@ -5232,6 +6587,7 @@ pub fn run() {
         win::install_shell_hook(hwnd, tx);
     }
     ctl.borrow_mut().spawn_auth_status();
+    ctl.borrow_mut().spawn_update_check();
 
     slint::run_event_loop().expect("Slint event loop failed");
 }

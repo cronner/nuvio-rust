@@ -1156,7 +1156,11 @@ impl EmbeddedPlayer {
                     pending_continuous = false;
                     let ff = first_clone.load(Ordering::Relaxed);
                     let ended = ended_clone.load(Ordering::Relaxed);
-                    let (payload, _update_js) = cached.build_payload_and_js(ff, ended);
+                    let payload = cached.build_payload(ff, ended);
+                    // The overlay only exists on Linux; skip the JS string on
+                    // Windows/macOS where it would be built and thrown away.
+                    #[cfg(target_os = "linux")]
+                    let update_js = cached.build_update_js(&payload);
 
                     {
                         let guard = session_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1193,7 +1197,7 @@ impl EmbeddedPlayer {
                         }
                     }
 
-                    let _ = app.emit("player:state", payload);
+                    app.emit_player_state(payload);
                 }
             }
         });
@@ -2340,26 +2344,17 @@ impl CachedPlayerState {
         }
     }
 
-    fn build_payload_and_js(
+    fn build_payload(
         &self,
         first_frame_shown: bool,
         ended_flag: bool,
-    ) -> (PlayerStatePayload, String) {
+    ) -> PlayerStatePayload {
         let buffered_secs = self.demux_cache.max(self.position_secs).max(0.0);
         let ended = ended_flag || self.eof_reached;
         let loading = !first_frame_shown
             || self.paused_for_cache
             || (self.core_idle && !self.paused && !ended && self.duration_secs <= 0.0);
-        let volume_level = (self.volume / 100.0).clamp(0.0, 2.0);
-
-        let audio_json = serde_json::to_string(&self.overlay_audio).unwrap_or_else(|_| "[]".into());
-        let sub_json = serde_json::to_string(&self.overlay_subs).unwrap_or_else(|_| "[]".into());
-        let update_js = format!(
-            "window.playerUpdate&&window.playerUpdate({{duration:{:.3},position:{:.3},bufferedPosition:{buffered_secs:.3},volumeLevel:{volume_level:.3},paused:{},loading:{loading},audioTracks:{audio_json},subtitleTracks:{sub_json}}})",
-            self.duration_secs, self.position_secs, self.paused,
-        );
-
-        let payload = PlayerStatePayload {
+        PlayerStatePayload {
             active: true,
             paused: self.paused,
             buffering: self.paused_for_cache,
@@ -2377,9 +2372,24 @@ impl CachedPlayerState {
             reference_start_secs: self.reference_start_secs,
             chapters: self.chapters.clone(),
             media_info: self.media_info.clone(),
-        };
+        }
+    }
 
-        (payload, update_js)
+    /// JS update for the Linux overlay window. The embedded Windows/macOS
+    /// player draws nothing there, so the event loop does not call this there.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn build_update_js(&self, payload: &PlayerStatePayload) -> String {
+        let volume_level = (payload.volume / 100.0).clamp(0.0, 2.0);
+        let audio_json = serde_json::to_string(&self.overlay_audio).unwrap_or_else(|_| "[]".into());
+        let sub_json = serde_json::to_string(&self.overlay_subs).unwrap_or_else(|_| "[]".into());
+        format!(
+            "window.playerUpdate&&window.playerUpdate({{duration:{:.3},position:{:.3},bufferedPosition:{:.3},volumeLevel:{volume_level:.3},paused:{},loading:{},audioTracks:{audio_json},subtitleTracks:{sub_json}}})",
+            payload.duration_secs,
+            payload.position_secs,
+            payload.buffered_secs,
+            payload.paused,
+            payload.loading,
+        )
     }
 }
 
@@ -2497,15 +2507,16 @@ mod player_tests {
             ..Default::default()
         };
 
-        let (payload, js) = state.build_payload_and_js(true, false);
+        let payload = state.build_payload(true, false);
         assert!(!payload.loading);
         assert!(!payload.ended);
         assert_eq!(payload.buffered_secs, 45.0);
+        let js = state.build_update_js(&payload);
         assert!(js.contains("volumeLevel:1.500"));
         assert!(js.contains("position:30.000"));
 
         state.paused_for_cache = true;
-        let (buffering_payload, _) = state.build_payload_and_js(true, false);
+        let buffering_payload = state.build_payload(true, false);
         assert!(buffering_payload.loading);
         assert!(buffering_payload.buffering);
     }

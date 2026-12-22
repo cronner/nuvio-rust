@@ -1,4 +1,7 @@
-import { LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { LineEdit, ScrollView, Switch } from "std-widgets.slint";
+import "../ui/assets/jetbrains_sans_regular.ttf";
+import "../ui/assets/jetbrains_sans_semibold.ttf";
+import "../ui/assets/jetbrains_sans_bold.ttf";
 
 // Nuvio native UI (Slint). No WebView2 / Chromium.
 // All text is provided by the Rust controller (Danish and English).
@@ -10,10 +13,23 @@ export struct CardItem {
     image: image,
     progress: float,
     badge: string,
+    watched: bool,
 }
 
 export struct CardRow {
     cards: [CardItem],
+}
+
+// One Continue-watching card: landscape artwork with the code, title and
+// episode title on top, like the official Nuvio Continue Watching cards.
+export struct ContinueItem {
+    key: string,
+    code: string,
+    title: string,
+    episode: string,
+    image: image,
+    progress: float,
+    badge: string,
 }
 
 export struct Section {
@@ -46,7 +62,18 @@ export struct StreamItem {
     provider: string,
     name: string,
     detail: string,
+    meta: string,
+    quality: string,
+    header: string,
+    count-text: string,
     playable: bool,
+}
+
+// One quality filter chip above the stream list (key "" = all).
+export struct StreamCat {
+    key: string,
+    text: string,
+    active: bool,
 }
 
 export struct TrackItem {
@@ -86,6 +113,9 @@ export struct PlayerLabels {
     loading: string,
     buffering: string,
     fullscreen: string,
+    exit-fullscreen: string,
+    next-episode: string,
+    watch: string,
     close: string,
     play: string,
     pause: string,
@@ -118,6 +148,7 @@ export global L {
     in property <string> lang-switch: "";
     // Sidebar
     in property <string> nav-home: "";
+    in property <string> nav-continue: "";
     in property <string> nav-search: "";
     in property <string> nav-library: "";
     in property <string> nav-settings: "";
@@ -126,6 +157,7 @@ export global L {
     in property <string> home-title: "";
     in property <string> refresh: "";
     in property <string> home-continue: "";
+    in property <string> continue-empty: "";
     in property <string> home-loading: "";
     in property <string> home-empty-title: "";
     in property <string> home-empty-body: "";
@@ -184,7 +216,9 @@ export global L {
     in property <string> settings-about: "";
     in property <string> settings-addons: "";
     in property <string> settings-addons-open: "";
-    in property <string> settings-updates-off: "";
+    in property <string> update-now: "";
+    in property <string> update-later: "";
+    in property <string> update-check: "";
     // Addons
     in property <string> addons-title: "";
     in property <string> addons-placeholder: "";
@@ -209,8 +243,10 @@ export global Ico {
     in property <image> home;
     in property <image> search;
     in property <image> library;
+    in property <image> continue-watching;
     in property <image> settings;
     in property <image> logout;
+    in property <image> login;
     in property <image> play;
     in property <image> play-light;
     in property <image> pause;
@@ -218,12 +254,25 @@ export global Ico {
     in property <image> audio;
     in property <image> subtitles;
     in property <image> fullscreen;
+    in property <image> fullscreen-exit;
     in property <image> close;
     in property <image> refresh;
     in property <image> trash;
     in property <image> back;
     in property <image> add;
     in property <image> logo;
+    in property <image> back10;
+    in property <image> forward10;
+    in property <image> mute;
+    in property <image> speed;
+    in property <image> check;
+    in property <image> bookmark;
+    in property <image> bookmark-fill;
+    in property <image> sync;
+    in property <image> spinner;
+    in property <image> arrow-up;
+    in property <image> arrow-down;
+    in property <image> skip-next;
 }
 
 component PrimaryButton inherits Rectangle {
@@ -237,10 +286,12 @@ component PrimaryButton inherits Rectangle {
     height: 42px;
     min-width: root.min-w;
     border-radius: 10px;
-    background: ta.pressed ? #C8C8D2 : (ta.has-hover && enabled ? #FFFFFF : #E9E9EF);
+    background: ta.pressed ? #D2D2D6 : (ta.has-hover && enabled ? #FFFFFF : #ECECEF);
+    animate background { duration: 140ms; easing: ease-out; }
     opacity: enabled ? 1.0 : 0.45;
     HorizontalLayout {
         alignment: center;
+        cross-axis-alignment: center;
         padding-left: 10px;
         padding-right: 10px;
         spacing: 7px;
@@ -279,12 +330,15 @@ component GhostButton inherits Rectangle {
     height: 40px;
     min-width: root.min-w;
     border-radius: 10px;
-    border-width: root.active ? 1px : 0px;
-    border-color: #F2F2F6;
-    background: root.active ? #2E2E3A : (ta.has-hover && root.enabled ? (root.danger ? #5A2323 : #2C2C36) : (root.danger ? #3A1D1D : #1D1D24));
+    border-width: 1px;
+    border-color: root.active ? rgba(255, 255, 255, 0.60) : (ta.has-hover && root.enabled ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.06));
+    background: root.active ? rgba(255, 255, 255, 0.18) : (ta.has-hover && root.enabled ? (root.danger ? #5A2323 : #28282D) : (root.danger ? #2E1A1A : #1B1B1F));
+    animate background { duration: 140ms; easing: ease-out; }
+    animate border-color { duration: 140ms; easing: ease-out; }
     opacity: root.enabled ? 1.0 : 0.45;
     HorizontalLayout {
         alignment: center;
+        cross-axis-alignment: center;
         padding-left: 10px;
         padding-right: 10px;
         spacing: 6px;
@@ -310,14 +364,197 @@ component GhostButton inherits Rectangle {
     }
 }
 
+// Round icon button for the player (transport, volume, menus).
+component RoundButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> size: 40px;
+    in property <length> icon-size: 20px;
+    callback clicked();
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.primary
+        ? (ta.pressed && root.enabled ? #D8D8D8 : (ta.has-hover && root.enabled ? #FFFFFF : #F5F5F5))
+        : (root.active ? rgba(255, 255, 255, 0.26) : (ta.has-hover && root.enabled ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.07)));
+    animate background { duration: 140ms; easing: ease-out; }
+    opacity: root.enabled ? 1.0 : 0.4;
+    Image {
+        source: root.icon;
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        image-fit: contain;
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// Pill-shaped button with an optional icon, used for the player menus.
+component PillButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> fs: 12px;
+    in property <length> h: 36px;
+    in property <length> icon-size: 15px;
+    in property <float> k: 1.0;
+    callback clicked();
+    height: root.h;
+    min-width: root.h;
+    border-radius: root.h / 2;
+    border-width: 1px;
+    border-color: root.active ? rgba(255, 255, 255, 0.55) : rgba(255, 255, 255, 0.10);
+    background: root.active ? rgba(255, 255, 255, 0.22) : (ta.has-hover && root.enabled ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.06));
+    animate background { duration: 140ms; easing: ease-out; }
+    animate border-color { duration: 140ms; easing: ease-out; }
+    opacity: root.enabled ? 1.0 : 0.45;
+    HorizontalLayout {
+        alignment: center;
+        cross-axis-alignment: center;
+        padding-left: 12px * root.k;
+        padding-right: 12px * root.k;
+        spacing: 6px * root.k;
+        if (root.has-icon) : Image {
+            source: root.icon;
+            width: root.icon-size;
+            height: root.icon-size;
+            image-fit: contain;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: #FFFFFF;
+            font-size: root.fs;
+            font-weight: root.active ? 700 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// White pill with dark text for a selected option (settings, seasons).
+component ChoiceChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <length> min-w: 0px;
+    in property <length> h: 38px;
+    in property <length> fs: 13px;
+    callback clicked();
+    height: root.h;
+    min-width: root.min-w;
+    border-radius: root.h / 2;
+    background: root.active ? #F5F5F5 : (ta.has-hover ? #2A2A2E : #202024);
+    animate background { duration: 140ms; easing: ease-out; }
+    HorizontalLayout {
+        alignment: center;
+        cross-axis-alignment: center;
+        padding-left: 16px;
+        padding-right: 16px;
+        Text {
+            text: root.text;
+            color: root.active ? #111111 : #E8EAED;
+            font-size: root.fs;
+            font-weight: root.active ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// Rotating loading spinner (the SVG arc spins with the animation clock).
+component Spinner inherits Rectangle {
+    in property <length> size: 20px;
+    width: root.size;
+    height: root.size;
+    background: transparent;
+    Image {
+        source: Ico.spinner;
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        transform-rotation: (animation-tick() / 1ms) * 0.4deg;
+    }
+}
+
+// Slim rounded volume track (0..2). Dragging left to right sets the level.
+component VolumeBar inherits Rectangle {
+    in property <float> value: 1.0;
+    in property <float> k: 1.0;
+    callback changed(float);
+    height: 26px * root.k;
+    property <float> frac: clamp(root.value / 2.0, 0.0, 1.0);
+    property <length> track-h: (ta.has-hover || ta.grabbing ? 7px : 5px) * root.k;
+    property <length> thumb-w: (ta.has-hover || ta.grabbing ? 14px : 10px) * root.k;
+    Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        height: root.track-h;
+        width: parent.width;
+        border-radius: self.height / 2;
+        background: rgba(255, 255, 255, 0.18);
+        animate height { duration: 120ms; easing: ease-out; }
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        height: root.track-h;
+        width: parent.width * root.frac;
+        border-radius: self.height / 2;
+        background: root.value > 1.0 ? @linear-gradient(90deg, #FFFFFF 0%, #F0C75E 100%) : #FFFFFF;
+        animate height { duration: 120ms; easing: ease-out; }
+    }
+    Rectangle {
+        x: (parent.width - self.width) * root.frac;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-w;
+        height: root.thumb-w;
+        border-radius: self.width / 2;
+        background: #FFFFFF;
+        animate width { duration: 120ms; easing: ease-out; }
+        animate height { duration: 120ms; easing: ease-out; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        property <bool> grabbing: false;
+        property <float> f: clamp(ta.mouse-x / root.width, 0.0, 1.0);
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                ta.grabbing = true;
+                if (abs(ta.f * 2.0 - root.value) > 0.004) { root.changed(ta.f * 2.0); }
+            }
+            if (ev.kind == PointerEventKind.move && ta.grabbing) {
+                if (abs(ta.f * 2.0 - root.value) > 0.004) { root.changed(ta.f * 2.0); }
+            }
+            if (ev.kind == PointerEventKind.up && ta.grabbing) {
+                ta.grabbing = false;
+            }
+        }
+    }
+}
+
 component NavButton inherits Rectangle {
     in property <string> label;
     in property <image> icon;
     in property <bool> active: false;
     callback clicked();
-    height: 44px;
-    border-radius: 10px;
-    background: root.active ? #26262F : (ta.has-hover ? #1C1C24 : transparent);
+    height: 46px;
+    border-radius: 12px;
+    background: root.active ? rgba(255, 255, 255, 0.10) : (ta.has-hover ? rgba(255, 255, 255, 0.05) : transparent);
+    animate background { duration: 140ms; easing: ease-out; }
     // Left accent bar marks the active page.
     Rectangle {
         x: 0;
@@ -341,13 +578,33 @@ component NavButton inherits Rectangle {
         }
         Text {
             text: root.label;
-            color: root.active ? #FFFFFF : #B9B9C4;
+            color: root.active ? #FFFFFF : #A7ABB3;
             font-size: 14px;
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
         }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// White check circle shown on watched posters and episode thumbnails
+// (top-right corner of the artwork, like the official Nuvio badge).
+component WatchedBadge inherits Rectangle {
+    in property <length> size: 22px;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size * 0.5;
+    background: #F2F2F6;
+    Text {
+        text: "✓";
+        color: #111114;
+        font-size: root.size * 0.59;
+        font-weight: 700;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 component PosterCard inherits Rectangle {
@@ -361,34 +618,47 @@ component PosterCard inherits Rectangle {
     width: root.poster-w;
     height: root.poster-w * 1.5 + root.title-fs * 1.3 + root.caption-fs * 1.35 + 12px;
     VerticalLayout {
-        spacing: 5px;
+        spacing: 6px;
         Rectangle {
             width: parent.width;
             height: root.poster-w * 1.5;
-            border-radius: 8px;
+            border-radius: 10px;
             clip: true;
-            background: #1A1A21;
+            background: #1C1C20;
             Image {
                 source: root.card.image;
                 width: 100%;
                 height: 100%;
                 image-fit: cover;
+                transform-scale: ta.has-hover ? 1.045 : 1.0;
+                animate transform-scale { duration: 260ms; easing: ease-out; }
+            }
+            // Soft bottom shade so the badge and progress line stay readable.
+            Rectangle {
+                y: parent.height - 54px;
+                width: 100%;
+                height: 54px;
+                background: @linear-gradient(180deg, rgba(0, 0, 0, 0.0) 0%, rgba(0, 0, 0, 0.55) 100%);
+                opacity: ta.has-hover ? 0.95 : 0.6;
+                animate opacity { duration: 180ms; easing: ease-out; }
             }
             Rectangle {
                 width: 100%;
                 height: 100%;
-                border-radius: 8px;
+                border-radius: 10px;
                 border-width: 2px;
-                border-color: ta.has-hover ? rgba(255, 255, 255, 0.85) : transparent;
-                background: ta.has-hover ? rgba(255, 255, 255, 0.08) : transparent;
+                border-color: ta.has-hover ? rgba(255, 255, 255, 0.92) : transparent;
+                background: ta.has-hover ? rgba(255, 255, 255, 0.07) : transparent;
+                animate border-color { duration: 160ms; easing: ease-out; }
+                animate background { duration: 160ms; easing: ease-out; }
             }
             if (root.card.badge != "") : Rectangle {
-                x: 6px;
-                y: 6px;
-                height: 20px;
-                width: badge-text.preferred-width + 12px;
-                border-radius: 4px;
-                background: rgba(10, 10, 14, 0.82);
+                x: 7px;
+                y: 7px;
+                height: 21px;
+                width: badge-text.preferred-width + 14px;
+                border-radius: 6px;
+                background: rgba(10, 10, 12, 0.78);
                 badge-text := Text {
                     text: root.card.badge;
                     color: #FFFFFF;
@@ -400,20 +670,25 @@ component PosterCard inherits Rectangle {
                     vertical-alignment: center;
                 }
             }
+            if (root.card.watched) : WatchedBadge {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+            }
             if (root.card.progress > 0.0) : Rectangle {
-                y: parent.height - 6px;
+                y: parent.height - 5px;
                 height: 5px;
                 width: parent.width;
-                background: #33343D;
+                background: rgba(255, 255, 255, 0.24);
                 Rectangle {
+                    height: 100%;
                     width: parent.width * clamp(root.card.progress, 0.0, 1.0);
-                    background: #F5F5F5;
+                    background: #FFFFFF;
                 }
             }
         }
         Text {
             text: root.card.title;
-            color: #EDEDF2;
+            color: #F5F7F8;
             font-size: root.title-fs;
             font-weight: 600;
             overflow: elide;
@@ -422,7 +697,7 @@ component PosterCard inherits Rectangle {
         }
         Text {
             text: root.card.caption;
-            color: #8F8F9C;
+            color: #969CA3;
             font-size: root.caption-fs;
             overflow: elide;
             horizontal-alignment: left;
@@ -448,14 +723,16 @@ component HistoryCard inherits Rectangle {
         Rectangle {
             width: parent.width;
             height: root.poster-w * 1.5;
-            border-radius: 8px;
+            border-radius: 10px;
             clip: true;
-            background: #1A1A21;
+            background: #1C1C20;
             if (root.card.has-image) : Image {
                 source: root.card.image;
                 width: 100%;
                 height: 100%;
                 image-fit: cover;
+                transform-scale: ta.has-hover ? 1.045 : 1.0;
+                animate transform-scale { duration: 260ms; easing: ease-out; }
             }
             if (!root.card.has-image) : Rectangle {
                 width: 100%;
@@ -479,12 +756,17 @@ component HistoryCard inherits Rectangle {
             Rectangle {
                 width: 100%;
                 height: 100%;
-                background: ta.has-hover ? rgba(255, 255, 255, 0.10) : transparent;
+                border-radius: 10px;
+                border-width: 2px;
+                border-color: ta.has-hover ? rgba(255, 255, 255, 0.9) : transparent;
+                background: ta.has-hover ? rgba(255, 255, 255, 0.08) : transparent;
+                animate border-color { duration: 160ms; easing: ease-out; }
+                animate background { duration: 160ms; easing: ease-out; }
             }
         }
         Text {
             text: root.card.query;
-            color: #EDEDF2;
+            color: #F5F7F8;
             font-size: root.label-fs;
             font-weight: 600;
             overflow: elide;
@@ -495,34 +777,148 @@ component HistoryCard inherits Rectangle {
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
 }
 
+// Continue-watching card in the official Nuvio style: a 16:9 landscape tile
+// with the artwork as background, a dark fade at the bottom, the episode code,
+// title and episode title overlaid bottom-left, a progress line at the bottom
+// and a badge top-right.
+component ContinueCard inherits Rectangle {
+    in property <ContinueItem> card;
+    in property <length> card-w: 300px;
+    callback picked();
+    width: root.card-w;
+    height: root.card-w * 9 / 16;
+    border-radius: 12px;
+    clip: true;
+    background: #1C1C20;
+    Image {
+        source: root.card.image;
+        width: 100%;
+        height: 100%;
+        image-fit: cover;
+        transform-scale: ta.has-hover ? 1.045 : 1.0;
+        animate transform-scale { duration: 260ms; easing: ease-out; }
+    }
+    // Dark fade so the text stays readable over bright artwork.
+    Rectangle {
+        y: parent.height * 0.34;
+        width: 100%;
+        height: parent.height * 0.66;
+        background: @linear-gradient(180deg, rgba(13, 13, 13, 0.0) 0%, rgba(13, 13, 13, 0.62) 55%, rgba(13, 13, 13, 0.96) 100%);
+    }
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 16px;
+        spacing: 1px;
+        alignment: end;
+        if (root.card.code != "") : Text {
+            text: root.card.code;
+            color: #E8EAED;
+            font-size: 11px;
+            font-weight: 600;
+            overflow: elide;
+            horizontal-alignment: left;
+            width: 100%;
+        }
+        Text {
+            text: root.card.title;
+            color: #FFFFFF;
+            font-size: 15px;
+            font-weight: 700;
+            overflow: elide;
+            horizontal-alignment: left;
+            width: 100%;
+        }
+        if (root.card.episode != "") : Text {
+            text: root.card.episode;
+            color: rgba(255, 255, 255, 0.72);
+            font-size: 12px;
+            font-weight: 500;
+            overflow: elide;
+            horizontal-alignment: left;
+            width: 100%;
+        }
+    }
+    if (root.card.badge != "") : Rectangle {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        height: 20px;
+        width: badge-text.preferred-width + 14px;
+        border-radius: 5px;
+        background: rgba(10, 10, 12, 0.78);
+        badge-text := Text {
+            text: root.card.badge;
+            color: #FFFFFF;
+            font-size: 10px;
+            font-weight: 600;
+            width: 100%;
+            height: 100%;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    // Progress line at the bottom, like the official Nuvio cards.
+    if (root.card.progress > 0.0) : Rectangle {
+        x: 10px;
+        y: parent.height - self.height - 6px;
+        width: parent.width - 20px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: rgba(0, 0, 0, 0.45);
+        Rectangle {
+            height: 100%;
+            width: parent.width * clamp(root.card.progress, 0.0, 1.0);
+            border-radius: 1.5px;
+            background: #FFFFFF;
+        }
+    }
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 12px;
+        border-width: 2px;
+        border-color: ta.has-hover ? rgba(255, 255, 255, 0.92) : transparent;
+        background: ta.has-hover ? rgba(255, 255, 255, 0.05) : transparent;
+        animate border-color { duration: 160ms; easing: ease-out; }
+        animate background { duration: 160ms; easing: ease-out; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+}
+
 component SectionView inherits VerticalLayout {
     in property <Section> section;
-    // Card width per column; the views compute it from their own width so the
-    // six columns fill the row (and grow when the window is maximized).
-    in property <length> poster-w: 148px;
+    // Poster width like the official Nuvio desktop grid (176 px). The cards
+    // wrap to the next line, so they never grow when the window is maximized.
+    in property <length> poster-w: 176px;
     callback card-picked(string);
-    spacing: 10px;
+    spacing: 12px;
     HorizontalLayout {
         spacing: 10px;
         Text {
             text: root.section.title;
-            color: #F3F3F7;
-            font-size: 19px;
+            color: #F5F7F8;
+            font-size: 20px;
             font-weight: 700;
             vertical-alignment: bottom;
             horizontal-alignment: left;
         }
         Text {
             text: root.section.subtitle;
-            color: #82828F;
+            color: #8A8F98;
             font-size: 12px;
             vertical-alignment: bottom;
             horizontal-alignment: left;
         }
         Rectangle { horizontal-stretch: 1; }
     }
-    for row in root.section.rows : HorizontalLayout {
-        spacing: 14px;
+    for row in root.section.rows : FlexboxLayout {
+        spacing: 16px;
+        flex-wrap: FlexboxLayoutWrap.wrap;
         for c in row.cards : PosterCard {
             card: c;
             poster-w: root.poster-w;
@@ -536,41 +932,31 @@ component EpisodesList inherits VerticalLayout {
     callback episode-picked(string);
     spacing: 8px;
     for ep in root.items : Rectangle {
-        height: 84px;
-        border-radius: 10px;
-        background: ep-ta.has-hover ? #1D1D25 : #15151B;
+        height: 86px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: ep-ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.04);
+        background: ep-ta.has-hover ? #202024 : #16161A;
+        animate background { duration: 140ms; easing: ease-out; }
         HorizontalLayout {
-            padding: 8px;
-            spacing: 12px;
+            padding: 9px;
+            spacing: 14px;
             Rectangle {
-                width: 120px;
+                width: 122px;
                 height: 68px;
-                border-radius: 6px;
+                border-radius: 8px;
                 clip: true;
-                background: #1F1F27;
+                background: #222226;
                 Image {
                     source: ep.image;
                     width: 100%;
                     height: 100%;
                     image-fit: cover;
                 }
-                if (ep.watched) : Rectangle {
-                    x: parent.width - 24px;
+                if (ep.watched) : WatchedBadge {
+                    x: parent.width - self.width - 4px;
                     y: 4px;
-                    width: 20px;
-                    height: 20px;
-                    border-radius: 10px;
-                    background: #F2F2F6;
-                    Text {
-                        text: "✓";
-                        color: #111114;
-                        font-size: 12px;
-                        font-weight: 700;
-                        width: 100%;
-                        height: 100%;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    size: 20px;
                 }
             }
             VerticalLayout {
@@ -578,7 +964,7 @@ component EpisodesList inherits VerticalLayout {
                 spacing: 3px;
                 Text {
                     text: ep.label + "  " + ep.title;
-                    color: #EFEFF3;
+                    color: #F5F7F8;
                     font-size: 14px;
                     font-weight: 600;
                     overflow: elide;
@@ -587,7 +973,7 @@ component EpisodesList inherits VerticalLayout {
                 }
                 Text {
                     text: ep.overview;
-                    color: #90909D;
+                    color: #969CA3;
                     font-size: 12px;
                     wrap: word-wrap;
                     overflow: elide;
@@ -619,23 +1005,26 @@ component LoginView inherits Rectangle {
     callback open-device-page();
     callback device-cancel();
 
-    background: #0D0D0F;
+    background: @linear-gradient(180deg, #15161B 0%, #0D0D0D 58%);
     Rectangle {
         width: 520px;
         height: 660px;
-        border-radius: 16px;
-        background: #131318;
+        border-radius: 20px;
+        background: #161619;
         border-width: 1px;
-        border-color: #24242D;
+        border-color: rgba(255, 255, 255, 0.08);
+        drop-shadow-blur: 48px;
+        drop-shadow-color: rgba(0, 0, 0, 0.55);
+        drop-shadow-offset-y: 18px;
         // centered in parent automatically (no x/y)
         VerticalLayout {
-            padding: 36px;
+            padding: 38px;
             spacing: 12px;
             HorizontalLayout {
                 spacing: 12px;
                 Image {
                     source: Ico.logo;
-                    width: 44px;
+                    width: 46px;
                     image-fit: contain;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -793,16 +1182,23 @@ component LoginView inherits Rectangle {
 }
 
 component HomeView inherits Rectangle {
-    in property <[CardItem]> continue-cards;
+    in property <[ContinueItem]> continue-cards;
     in property <[Section]> sections;
     in property <string> status-text;
     in property <bool> loading;
     in property <bool> empty;
+    // Landscape Continue-watching tiles: about three per row, capped at the
+    // official Nuvio card size (345 x 194 px). The 100px leaves 8px of slack
+    // for rounding, so three tiles never wrap onto the next line by accident.
+    property <length> cw-w: clamp((root.width - 100px) / 3, 240px, 345px);
+    // Poster width like the official Nuvio desktop grid (176 px), with smaller
+    // tiers for narrow windows. The grid wraps, so cards never grow further.
+    property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback card-picked(string);
     callback refresh();
     callback open-addons();
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         padding-left: 32px;
         padding-right: 32px;
@@ -835,10 +1231,10 @@ component HomeView inherits Rectangle {
             }
         }
         if (root.empty) : Rectangle {
-            background: #131318;
+            background: #161619;
             border-radius: 14px;
             border-width: 1px;
-            border-color: #24242D;
+            border-color: rgba(255, 255, 255, 0.08);
             height: 200px;
             VerticalLayout {
                 padding: 28px;
@@ -852,7 +1248,7 @@ component HomeView inherits Rectangle {
                 }
                 Text {
                     text: L.home-empty-body;
-                    color: #9A9AA6;
+                    color: #969CA3;
                     font-size: 14px;
                     wrap: word-wrap;
                     horizontal-alignment: left;
@@ -865,11 +1261,15 @@ component HomeView inherits Rectangle {
                 }
             }
         }
-        if (root.loading && root.continue-cards.length == 0 && root.sections.length == 0) : Text {
-            text: L.home-loading;
-            color: #9A9AA6;
-            font-size: 14px;
-            horizontal-alignment: left;
+        if (root.loading && root.continue-cards.length == 0 && root.sections.length == 0) : HorizontalLayout {
+            spacing: 10px;
+            Spinner { size: 18px; }
+            Text {
+                text: L.home-loading;
+                color: #A7ABB3;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
         }
         ScrollView {
             vertical-stretch: 1;
@@ -881,28 +1281,168 @@ component HomeView inherits Rectangle {
                     Text {
                         text: L.home-continue;
                         color: #F3F3F7;
-                        font-size: 19px;
+                        font-size: 20px;
                         font-weight: 700;
                         horizontal-alignment: left;
                     }
-                    HorizontalLayout {
+                    FlexboxLayout {
                         spacing: 14px;
-                        for c in root.continue-cards : PosterCard {
+                        flex-wrap: FlexboxLayoutWrap.wrap;
+                        for c in root.continue-cards : ContinueCard {
                             card: c;
-                            poster-w: 220px;
-                            title-fs: 13px;
-                            caption-fs: 11px;
+                            card-w: root.cw-w;
                             picked => { root.card-picked(c.key); }
                         }
                     }
                 }
                 for s in root.sections : SectionView {
                     section: s;
-                    poster-w: (root.width - 134px) / 6;
+                    poster-w: root.card-w;
                     card-picked(key) => { root.card-picked(key); }
                 }
                 Rectangle { height: 20px; }
             }
+        }
+    }
+}
+
+// Dedicated Continue page: all in-progress titles in one wrapping grid,
+// using the same 16:9 ContinueCard tiles as the Home section.
+component ContinueView inherits Rectangle {
+    in property <[ContinueItem]> continue-cards;
+    in property <bool> loading;
+    in property <bool> empty;
+    property <length> cw-w: clamp((root.width - 100px) / 3, 240px, 345px);
+    callback card-picked(string);
+    callback refresh();
+
+    background: #0D0D0D;
+    VerticalLayout {
+        padding-left: 32px;
+        padding-right: 32px;
+        padding-top: 24px;
+        padding-bottom: 24px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: L.nav-continue;
+                color: #F5F5F8;
+                font-size: 28px;
+                font-weight: 800;
+                horizontal-stretch: 1;
+                horizontal-alignment: left;
+            }
+            GhostButton {
+                text: L.refresh;
+                icon: Ico.refresh;
+                has-icon: true;
+                min-w: 100px;
+                height: 36px;
+                clicked => { root.refresh(); }
+            }
+        }
+        if (root.loading && root.continue-cards.length == 0) : HorizontalLayout {
+            spacing: 10px;
+            Spinner { size: 18px; }
+            Text {
+                text: L.loading;
+                color: #A7ABB3;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+        }
+        if (root.empty) : Text {
+            text: L.continue-empty;
+            color: #969CA3;
+            font-size: 15px;
+            horizontal-alignment: left;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 22px;
+                FlexboxLayout {
+                    spacing: 14px;
+                    flex-wrap: FlexboxLayoutWrap.wrap;
+                    for c in root.continue-cards : ContinueCard {
+                        card: c;
+                        card-w: root.cw-w;
+                        picked => { root.card-picked(c.key); }
+                    }
+                }
+                Rectangle { height: 16px; }
+            }
+        }
+    }
+}
+
+// Top bar shown on every page after login when a newer GitHub release exists.
+component UpdateBar inherits Rectangle {
+    in property <string> title-text;
+    in property <string> status-text;
+    in property <float> progress;
+    in property <bool> busy;
+    in property <bool> can-install;
+    callback install();
+    callback dismiss();
+    height: root.busy ? 70px : 52px;
+    background: #1A1C24;
+    border-width: 1px;
+    border-color: rgba(240, 199, 94, 0.35);
+    HorizontalLayout {
+        padding-left: 32px;
+        padding-right: 32px;
+        spacing: 14px;
+        cross-axis-alignment: center;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Text {
+                text: root.title-text;
+                color: #F5F5F8;
+                font-size: 14px;
+                font-weight: 700;
+                overflow: elide;
+                horizontal-alignment: left;
+                width: 100%;
+            }
+            if (root.status-text != "") : Text {
+                text: root.status-text;
+                color: #C9CBD3;
+                font-size: 12px;
+                overflow: elide;
+                horizontal-alignment: left;
+                width: 100%;
+            }
+            if (root.busy) : Rectangle {
+                height: 4px;
+                width: 100%;
+                border-radius: 2px;
+                background: rgba(255, 255, 255, 0.12);
+                Rectangle {
+                    height: 100%;
+                    border-radius: 2px;
+                    background: #F0C75E;
+                    width: parent.width * clamp(root.progress, 0.0, 100.0) / 100.0;
+                }
+            }
+        }
+        if (root.can-install) : PrimaryButton {
+            text: L.update-now;
+            min-w: 110px;
+            height: 34px;
+            fs: 13px;
+            clicked => { root.install(); }
+        }
+        if (!root.busy) : GhostButton {
+            text: L.update-later;
+            min-w: 80px;
+            height: 34px;
+            fs: 13px;
+            clicked => { root.dismiss(); }
         }
     }
 }
@@ -912,13 +1452,14 @@ component SearchView inherits Rectangle {
     in property <[Section]> sections;
     in property <string> status-text;
     in property <[HistoryCardRow]> history;
+    property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback submit();
     callback card-picked(string);
     callback history-picked(string);
     callback history-clear();
     callback query-changed(string);
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         padding: 32px;
         spacing: 14px;
@@ -948,7 +1489,7 @@ component SearchView inherits Rectangle {
         }
         Text {
             text: root.status-text;
-            color: #9A9AA6;
+            color: #969CA3;
             font-size: 13px;
             horizontal-alignment: left;
             visible: root.status-text != "";
@@ -979,18 +1520,19 @@ component SearchView inherits Rectangle {
                             clicked => { root.history-clear(); }
                         }
                     }
-                    for row in root.history : HorizontalLayout {
+                    for row in root.history : FlexboxLayout {
                         spacing: 14px;
+                        flex-wrap: FlexboxLayoutWrap.wrap;
                         for h in row.cards : HistoryCard {
                             card: h;
-                            poster-w: (root.width - 134px) / 6;
+                            poster-w: root.card-w;
                             picked => { root.history-picked(h.query); }
                         }
                     }
                 }
                 for s in root.sections : SectionView {
                     section: s;
-                    poster-w: (root.width - 134px) / 6;
+                    poster-w: root.card-w;
                     card-picked(key) => { root.card-picked(key); }
                 }
                 Rectangle { height: 16px; }
@@ -1003,10 +1545,11 @@ component LibraryView inherits Rectangle {
     in property <[Section]> sections;
     in property <string> status-text;
     in property <bool> loading;
+    property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback card-picked(string);
     callback refresh();
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         padding: 32px;
         spacing: 14px;
@@ -1031,7 +1574,7 @@ component LibraryView inherits Rectangle {
         }
         Text {
             text: root.status-text;
-            color: #9A9AA6;
+            color: #969CA3;
             font-size: 13px;
             horizontal-alignment: left;
             visible: root.status-text != "";
@@ -1041,21 +1584,25 @@ component LibraryView inherits Rectangle {
             VerticalLayout {
                 alignment: start;
                 spacing: 22px;
-                if (root.loading && root.sections.length == 0) : Text {
-                    text: L.loading;
-                    color: #9A9AA6;
-                    font-size: 14px;
-                    horizontal-alignment: left;
+                if (root.loading && root.sections.length == 0) : HorizontalLayout {
+                    spacing: 10px;
+                    Spinner { size: 18px; }
+                    Text {
+                        text: L.loading;
+                        color: #A7ABB3;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
                 }
                 if (!root.loading && root.sections.length == 0) : Text {
                     text: L.library-empty;
-                    color: #9A9AA6;
+                    color: #969CA3;
                     font-size: 15px;
                     horizontal-alignment: left;
                 }
                 for s in root.sections : SectionView {
                     section: s;
-                    poster-w: (root.width - 134px) / 6;
+                    poster-w: root.card-w;
                     card-picked(key) => { root.card-picked(key); }
                 }
                 Rectangle { height: 16px; }
@@ -1088,13 +1635,13 @@ component DetailView inherits Rectangle {
     callback season-picked(int);
     callback episode-picked(string);
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         spacing: 0px;
         Rectangle {
-            height: 350px;
+            height: 400px;
             clip: true;
-            background: #15151B;
+            background: #17171B;
             Image {
                 source: root.backdrop;
                 width: 100%;
@@ -1104,7 +1651,7 @@ component DetailView inherits Rectangle {
             Rectangle {
                 width: 100%;
                 height: 100%;
-                background: @linear-gradient(180deg, rgba(13, 13, 15, 0.25) 0%, rgba(13, 13, 15, 0.72) 62%, #0D0D0F 100%);
+                background: @linear-gradient(180deg, rgba(13, 13, 13, 0.35) 0%, rgba(13, 13, 13, 0.55) 48%, rgba(13, 13, 13, 0.92) 84%, #0D0D0D 100%);
             }
             VerticalLayout {
                 padding-left: 32px;
@@ -1127,7 +1674,7 @@ component DetailView inherits Rectangle {
                 Text {
                     text: root.title-text;
                     color: #FFFFFF;
-                    font-size: 34px;
+                    font-size: 38px;
                     font-weight: 800;
                     overflow: elide;
                     horizontal-alignment: left;
@@ -1135,7 +1682,7 @@ component DetailView inherits Rectangle {
                 }
                 Text {
                     text: root.meta-text;
-                    color: #C8C8D4;
+                    color: #C6CAD1;
                     font-size: 14px;
                     overflow: elide;
                     horizontal-alignment: left;
@@ -1148,19 +1695,26 @@ component DetailView inherits Rectangle {
                         icon: Ico.play;
                         has-icon: root.play-text != "";
                         enabled: !root.busy && root.play-text != "";
-                        min-w: 150px;
+                        min-w: 156px;
+                        height: 44px;
                         clicked => { root.play(); }
                     }
                     GhostButton {
                         text: root.library-text;
+                        icon: root.in-library ? Ico.bookmark-fill : Ico.bookmark;
+                        has-icon: true;
                         active: root.in-library;
-                        min-w: 150px;
+                        min-w: 156px;
+                        height: 44px;
                         clicked => { root.toggle-library(); }
                     }
                     GhostButton {
                         text: root.watched-text;
+                        icon: Ico.check;
+                        has-icon: true;
                         active: root.is-watched;
-                        min-w: 150px;
+                        min-w: 156px;
+                        height: 44px;
                         clicked => { root.toggle-watched(); }
                     }
                 }
@@ -1182,7 +1736,7 @@ component DetailView inherits Rectangle {
                 }
                 Text {
                     text: root.overview-text;
-                    color: #C9C9D4;
+                    color: #C6CAD1;
                     font-size: 14px;
                     wrap: word-wrap;
                     horizontal-alignment: left;
@@ -1193,30 +1747,34 @@ component DetailView inherits Rectangle {
                     spacing: 10px;
                     Text {
                         text: L.episodes;
-                        color: #F3F3F7;
-                        font-size: 20px;
+                        color: #F5F7F8;
+                        font-size: 21px;
                         font-weight: 700;
                         horizontal-alignment: left;
                     }
                     if (root.season-labels.length > 0) : HorizontalLayout {
                         spacing: 8px;
-                        for s[index] in root.season-labels : GhostButton {
+                        for s[index] in root.season-labels : ChoiceChip {
                             text: s;
                             active: index == root.season-index;
-                            min-w: 92px;
+                            min-w: 96px;
                             height: 36px;
                             clicked => { root.season-picked(index); }
                         }
                     }
-                    if (root.episodes-loading) : Text {
-                        text: L.loading;
-                        color: #9A9AA6;
-                        font-size: 13px;
-                        horizontal-alignment: left;
+                    if (root.episodes-loading) : HorizontalLayout {
+                        spacing: 10px;
+                        Spinner { size: 16px; }
+                        Text {
+                            text: L.loading;
+                            color: #A7ABB3;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
                     }
                     if (!root.episodes-loading && root.episodes.length == 0) : Text {
                         text: L.no-episodes;
-                        color: #9A9AA6;
+                        color: #969CA3;
                         font-size: 14px;
                         horizontal-alignment: left;
                     }
@@ -1236,10 +1794,12 @@ component StreamsView inherits Rectangle {
     in property <string> status-text;
     in property <bool> loading;
     in property <[StreamItem]> items;
+    in property <[StreamCat]> quality-cats;
     callback back();
     callback picked(int);
+    callback quality-picked(string);
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         padding: 32px;
         spacing: 12px;
@@ -1263,7 +1823,7 @@ component StreamsView inherits Rectangle {
             }
             Text {
                 text: root.sub-text;
-                color: #9A9AA6;
+                color: #969CA3;
                 font-size: 14px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1277,16 +1837,31 @@ component StreamsView inherits Rectangle {
             horizontal-alignment: left;
             visible: root.status-text != "";
         }
+        if (root.quality-cats.length > 1) : FlexboxLayout {
+            spacing: 8px;
+            flex-wrap: FlexboxLayoutWrap.wrap;
+            for c in root.quality-cats : ChoiceChip {
+                text: c.text;
+                active: c.active;
+                h: 32px;
+                fs: 12px;
+                clicked => { root.quality-picked(c.key); }
+            }
+        }
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 alignment: start;
                 spacing: 8px;
-                if (root.loading && root.items.length == 0) : Text {
-                    text: L.streams-loading;
-                    color: #A8A8B4;
-                    font-size: 14px;
-                    horizontal-alignment: left;
+                if (root.loading && root.items.length == 0) : HorizontalLayout {
+                    spacing: 10px;
+                    Spinner { size: 18px; }
+                    Text {
+                        text: L.streams-loading;
+                        color: #A8A8B4;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
                 }
                 if (!root.loading && root.items.length == 0 && root.status-text == "") : Text {
                     text: L.streams-none;
@@ -1295,63 +1870,129 @@ component StreamsView inherits Rectangle {
                     horizontal-alignment: left;
                 }
                 for st in root.items : Rectangle {
-                    height: 66px;
-                    border-radius: 10px;
-                    background: st-ta.has-hover && st.playable ? #1E1E27 : #15151B;
-                    opacity: st.playable ? 1.0 : 0.55;
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        spacing: 14px;
-                        VerticalLayout {
-                            width: 180px;
-                            alignment: center;
-                            spacing: 2px;
-                            Text {
-                                text: st.provider;
-                                color: #F0C75E;
-                                font-size: 11px;
-                                font-weight: 700;
-                                overflow: elide;
-                                horizontal-alignment: left;
-                                width: 100%;
-                            }
-                            Text {
-                                text: st.name;
-                                color: #F1F1F5;
-                                font-size: 15px;
-                                font-weight: 600;
-                                overflow: elide;
-                                horizontal-alignment: left;
-                                width: 100%;
-                            }
+                    // Header rows (st.header != "") group the list by quality.
+                    height: st.header != "" ? 36px : 84px;
+                    if (st.header != "") : HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: st.header;
+                            color: #F1F1F5;
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
                         }
                         Text {
-                            text: st.detail;
-                            color: #A0A0AD;
-                            font-size: 12px;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                        }
-                        if (st.playable) : Image {
-                            source: Ico.play-light;
-                            width: 16px;
-                            image-fit: contain;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        if (!st.playable) : Text {
-                            text: L.streams-not-playable;
+                            text: st.count-text;
                             color: #8A8A96;
-                            font-size: 11px;
+                            font-size: 12px;
                             vertical-alignment: center;
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
-                    st-ta := TouchArea {
-                        mouse-cursor: st.playable ? pointer : default;
-                        clicked => { if (st.playable) { root.picked(st.index); } }
+                    if (st.header == "") : Rectangle {
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: st-ta.has-hover && st.playable ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.04);
+                        background: st-ta.has-hover && st.playable ? #202024 : #16161A;
+                        animate background { duration: 140ms; easing: ease-out; }
+                        opacity: st.playable ? 1.0 : 0.55;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 14px;
+                            // Centre all columns on the row midline; without this
+                            // the fixed-height play button pins to the row top.
+                            cross-axis-alignment: center;
+                            VerticalLayout {
+                                preferred-width: 240px;
+                                min-width: 160px;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: st.provider;
+                                    color: #F0C75E;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                                Text {
+                                    text: st.name;
+                                    color: #F1F1F5;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    max-lines: 2;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 3px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: st.detail;
+                                    color: #B0B0BC;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                    max-lines: 4;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                                Text {
+                                    text: st.meta;
+                                    color: #8E8E9C;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                            }
+                            if (st.quality != "" && root.width >= 700px) : Rectangle {
+                                width: 58px;
+                                height: 24px;
+                                border-radius: 7px;
+                                background: st.quality == "4K" ? rgba(240, 199, 94, 0.18) : rgba(255, 255, 255, 0.08);
+                                Text {
+                                    text: st.quality;
+                                    color: st.quality == "4K" ? #F0C75E : #D8DAE0;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if (st.playable) : Rectangle {
+                                width: 34px;
+                                height: 34px;
+                                border-radius: 17px;
+                                background: rgba(255, 255, 255, 0.10);
+                                Image {
+                                    source: Ico.play-light;
+                                    width: 12px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    image-fit: contain;
+                                }
+                            }
+                            if (!st.playable) : Text {
+                                text: L.streams-not-playable;
+                                color: #8A8A96;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        st-ta := TouchArea {
+                            mouse-cursor: st.playable ? pointer : default;
+                            clicked => { if (st.playable) { root.picked(st.index); } }
+                        }
                     }
                 }
                 Rectangle { height: 16px; }
@@ -1363,6 +2004,7 @@ component StreamsView inherits Rectangle {
 component SettingsView inherits Rectangle {
     in property <string> account-text;
     in property <string> version-text;
+    in property <bool> is-guest: true;
     in property <string> lang-da-label;
     in property <string> lang-en-label;
     in property <string> current-lang;
@@ -1373,6 +2015,13 @@ component SettingsView inherits Rectangle {
     in property <int> readahead-secs;
     in-out property <string> server-url;
     in property <string> status-text;
+    in property <string> update-status;
+    in property <bool> update-enabled: true;
+    in property <bool> update-busy;
+    in property <bool> update-can-install;
+    in property <float> update-progress;
+    callback update-check();
+    callback update-install();
     callback lang-picked(string);
     callback description-lang-picked(string);
     callback gpu-picked(int);
@@ -1383,7 +2032,7 @@ component SettingsView inherits Rectangle {
     callback sign-out();
     callback open-addons();
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         padding: 32px;
         spacing: 16px;
@@ -1401,8 +2050,10 @@ component SettingsView inherits Rectangle {
                 spacing: 18px;
                 // Language
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1414,17 +2065,17 @@ component SettingsView inherits Rectangle {
                             horizontal-alignment: left;
                         }
                         HorizontalLayout {
-                            spacing: 10px;
-                            GhostButton {
+                            spacing: 8px;
+                            ChoiceChip {
                                 text: root.lang-da-label;
                                 active: root.current-lang == "da";
-                                width: 130px;
+                                min-w: 126px;
                                 clicked => { root.lang-picked("da"); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: root.lang-en-label;
                                 active: root.current-lang == "en";
-                                width: 130px;
+                                min-w: 126px;
                                 clicked => { root.lang-picked("en"); }
                             }
                         }
@@ -1432,8 +2083,10 @@ component SettingsView inherits Rectangle {
                 }
                 // Description language
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1445,17 +2098,17 @@ component SettingsView inherits Rectangle {
                             horizontal-alignment: left;
                         }
                         HorizontalLayout {
-                            spacing: 10px;
-                            GhostButton {
+                            spacing: 8px;
+                            ChoiceChip {
                                 text: root.lang-da-label;
                                 active: root.description-lang == "da";
-                                width: 130px;
+                                min-w: 126px;
                                 clicked => { root.description-lang-picked("da"); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: root.lang-en-label;
                                 active: root.description-lang == "en";
-                                width: 130px;
+                                min-w: 126px;
                                 clicked => { root.description-lang-picked("en"); }
                             }
                         }
@@ -1471,8 +2124,10 @@ component SettingsView inherits Rectangle {
                 }
                 // Playback / GPU
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1483,18 +2138,18 @@ component SettingsView inherits Rectangle {
                             font-weight: 700;
                             horizontal-alignment: left;
                         }
-                        gpu-layout := FlexboxLayout {
+                        FlexboxLayout {
                             spacing: 8px;
-                            GhostButton {
+                            ChoiceChip {
                                 text: L.gpu-auto;
                                 active: root.gpu-index == 0;
-                                width: 120px;
+                                min-w: 124px;
                                 clicked => { root.gpu-picked(0); }
                             }
-                            for g[index] in root.gpu-options : GhostButton {
+                            for g[index] in root.gpu-options : ChoiceChip {
                                 text: g;
                                 active: root.gpu-index == index + 1;
-                                width: 240px;
+                                min-w: 240px;
                                 clicked => { root.gpu-picked(index + 1); }
                             }
                         }
@@ -1502,8 +2157,10 @@ component SettingsView inherits Rectangle {
                 }
                 // Buffer
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1523,34 +2180,34 @@ component SettingsView inherits Rectangle {
                         FlexboxLayout {
                             spacing: 8px;
                             flex-wrap: FlexboxLayoutWrap.wrap;
-                            GhostButton {
+                            ChoiceChip {
                                 text: "36 MB";
                                 active: root.buffer-mb == 36;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.buffer-mb-picked(36); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "96 MB";
                                 active: root.buffer-mb == 96;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.buffer-mb-picked(96); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "192 MB";
                                 active: root.buffer-mb == 192;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.buffer-mb-picked(192); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "384 MB";
                                 active: root.buffer-mb == 384;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.buffer-mb-picked(384); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "768 MB";
                                 active: root.buffer-mb == 768;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.buffer-mb-picked(768); }
                             }
                         }
@@ -1563,28 +2220,28 @@ component SettingsView inherits Rectangle {
                         FlexboxLayout {
                             spacing: 8px;
                             flex-wrap: FlexboxLayoutWrap.wrap;
-                            GhostButton {
+                            ChoiceChip {
                                 text: "10 s";
                                 active: root.readahead-secs == 10;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.readahead-picked(10); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "20 s";
                                 active: root.readahead-secs == 20;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.readahead-picked(20); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "30 s";
                                 active: root.readahead-secs == 30;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.readahead-picked(30); }
                             }
-                            GhostButton {
+                            ChoiceChip {
                                 text: "60 s";
                                 active: root.readahead-secs == 60;
-                                width: 110px;
+                                min-w: 104px;
                                 clicked => { root.readahead-picked(60); }
                             }
                         }
@@ -1600,8 +2257,10 @@ component SettingsView inherits Rectangle {
                 }
                 // Server
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1642,8 +2301,10 @@ component SettingsView inherits Rectangle {
                 }
                 // Addons shortcut
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1665,8 +2326,10 @@ component SettingsView inherits Rectangle {
                 }
                 // Account
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
@@ -1683,18 +2346,32 @@ component SettingsView inherits Rectangle {
                             font-size: 14px;
                             horizontal-alignment: left;
                         }
+                        // A guest has no real session: "Log ind" runs the
+                        // sign-out callback, which clears the guest state and
+                        // shows the login page.
+                        PrimaryButton {
+                            text: L.btn-sign-in;
+                            width: 120px;
+                            visible: root.is-guest;
+                            clicked => { root.sign-out(); }
+                        }
                         GhostButton {
                             text: L.sign-out;
                             danger: true;
                             width: 120px;
+                            height: 42px;
+                            fs: 14px;
+                            visible: !root.is-guest;
                             clicked => { root.sign-out(); }
                         }
                     }
                 }
                 // About
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     VerticalLayout {
                         padding: 18px;
                         spacing: 8px;
@@ -1712,10 +2389,41 @@ component SettingsView inherits Rectangle {
                             horizontal-alignment: left;
                         }
                         Text {
-                            text: L.settings-updates-off;
+                            text: root.update-status;
                             color: #8E8E9B;
                             font-size: 12px;
+                            wrap: word-wrap;
                             horizontal-alignment: left;
+                            visible: root.update-status != "";
+                        }
+                        if (root.update-busy) : Rectangle {
+                            height: 4px;
+                            width: 100%;
+                            border-radius: 2px;
+                            background: rgba(255, 255, 255, 0.12);
+                            Rectangle {
+                                height: 100%;
+                                border-radius: 2px;
+                                background: #F0C75E;
+                                width: parent.width * clamp(root.update-progress, 0.0, 100.0) / 100.0;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if (root.update-can-install && !root.update-busy) : PrimaryButton {
+                                text: L.update-now;
+                                width: 120px;
+                                height: 36px;
+                                fs: 13px;
+                                clicked => { root.update-install(); }
+                            }
+                            if (root.update-enabled && !root.update-busy && !root.update-can-install) : GhostButton {
+                                text: L.update-check;
+                                width: 200px;
+                                height: 36px;
+                                fs: 13px;
+                                clicked => { root.update-check(); }
+                            }
                         }
                     }
                 }
@@ -1736,8 +2444,10 @@ component StatCard inherits Rectangle {
     in property <string> value;
     in property <string> label;
     in property <color> accent: #7C8CF8;
-    background: #131319;
-    border-radius: 12px;
+    background: #161619;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: rgba(255, 255, 255, 0.06);
     horizontal-stretch: 1;
     height: 76px;
     HorizontalLayout {
@@ -1759,7 +2469,7 @@ component StatCard inherits Rectangle {
         }
         Text {
             text: root.label;
-            color: #9A9AA6;
+            color: #969CA3;
             font-size: 13px;
             font-weight: 600;
             vertical-alignment: center;
@@ -1783,7 +2493,7 @@ component AddonsView inherits Rectangle {
     callback move-to(string, int);
     callback refresh(string);
 
-    background: #0D0D0F;
+    background: #0D0D0D;
     VerticalLayout {
         padding: 32px;
         spacing: 12px;
@@ -1826,8 +2536,10 @@ component AddonsView inherits Rectangle {
                     horizontal-alignment: left;
                 }
                 Rectangle {
-                    background: #131319;
-                    border-radius: 12px;
+                    background: #161619;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
                     HorizontalLayout {
                         padding: 14px;
                         spacing: 10px;
@@ -1866,16 +2578,16 @@ component AddonsView inherits Rectangle {
                 }
                 if (root.items.length == 0) : Text {
                     text: L.addons-empty;
-                    color: #9A9AA6;
+                    color: #969CA3;
                     font-size: 14px;
                     horizontal-alignment: left;
                 }
                 for a in root.items : Rectangle {
                     height: 116px;
-                    border-radius: 12px;
-                    background: #131319;
+                    border-radius: 14px;
+                    background: #161619;
                     border-width: 1px;
-                    border-color: a.enabled ? #23232E : #1C1C24;
+                    border-color: a.enabled ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.05);
                     HorizontalLayout {
                         padding: 16px;
                         spacing: 14px;
@@ -1911,7 +2623,7 @@ component AddonsView inherits Rectangle {
                                 spacing: 8px;
                                 Text {
                                     text: a.name;
-                                    color: a.enabled ? #F4F4F8 : #9A9AA6;
+                                    color: a.enabled ? #F4F4F8 : #969CA3;
                                     font-size: 17px;
                                     font-weight: 700;
                                     overflow: elide;
@@ -1935,7 +2647,7 @@ component AddonsView inherits Rectangle {
                             }
                             Text {
                                 text: a.description;
-                                color: #9A9AA6;
+                                color: #969CA3;
                                 font-size: 13px;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -1951,7 +2663,7 @@ component AddonsView inherits Rectangle {
                                     background: a.enabled ? #183A2A : #262630;
                                     Text {
                                         text: a.enabled ? L.addons-active : L.addons-disabled;
-                                        color: a.enabled ? #6FE3A1 : #9A9AA6;
+                                        color: a.enabled ? #6FE3A1 : #969CA3;
                                         font-size: 11px;
                                         font-weight: 700;
                                         width: 100%;
@@ -2021,13 +2733,19 @@ component AddonsView inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 6px;
                                 GhostButton {
-                                    text: "↑";
+                                    text: "";
+                                    icon: Ico.arrow-up;
+                                    has-icon: true;
+                                    min-w: 34px;
                                     width: 34px;
                                     height: 32px;
                                     clicked => { root.move-to(a.url, -1); }
                                 }
                                 GhostButton {
-                                    text: "↓";
+                                    text: "";
+                                    icon: Ico.arrow-down;
+                                    has-icon: true;
+                                    min-w: 34px;
                                     width: 34px;
                                     height: 32px;
                                     clicked => { root.move-to(a.url, 1); }
@@ -2055,7 +2773,7 @@ component AddonsView inherits Rectangle {
                                 Rectangle { horizontal-stretch: 1; }
                                 Text {
                                     text: a.enabled ? L.addons-active : L.addons-disabled;
-                                    color: a.enabled ? #6FE3A1 : #9A9AA6;
+                                    color: a.enabled ? #6FE3A1 : #969CA3;
                                     font-size: 12px;
                                     font-weight: 600;
                                     vertical-alignment: center;
@@ -2082,12 +2800,12 @@ export component AppWindow inherits Window {
     preferred-height: 800px;
     in-out property <image> app-icon;
     icon: root.app-icon;
-    background: #0D0D0F;
-    default-font-family: "Segoe UI";
+    background: #0D0D0D;
+    default-font-family: "JetBrains Sans";
     default-font-size: 14px;
     forward-focus: keys;
 
-    // 0 = login, 1 = home, 2 = search, 3 = library, 4 = detail, 5 = streams, 6 = settings, 7 = addons
+    // 0 = login, 1 = home, 2 = search, 3 = library, 4 = detail, 5 = streams, 6 = settings, 7 = addons, 8 = continue
     in-out property <int> page: 0;
     in-out property <string> email;
     in-out property <string> password;
@@ -2097,6 +2815,7 @@ export component AppWindow inherits Window {
     in-out property <string> addon-url;
     in property <string> account-label;
     in property <string> account-lang;
+    in property <bool> is-guest: true;
     in property <string> description-lang: "da";
     in property <string> login-status;
     in property <string> login-error;
@@ -2107,7 +2826,9 @@ export component AppWindow inherits Window {
     in property <bool> home-loading;
     in property <bool> home-empty;
     in property <string> home-status;
-    in property <[CardItem]> continue-cards;
+    in property <bool> continue-loading;
+    in property <bool> continue-empty;
+    in property <[ContinueItem]> continue-cards;
     in property <[Section]> home-sections;
     // search
     in property <string> search-status;
@@ -2139,6 +2860,7 @@ export component AppWindow inherits Window {
     in property <string> streams-status;
     in property <bool> streams-loading;
     in property <[StreamItem]> stream-items;
+    in property <[StreamCat]> streams-cats;
     // settings
     in property <[string]> gpu-options;
     in property <int> gpu-index;
@@ -2148,6 +2870,15 @@ export component AppWindow inherits Window {
     in property <string> settings-status;
     in property <string> account-text;
     in property <string> version-text;
+    // app update
+    in property <bool> update-banner-visible;
+    in property <bool> update-enabled: true;
+    in property <bool> update-busy;
+    in property <float> update-progress;
+    in property <bool> update-can-install;
+    in property <string> update-title-text;
+    in property <string> update-banner-status;
+    in property <string> update-status;
     // addons
     in property <[AddonItem]> addons;
     in property <string> addons-status;
@@ -2167,7 +2898,11 @@ export component AppWindow inherits Window {
     callback device-cancel();
     callback sign-out();
     callback home-refresh();
+    callback continue-refresh();
     callback library-refresh();
+    callback update-install();
+    callback update-check();
+    callback update-dismiss();
     callback open-addons();
     callback card-picked(string);
     callback search-submit();
@@ -2182,6 +2917,7 @@ export component AppWindow inherits Window {
     callback detail-episode-picked(string);
     callback streams-back();
     callback stream-picked(int);
+    callback stream-quality-picked(string);
     callback lang-picked(string);
     callback description-lang-picked(string);
     callback gpu-picked(int);
@@ -2231,22 +2967,25 @@ export component AppWindow inherits Window {
     }
 
     if (root.page != 0) : Rectangle {
-        background: #0D0D0F;
+        background: #0D0D0D;
         HorizontalLayout {
             spacing: 0px;
             Rectangle {
-                width: 224px;
-                background: #111116;
+                width: 232px;
+                background: #111112;
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.05);
                 VerticalLayout {
                     padding: 18px;
                     spacing: 6px;
                     HorizontalLayout {
                         spacing: 10px;
                         padding-left: 4px;
-                        padding-bottom: 6px;
+                        padding-top: 4px;
+                        padding-bottom: 8px;
                         Image {
                             source: Ico.logo;
-                            width: 30px;
+                            width: 32px;
                             image-fit: contain;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -2260,12 +2999,18 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-                    Rectangle { height: 10px; }
+                    Rectangle { height: 8px; }
                     NavButton {
                         label: L.nav-home;
                         icon: Ico.home;
                         active: root.page == 1;
                         clicked => { root.navigate(1); }
+                    }
+                    NavButton {
+                        label: L.nav-continue;
+                        icon: Ico.continue-watching;
+                        active: root.page == 8;
+                        clicked => { root.navigate(8); }
                     }
                     NavButton {
                         label: L.nav-search;
@@ -2286,25 +3031,81 @@ export component AppWindow inherits Window {
                         clicked => { root.navigate(6); }
                     }
                     Rectangle { vertical-stretch: 1; }
-                    Text {
-                        text: root.account-label;
-                        color: #9A9AA6;
-                        font-size: 12px;
-                        overflow: elide;
-                        horizontal-alignment: left;
-                        width: 100%;
-                    }
-                    NavButton {
-                        label: L.sign-out;
-                        icon: Ico.logout;
-                        clicked => { root.sign-out(); }
+                    // Account card = button: click opens the login page (guest)
+                    // or signs out (signed in). Same 46 px height and radius as
+                    // NavButton. The inner layout needs cross-axis-alignment:
+                    // center, or the fixed-height logo circle and action icon
+                    // stick to the top edge (alignment only controls the main,
+                    // horizontal axis).
+                    Rectangle {
+                        height: 46px;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: account-ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.06);
+                        background: account-ta.has-hover ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.04);
+                        animate background { duration: 140ms; easing: ease-out; }
+                        animate border-color { duration: 140ms; easing: ease-out; }
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 12px;
+                                background: rgba(255, 255, 255, 0.10);
+                                Image {
+                                    source: Ico.logo;
+                                    width: 15px;
+                                    height: 15px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    image-fit: contain;
+                                }
+                            }
+                            Text {
+                                text: root.account-label;
+                                color: #D5D8DE;
+                                font-size: 12px;
+                                font-weight: 600;
+                                overflow: elide;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Image {
+                                source: root.is-guest ? Ico.login : Ico.logout;
+                                width: 15px;
+                                height: 15px;
+                                image-fit: contain;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        account-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.sign-out(); }
+                        }
                     }
                 }
             }
             Rectangle {
                 horizontal-stretch: 1;
-                background: #0D0D0F;
+                background: #0D0D0D;
+                VerticalLayout {
+                    spacing: 0px;
+                    if (root.update-banner-visible) : UpdateBar {
+                        title-text: root.update-title-text;
+                        status-text: root.update-banner-status;
+                        progress: root.update-progress;
+                        busy: root.update-busy;
+                        can-install: root.update-can-install;
+                        install => { root.update-install(); }
+                        dismiss => { root.update-dismiss(); }
+                    }
                 if (root.page == 1) : HomeView {
+                    vertical-stretch: 1;
                     continue-cards: root.continue-cards;
                     sections: root.home-sections;
                     status-text: root.home-status;
@@ -2314,7 +3115,16 @@ export component AppWindow inherits Window {
                     refresh => { root.home-refresh(); }
                     open-addons => { root.open-addons(); }
                 }
+                if (root.page == 8) : ContinueView {
+                    vertical-stretch: 1;
+                    continue-cards: root.continue-cards;
+                    loading: root.continue-loading;
+                    empty: root.continue-empty;
+                    card-picked(key) => { root.card-picked(key); }
+                    refresh => { root.continue-refresh(); }
+                }
                 if (root.page == 2) : SearchView {
+                    vertical-stretch: 1;
                     query <=> root.search-query;
                     sections: root.search-sections;
                     status-text: root.search-status;
@@ -2326,6 +3136,7 @@ export component AppWindow inherits Window {
                     query-changed(q) => { root.search-query-changed(q); }
                 }
                 if (root.page == 3) : LibraryView {
+                    vertical-stretch: 1;
                     sections: root.library-sections;
                     status-text: root.library-status;
                     loading: root.library-loading;
@@ -2333,6 +3144,7 @@ export component AppWindow inherits Window {
                     refresh => { root.library-refresh(); }
                 }
                 if (root.page == 4) : DetailView {
+                    vertical-stretch: 1;
                     backdrop: root.detail-backdrop;
                     title-text: root.detail-title;
                     meta-text: root.detail-meta;
@@ -2357,17 +3169,22 @@ export component AppWindow inherits Window {
                     episode-picked(key) => { root.detail-episode-picked(key); }
                 }
                 if (root.page == 5) : StreamsView {
+                    vertical-stretch: 1;
                     heading: root.streams-heading;
                     sub-text: root.streams-sub;
                     status-text: root.streams-status;
                     loading: root.streams-loading;
                     items: root.stream-items;
+                    quality-cats: root.streams-cats;
                     back => { root.streams-back(); }
                     picked(index) => { root.stream-picked(index); }
+                    quality-picked(key) => { root.stream-quality-picked(key); }
                 }
                 if (root.page == 6) : SettingsView {
+                    vertical-stretch: 1;
                     account-text: root.account-text;
                     version-text: root.version-text;
+                    is-guest: root.is-guest;
                     lang-da-label: "Dansk";
                     lang-en-label: "English";
                     current-lang: root.account-lang;
@@ -2378,6 +3195,13 @@ export component AppWindow inherits Window {
                     readahead-secs: root.readahead-secs;
                     server-url <=> root.settings-server-url;
                     status-text: root.settings-status;
+                    update-status: root.update-status;
+                    update-enabled: root.update-enabled;
+                    update-busy: root.update-busy;
+                    update-can-install: root.update-can-install;
+                    update-progress: root.update-progress;
+                    update-check => { root.update-check(); }
+                    update-install => { root.update-install(); }
                     lang-picked(code) => { root.lang-picked(code); }
                     description-lang-picked(code) => { root.description-lang-picked(code); }
                     gpu-picked(index) => { root.gpu-picked(index); }
@@ -2389,6 +3213,7 @@ export component AppWindow inherits Window {
                     open-addons => { root.open-addons(); }
                 }
                 if (root.page == 7) : AddonsView {
+                    vertical-stretch: 1;
                     manifest-url <=> root.addon-url;
                     items: root.addons;
                     status-text: root.addons-status;
@@ -2403,6 +3228,7 @@ export component AppWindow inherits Window {
                     move-to(url, delta) => { root.addon-move(url, delta); }
                     refresh(url) => { root.addon-refresh(url); }
                 }
+                }
             }
         }
     }
@@ -2413,20 +3239,31 @@ component TrackRow inherits Rectangle {
     in property <bool> selected: false;
     in property <float> k: 1.0;
     callback picked();
-    height: 40px * root.k;
-    border-radius: 8px * root.k;
-    background: root.selected ? #F2F2F6 : (ta.has-hover ? #24242E : #1B1B22);
-    Text {
-        text: root.text;
-        color: root.selected ? #111114 : #EDEDF2;
-        font-size: 14px * root.k;
-        font-weight: root.selected ? 700 : 500;
-        x: 14px * root.k;
-        width: parent.width - 28px * root.k;
-        height: 100%;
-        horizontal-alignment: left;
-        vertical-alignment: center;
-        overflow: elide;
+    height: 42px * root.k;
+    border-radius: 10px * root.k;
+    background: root.selected ? #F5F5F5 : (ta.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.05));
+    animate background { duration: 120ms; easing: ease-out; }
+    HorizontalLayout {
+        cross-axis-alignment: center;
+        padding-left: 14px * root.k;
+        padding-right: 14px * root.k;
+        spacing: 8px * root.k;
+        Text {
+            text: root.text;
+            color: root.selected ? #111111 : #F2F2F6;
+            font-size: 14px * root.k;
+            font-weight: root.selected ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if (root.selected) : Text {
+            text: "✓";
+            color: #111111;
+            font-size: 14px * root.k;
+            font-weight: 800;
+            vertical-alignment: center;
+        }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
 }
@@ -2437,10 +3274,12 @@ component CueRow inherits Rectangle {
     in property <string> text;
     in property <float> k: 1.0;
     callback picked();
-    height: 30px * root.k;
-    border-radius: 8px * root.k;
-    background: ta.has-hover ? #2A2A35 : #1B1B22;
+    height: 32px * root.k;
+    border-radius: 9px * root.k;
+    background: ta.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.05);
+    animate background { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
+        cross-axis-alignment: center;
         padding-left: 12px * root.k;
         padding-right: 12px * root.k;
         spacing: 10px * root.k;
@@ -2464,19 +3303,19 @@ component CueRow inherits Rectangle {
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
 }
 
-// Separate always-on-top window with the player controls. It sits over the
-// native video surface (mpv child window) at the bottom of the main window.
+// Overlay window with the player controls. Rust makes it an owned window of
+// the main window (not topmost), so it moves, minimizes and hides with the
+// main window and sits over the native video surface (mpv child window) at
+// the bottom of the main window.
 export component PlayerBar inherits Window {
-    // Title shown by the window manager (Alt+Tab, taskbar). Set from Rust in
-    // the selected language.
+    // Title shown by the window manager. Set from Rust in the selected language.
     title: root.win-title;
     no-frame: true;
     in-out property <string> win-title: "Nuvio Player Controls";
-    always-on-top: true;
     width: 960px;
-    height: 140px;
-    background: #101014;
-    default-font-family: "Segoe UI";
+    height: 148px;
+    background: #0C0C0F;
+    default-font-family: "JetBrains Sans";
     default-font-size: 14px;
 
     in property <PlayerLabels> labels;
@@ -2485,12 +3324,14 @@ export component PlayerBar inherits Window {
     in-out property <string> line2-text;
     in-out property <string> status-text;
     in-out property <bool> paused;
+    in-out property <bool> fullscreen: false;
+    in-out property <bool> has-next: false;
     in-out property <float> position;
     in-out property <float> buffered: 0.0;
     in-out property <float> duration;
     in-out property <string> sub-delay-text;
     in-out property <length> win-w: 1080px;
-    in-out property <length> win-h: 140px;
+    in-out property <length> win-h: 148px;
     in-out property <string> pos-text;
     in-out property <string> dur-text;
     in-out property <float> volume;
@@ -2507,15 +3348,15 @@ export component PlayerBar inherits Window {
     in-out property <bool> sync-error: false;
     // Responsive scaling set from Rust out of the video window width, like the
     // official player's layout breakpoints: big windows get bigger controls,
-    // narrow windows get a compact bar instead of clipped buttons.
+    // narrow windows get a compact bar with icon-only buttons.
     in-out property <float> bar-k: 1.0;
     in-out property <length> bar-pad: 20px;
     in-out property <bool> bar-compact: false;
-    property <length> bar-h: 140px * root.bar-k;
+    property <length> bar-h: 148px * root.bar-k;
     property <length> menu-h: root.win-h > root.bar-h ? root.win-h - root.bar-h : 0px;
     // Auto Sync cue list height: full 104px when the menu panel has room, shrinks
     // first in short windows so the subtitle track list never goes under the bar.
-    property <length> cues-room: root.menu-h - 230px * root.bar-k;
+    property <length> cues-room: root.menu-h - 260px * root.bar-k;
     property <length> cues-h: root.cues-room < 0px ? 0px : (root.cues-room > 104px * root.bar-k ? 104px * root.bar-k : root.cues-room);
     property <float> display-progress: root.dragging ? root.drag-fraction : (root.duration > 0.0 ? clamp(root.position / root.duration, 0.0, 1.0) : 0.0);
 
@@ -2523,6 +3364,7 @@ export component PlayerBar inherits Window {
     callback seek-back();
     callback seek-forward();
     callback seek-to(float);
+    callback seek-preview(float);
     callback volume-changed(float);
     callback toggle-menu(int);
     callback audio-picked(string);
@@ -2534,6 +3376,7 @@ export component PlayerBar inherits Window {
     callback sync-capture();
     callback sync-cue-picked(string);
     callback toggle-fullscreen();
+    callback next-episode();
     callback close-requested();
     callback toggle-maximize();
 
@@ -2542,267 +3385,332 @@ export component PlayerBar inherits Window {
         y: 0;
         width: root.win-w;
         height: root.win-h;
-        background: #101014;
+        background: #0C0C0F;
 
         if (root.menu != 0) : Rectangle {
             x: 0;
             y: 0;
             width: root.win-w;
             height: root.menu-h;
-            background: #14141A;
+            background: #141519;
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: rgba(255, 255, 255, 0.08);
+            }
             // Menu content stays in a centered column on wide windows.
             menu-box := Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: 0;
                 width: parent.width < 880px * root.bar-k ? parent.width : 880px * root.bar-k;
                 height: 100%;
-            VerticalLayout {
-                padding-left: 20px * root.bar-k;
-                padding-right: 20px * root.bar-k;
-                padding-top: 16px * root.bar-k;
-                padding-bottom: 12px * root.bar-k;
-                spacing: 10px * root.bar-k;
-                Text {
-                    text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : root.labels.speed-title);
-                    color: #F2F2F6;
-                    font-size: 17px * root.bar-k;
-                    font-weight: 700;
-                    horizontal-alignment: left;
-                }
-                if ((root.menu == 1 && root.audio-tracks.length == 0) || (root.menu == 2 && root.subtitle-tracks.length == 0)) : Text {
-                    text: root.labels.no-tracks;
-                    color: #9393A0;
-                    font-size: 13px * root.bar-k;
-                    horizontal-alignment: left;
-                }
-                if (root.menu == 2) : HorizontalLayout {
-                    spacing: 8px * root.bar-k;
-                    Text {
-                        text: root.labels.delay + ": " + root.sub-delay-text;
-                        color: #B9B9C4;
+                VerticalLayout {
+                    padding-left: 22px * root.bar-k;
+                    padding-right: 22px * root.bar-k;
+                    padding-top: 14px * root.bar-k;
+                    padding-bottom: 12px * root.bar-k;
+                    spacing: 10px * root.bar-k;
+                    HorizontalLayout {
+                        spacing: 10px * root.bar-k;
+                        cross-axis-alignment: center;
+                        Rectangle {
+                            width: 30px * root.bar-k;
+                            height: 30px * root.bar-k;
+                            border-radius: 15px * root.bar-k;
+                            background: rgba(255, 255, 255, 0.08);
+                            Image {
+                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : Ico.speed);
+                                width: 16px * root.bar-k;
+                                height: 16px * root.bar-k;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                image-fit: contain;
+                            }
+                        }
+                        Text {
+                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : root.labels.speed-title);
+                            color: #FFFFFF;
+                            font-size: 17px * root.bar-k;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        RoundButton {
+                            icon: Ico.close;
+                            size: 30px * root.bar-k;
+                            icon-size: 13px * root.bar-k;
+                            clicked => { root.toggle-menu(root.menu); }
+                        }
+                    }
+                    if ((root.menu == 1 && root.audio-tracks.length == 0) || (root.menu == 2 && root.subtitle-tracks.length == 0)) : Text {
+                        text: root.labels.no-tracks;
+                        color: #9393A0;
                         font-size: 13px * root.bar-k;
-                        vertical-alignment: center;
+                        horizontal-alignment: left;
                     }
-                    GhostButton {
-                        text: "-0.5 s";
-                        width: 76px * root.bar-k;
-                        min-w: 76px * root.bar-k;
-                        height: 32px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.subtitle-delay(-500); }
-                    }
-                    GhostButton {
-                        text: "+0.5 s";
-                        width: 76px * root.bar-k;
-                        min-w: 76px * root.bar-k;
-                        height: 32px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.subtitle-delay(500); }
-                    }
-                    GhostButton {
-                        text: root.labels.reset;
-                        width: 84px * root.bar-k;
-                        min-w: 84px * root.bar-k;
-                        height: 32px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.subtitle-delay-reset(); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                // Auto Sync: Reload fetches the subtitle lines, Capture marks the
-                // current video time and lists the nearest lines to pick from.
-                if (root.menu == 2) : HorizontalLayout {
-                    spacing: 8px * root.bar-k;
-                    Text {
-                        text: root.labels.auto-sync;
-                        color: #F2F2F6;
-                        font-size: 14px * root.bar-k;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    GhostButton {
-                        text: root.labels.reload;
-                        enabled: root.sync-enabled;
-                        height: 32px * root.bar-k;
-                        min-w: 104px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.sync-reload(); }
-                    }
-                    GhostButton {
-                        text: root.labels.capture;
-                        enabled: root.sync-enabled;
-                        height: 32px * root.bar-k;
-                        min-w: 104px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.sync-capture(); }
-                    }
-                }
-                if (root.menu == 2 && root.sync-status != "") : Text {
-                    text: root.sync-status;
-                    color: root.sync-error ? #FF8A80 : #9C9CA8;
-                    font-size: 12px * root.bar-k;
-                    horizontal-alignment: left;
-                    overflow: elide;
-                }
-                // Nearest subtitle lines (Auto Sync). Own scroll area so the
-                // subtitle track list below stays visible and reachable.
-                if (root.menu == 2 && root.sync-cues.length > 0) : ScrollView {
-                    height: root.cues-h;
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 4px * root.bar-k;
-                        for c in root.sync-cues : CueRow {
+                    if (root.menu == 2) : HorizontalLayout {
+                        spacing: 8px * root.bar-k;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.labels.delay + ": " + root.sub-delay-text;
+                            color: #B9B9C4;
+                            font-size: 13px * root.bar-k;
+                            vertical-alignment: center;
+                        }
+                        PillButton {
+                            text: "-0.5 s";
+                            has-icon: false;
                             k: root.bar-k;
-                            time: c.time;
-                            text: c.text;
-                            picked => { root.sync-cue-picked(c.id); }
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.subtitle-delay(-500); }
+                        }
+                        PillButton {
+                            text: "+0.5 s";
+                            has-icon: false;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.subtitle-delay(500); }
+                        }
+                        PillButton {
+                            text: root.labels.reset;
+                            has-icon: false;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.subtitle-delay-reset(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    // Auto Sync: Reload fetches the subtitle lines, Capture marks the
+                    // current video time and lists the nearest lines to pick from.
+                    if (root.menu == 2) : HorizontalLayout {
+                        spacing: 8px * root.bar-k;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.labels.auto-sync;
+                            color: #F2F2F6;
+                            font-size: 14px * root.bar-k;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        GhostButton {
+                            text: root.labels.reload;
+                            icon: Ico.sync;
+                            has-icon: true;
+                            enabled: root.sync-enabled;
+                            height: 32px * root.bar-k;
+                            min-w: 104px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.sync-reload(); }
+                        }
+                        GhostButton {
+                            text: root.labels.capture;
+                            enabled: root.sync-enabled;
+                            height: 32px * root.bar-k;
+                            min-w: 104px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.sync-capture(); }
+                        }
+                    }
+                    if (root.menu == 2 && root.sync-status != "") : Text {
+                        text: root.sync-status;
+                        color: root.sync-error ? #FF8A80 : #9C9CA8;
+                        font-size: 12px * root.bar-k;
+                        horizontal-alignment: left;
+                        overflow: elide;
+                    }
+                    // Nearest subtitle lines (Auto Sync). Own scroll area so the
+                    // subtitle track list below stays visible and reachable.
+                    if (root.menu == 2 && root.sync-cues.length > 0) : ScrollView {
+                        height: root.cues-h;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 4px * root.bar-k;
+                            for c in root.sync-cues : CueRow {
+                                k: root.bar-k;
+                                time: c.time;
+                                text: c.text;
+                                picked => { root.sync-cue-picked(c.id); }
+                            }
+                        }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 6px * root.bar-k;
+                            if (root.menu == 1) : VerticalLayout {
+                                spacing: 6px * root.bar-k;
+                                for t in root.audio-tracks : TrackRow {
+                                    k: root.bar-k;
+                                    text: t.label;
+                                    selected: t.selected;
+                                    picked => { root.audio-picked(t.id); }
+                                }
+                            }
+                            if (root.menu == 2) : VerticalLayout {
+                                spacing: 6px * root.bar-k;
+                                for t in root.subtitle-tracks : TrackRow {
+                                    k: root.bar-k;
+                                    text: t.label;
+                                    selected: t.selected;
+                                    picked => { root.subtitle-picked(t.id); }
+                                }
+                            }
+                            if (root.menu == 3) : VerticalLayout {
+                                spacing: 6px * root.bar-k;
+                                for t in root.speed-options : TrackRow {
+                                    k: root.bar-k;
+                                    text: t.label;
+                                    selected: t.selected;
+                                    picked => { root.speed-picked(t.id); }
+                                }
+                            }
                         }
                     }
                 }
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 6px * root.bar-k;
-                        if (root.menu == 1) : VerticalLayout {
-                            spacing: 6px * root.bar-k;
-                            for t in root.audio-tracks : TrackRow {
-                                k: root.bar-k;
-                                text: t.label;
-                                selected: t.selected;
-                                picked => { root.audio-picked(t.id); }
-                            }
-                        }
-                        if (root.menu == 2) : VerticalLayout {
-                            spacing: 6px * root.bar-k;
-                            for t in root.subtitle-tracks : TrackRow {
-                                k: root.bar-k;
-                                text: t.label;
-                                selected: t.selected;
-                                picked => { root.subtitle-picked(t.id); }
-                            }
-                        }
-                        if (root.menu == 3) : VerticalLayout {
-                            spacing: 6px * root.bar-k;
-                            for t in root.speed-options : TrackRow {
-                                k: root.bar-k;
-                                text: t.label;
-                                selected: t.selected;
-                                picked => { root.speed-picked(t.id); }
-                            }
-                        }
-                    }
-                }
-            }
             }
         }
 
+        // Bottom bar
         Rectangle {
             x: 0;
             y: root.win-h - root.bar-h;
             width: root.win-w;
             height: root.bar-h;
-            background: #101014;
+            background: @linear-gradient(180deg, #17181D 0%, #0B0B0E 100%);
             border-width: 1px;
-            border-color: #24242E;
+            border-color: rgba(255, 255, 255, 0.10);
             VerticalLayout {
                 padding-left: root.bar-pad;
                 padding-right: root.bar-pad;
                 padding-top: 12px * root.bar-k;
                 padding-bottom: 12px * root.bar-k;
                 spacing: 8px * root.bar-k;
+
                 // Title row: double-click toggles maximize/restore of the video window.
                 Rectangle {
+                    height: 40px * root.bar-k;
                     title-row-ta := TouchArea {
                         double-clicked => { root.toggle-maximize(); }
                     }
                     HorizontalLayout {
                         spacing: 10px * root.bar-k;
+                        cross-axis-alignment: center;
                         VerticalLayout {
                             horizontal-stretch: 1;
+                            alignment: center;
                             spacing: 1px * root.bar-k;
                             Text {
                                 text: root.title-text;
-                            color: #F4F4F7;
-                            font-size: 16px * root.bar-k;
-                            font-weight: 700;
-                            overflow: elide;
-                            horizontal-alignment: left;
-                            width: 100%;
+                                color: #FFFFFF;
+                                font-size: 16px * root.bar-k;
+                                font-weight: 700;
+                                overflow: elide;
+                                horizontal-alignment: left;
+                                width: 100%;
+                            }
+                            Text {
+                                text: root.line2-text;
+                                color: #9EA3AC;
+                                font-size: 12px * root.bar-k;
+                                overflow: elide;
+                                horizontal-alignment: left;
+                                width: 100%;
+                            }
                         }
-                        Text {
-                            text: root.line2-text;
-                            color: #9C9CA8;
-                            font-size: 12px * root.bar-k;
-                            overflow: elide;
-                            horizontal-alignment: left;
-                            width: 100%;
+                        if (root.status-text != "") : HorizontalLayout {
+                            spacing: 7px * root.bar-k;
+                            alignment: end;
+                            cross-axis-alignment: center;
+                            Spinner { size: 14px * root.bar-k; }
+                            Text {
+                                text: root.status-text;
+                                color: #F5F5F5;
+                                font-size: 12px * root.bar-k;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
                         }
-                    }
-                    Text {
-                        text: root.status-text;
-                        color: #F0C75E;
-                        font-size: 13px * root.bar-k;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        visible: root.status-text != "";
-                    }
-                    GhostButton {
-                        text: root.labels.close;
-                        icon: Ico.close;
-                        has-icon: true;
-                        height: 34px * root.bar-k;
-                        min-w: 92px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.close-requested(); }
-                    }
+                        if (root.has-next) : PillButton {
+                            text: root.labels.next-episode;
+                            icon: Ico.skip-next;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            icon-size: 14px * root.bar-k;
+                            clicked => { root.next-episode(); }
+                        }
+                        RoundButton {
+                            icon: Ico.close;
+                            size: 34px * root.bar-k;
+                            icon-size: 15px * root.bar-k;
+                            clicked => { root.close-requested(); }
+                        }
                     }
                 }
+
+                // Progress row
                 HorizontalLayout {
                     spacing: 10px * root.bar-k;
+                    cross-axis-alignment: center;
                     Text {
                         text: root.pos-text;
-                        color: #C9C9D4;
+                        color: #D3D6DC;
                         font-size: 12px * root.bar-k;
+                        font-weight: 600;
                         vertical-alignment: center;
-                        min-width: 52px * root.bar-k;
+                        min-width: 48px * root.bar-k;
                     }
                     seek := Rectangle {
                         horizontal-stretch: 1;
-                        height: 22px * root.bar-k;
+                        height: 20px * root.bar-k;
                         background: transparent;
+                        property <length> track-h: (seek-ta.has-hover || root.dragging ? 6px : 4px) * root.bar-k;
+                        property <length> thumb-w: (seek-ta.has-hover || root.dragging ? 14px : 0px) * root.bar-k;
                         Rectangle {
                             x: 0;
-                            y: (parent.height - 5px * root.bar-k) / 2;
-                            height: 5px * root.bar-k;
+                            y: (parent.height - self.height) / 2;
+                            height: seek.track-h;
                             width: parent.width;
-                            border-radius: 3px * root.bar-k;
-                            background: #2E2E38;
+                            border-radius: self.height / 2;
+                            background: rgba(255, 255, 255, 0.20);
+                            animate height { duration: 120ms; easing: ease-out; }
                         }
                         Rectangle {
                             x: 0;
-                            y: (parent.height - 5px * root.bar-k) / 2;
-                            height: 5px * root.bar-k;
+                            y: (parent.height - self.height) / 2;
+                            height: seek.track-h;
                             width: parent.width * clamp(root.buffered / (root.duration > 0.0 ? root.duration : 1.0), 0.0, 1.0);
-                            border-radius: 3px * root.bar-k;
-                            background: #666675;
+                            border-radius: self.height / 2;
+                            background: rgba(255, 255, 255, 0.42);
+                            animate height { duration: 120ms; easing: ease-out; }
                         }
                         Rectangle {
                             x: 0;
-                            y: (parent.height - 5px * root.bar-k) / 2;
-                            height: 5px * root.bar-k;
+                            y: (parent.height - self.height) / 2;
+                            height: seek.track-h;
                             width: parent.width * clamp(root.display-progress, 0.0, 1.0);
-                            border-radius: 3px * root.bar-k;
-                            background: #F5F5F5;
+                            border-radius: self.height / 2;
+                            background: #FFFFFF;
+                            // Glides between the 5 Hz position updates while
+                            // playing; instant while dragging the thumb.
+                            animate width { duration: root.dragging ? 0ms : 220ms; easing: linear; }
                         }
                         Rectangle {
-                            x: (parent.width - 12px * root.bar-k) * clamp(root.display-progress, 0.0, 1.0);
-                            y: (parent.height - 12px * root.bar-k) / 2;
-                            width: 12px * root.bar-k;
-                            height: 12px * root.bar-k;
-                            border-radius: 6px * root.bar-k;
+                            x: (parent.width - self.width) * clamp(root.display-progress, 0.0, 1.0);
+                            y: (parent.height - self.height) / 2;
+                            width: seek.thumb-w;
+                            height: seek.thumb-w;
+                            border-radius: self.width / 2;
                             background: #FFFFFF;
+                            animate x { duration: root.dragging ? 0ms : 220ms; easing: linear; }
+                            animate width { duration: 120ms; easing: ease-out; }
+                            animate height { duration: 120ms; easing: ease-out; }
                         }
                         seek-ta := TouchArea {
                             mouse-cursor: pointer;
@@ -2810,9 +3718,11 @@ export component PlayerBar inherits Window {
                                 if (ev.kind == PointerEventKind.down) {
                                     root.dragging = true;
                                     root.drag-fraction = (seek-ta.mouse-x / seek.width).clamp(0.0, 1.0);
+                                    root.seek-preview(root.drag-fraction);
                                 }
                                 if (ev.kind == PointerEventKind.move && root.dragging) {
                                     root.drag-fraction = (seek-ta.mouse-x / seek.width).clamp(0.0, 1.0);
+                                    root.seek-preview(root.drag-fraction);
                                 }
                                 if (ev.kind == PointerEventKind.up && root.dragging) {
                                     root.dragging = false;
@@ -2823,102 +3733,354 @@ export component PlayerBar inherits Window {
                     }
                     Text {
                         text: root.dur-text;
-                        color: #C9C9D4;
+                        color: #D3D6DC;
                         font-size: 12px * root.bar-k;
+                        font-weight: 600;
                         vertical-alignment: center;
-                        min-width: 52px * root.bar-k;
+                        min-width: 48px * root.bar-k;
                         horizontal-alignment: right;
                     }
                 }
-                HorizontalLayout {
-                    spacing: (root.bar-compact ? 6px : 8px) * root.bar-k;
-                    PrimaryButton {
-                        text: root.paused ? root.labels.play : root.labels.pause;
-                        icon: root.paused ? Ico.play : Ico.pause;
-                        has-icon: true;
-                        min-w: (root.bar-compact ? 66px : 98px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: (root.bar-compact ? 13px : 14px) * root.bar-k;
-                        clicked => { root.play-pause(); }
-                    }
-                    GhostButton {
-                        text: "-10s";
-                        min-w: (root.bar-compact ? 48px : 58px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.seek-back(); }
-                    }
-                    GhostButton {
-                        text: "+10s";
-                        min-w: (root.bar-compact ? 48px : 58px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.seek-forward(); }
-                    }
-                    Image {
-                        source: Ico.volume;
-                        visible: !root.bar-compact;
-                        width: 17px * root.bar-k;
-                        image-fit: contain;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    Slider {
-                        width: (root.bar-compact ? 84px : 120px) * root.bar-k;
-                        height: 24px * root.bar-k;
-                        minimum: 0.0;
-                        maximum: 2.0;
-                        value: root.volume;
-                        changed(v) => {
-                            if (abs(v - root.volume) > 0.001) {
-                                root.volume-changed(v);
+
+                // Controls row: volume on the left, transport in the center,
+                // menus on the right. Three separate cells keep the transport in
+                // true center of the bar without overlapping the side groups, and
+                // every control is centered on the same vertical line.
+                Rectangle {
+                    height: 46px * root.bar-k;
+                    property <length> center-w: 150px * root.bar-k;
+                    // Left cell: volume
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: (parent.width - parent.center-w) / 2;
+                        height: parent.height;
+                        HorizontalLayout {
+                            width: parent.width;
+                            height: parent.height;
+                            spacing: 6px * root.bar-k;
+                            alignment: start;
+                            cross-axis-alignment: center;
+                            RoundButton {
+                                icon: root.volume <= 0.001 ? Ico.mute : Ico.volume;
+                                size: 38px * root.bar-k;
+                                icon-size: 19px * root.bar-k;
+                                clicked => { root.volume-changed(root.volume > 0.001 ? 0.0 : 1.0); }
+                            }
+                            VolumeBar {
+                                k: root.bar-k;
+                                width: (root.bar-compact ? 70px : 118px) * root.bar-k;
+                                value: root.volume;
+                                changed(v) => { root.volume-changed(v); }
+                            }
+                            Text {
+                                text: root.vol-text;
+                                color: #A9AEB7;
+                                font-size: 12px * root.bar-k;
+                                vertical-alignment: center;
+                                visible: !root.bar-compact;
+                                min-width: 40px * root.bar-k;
                             }
                         }
                     }
-                    Text {
-                        text: root.vol-text;
-                        color: #C9C9D4;
-                        font-size: 12px * root.bar-k;
-                        vertical-alignment: center;
-                        min-width: (root.bar-compact ? 36px : 44px) * root.bar-k;
+                    // Center cell: transport
+                    Rectangle {
+                        x: (parent.width - parent.center-w) / 2;
+                        y: 0;
+                        width: parent.center-w;
+                        height: parent.height;
+                        HorizontalLayout {
+                            width: parent.width;
+                            height: parent.height;
+                            alignment: center;
+                            cross-axis-alignment: center;
+                            spacing: 10px * root.bar-k;
+                            RoundButton {
+                                icon: Ico.back10;
+                                size: 40px * root.bar-k;
+                                icon-size: 26px * root.bar-k;
+                                clicked => { root.seek-back(); }
+                            }
+                            RoundButton {
+                                icon: root.paused ? Ico.play : Ico.pause;
+                                primary: true;
+                                size: (root.bar-compact ? 40px : 46px) * root.bar-k;
+                                icon-size: (root.bar-compact ? 17px : 20px) * root.bar-k;
+                                clicked => { root.play-pause(); }
+                            }
+                            RoundButton {
+                                icon: Ico.forward10;
+                                size: 40px * root.bar-k;
+                                icon-size: 26px * root.bar-k;
+                                clicked => { root.seek-forward(); }
+                            }
+                        }
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                    GhostButton {
-                        text: root.labels.audio;
-                        icon: Ico.audio;
-                        has-icon: !root.bar-compact;
-                        active: root.menu == 1;
-                        min-w: (root.bar-compact ? 58px : 92px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.toggle-menu(1); }
+                    // Right cell: menu buttons
+                    Rectangle {
+                        x: (parent.width + parent.center-w) / 2;
+                        y: 0;
+                        width: (parent.width - parent.center-w) / 2;
+                        height: parent.height;
+                        HorizontalLayout {
+                            width: parent.width;
+                            height: parent.height;
+                            spacing: 6px * root.bar-k;
+                            alignment: end;
+                            cross-axis-alignment: center;
+                            if (!root.bar-compact) : PillButton {
+                                text: root.labels.audio;
+                                icon: Ico.audio;
+                                k: root.bar-k;
+                                active: root.menu == 1;
+                                h: 36px * root.bar-k;
+                                fs: 12px * root.bar-k;
+                                icon-size: 15px * root.bar-k;
+                                clicked => { root.toggle-menu(1); }
+                            }
+                            if (root.bar-compact) : RoundButton {
+                                icon: Ico.audio;
+                                active: root.menu == 1;
+                                size: 36px * root.bar-k;
+                                icon-size: 17px * root.bar-k;
+                                clicked => { root.toggle-menu(1); }
+                            }
+                            if (!root.bar-compact) : PillButton {
+                                text: root.labels.subtitles;
+                                icon: Ico.subtitles;
+                                k: root.bar-k;
+                                active: root.menu == 2;
+                                h: 36px * root.bar-k;
+                                fs: 12px * root.bar-k;
+                                icon-size: 15px * root.bar-k;
+                                clicked => { root.toggle-menu(2); }
+                            }
+                            if (root.bar-compact) : RoundButton {
+                                icon: Ico.subtitles;
+                                active: root.menu == 2;
+                                size: 36px * root.bar-k;
+                                icon-size: 17px * root.bar-k;
+                                clicked => { root.toggle-menu(2); }
+                            }
+                            if (!root.bar-compact) : PillButton {
+                                text: root.speed-text;
+                                icon: Ico.speed;
+                                k: root.bar-k;
+                                active: root.menu == 3;
+                                h: 36px * root.bar-k;
+                                fs: 12px * root.bar-k;
+                                icon-size: 15px * root.bar-k;
+                                clicked => { root.toggle-menu(3); }
+                            }
+                            if (root.bar-compact) : RoundButton {
+                                icon: Ico.speed;
+                                active: root.menu == 3;
+                                size: 36px * root.bar-k;
+                                icon-size: 17px * root.bar-k;
+                                clicked => { root.toggle-menu(3); }
+                            }
+                            if (!root.bar-compact) : PillButton {
+                                text: root.fullscreen ? root.labels.exit-fullscreen : root.labels.fullscreen;
+                                icon: root.fullscreen ? Ico.fullscreen-exit : Ico.fullscreen;
+                                k: root.bar-k;
+                                h: 36px * root.bar-k;
+                                fs: 12px * root.bar-k;
+                                icon-size: 15px * root.bar-k;
+                                clicked => { root.toggle-fullscreen(); }
+                            }
+                            if (root.bar-compact) : RoundButton {
+                                icon: root.fullscreen ? Ico.fullscreen-exit : Ico.fullscreen;
+                                size: 36px * root.bar-k;
+                                icon-size: 16px * root.bar-k;
+                                clicked => { root.toggle-fullscreen(); }
+                            }
+                        }
                     }
-                    GhostButton {
-                        text: root.labels.subtitles;
-                        icon: Ico.subtitles;
-                        has-icon: !root.bar-compact;
-                        active: root.menu == 2;
-                        min-w: (root.bar-compact ? 86px : 120px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.toggle-menu(2); }
+                }
+            }
+        }
+    }
+}
+
+// Small floating "next episode" card modelled on the official desktop
+// player's overlay card: 292 px wide, 62 px tall (77 px while a status line
+// like "Finding source…" or the countdown shows), thumbnail 78×44, header,
+// "S1 E2 • title" and a Play pill. Swipe right (60 px) dismisses it. It is
+// an owned borderless window like PlayerBar, placed above the bar in the
+// bottom-right corner of the video; Windows windows are not transparent, so
+// the rounded corners are cut out with a Win32 window region (see
+// win::set_banner_region).
+export component NextBanner inherits Window {
+    title: "Nuvio";
+    no-frame: true;
+    width: 292px;
+    height: 62px;
+    background: #191919;
+    default-font-family: "JetBrains Sans";
+    default-font-size: 12px;
+
+    in property <PlayerLabels> labels;
+    in-out property <string> title-text;
+    in-out property <string> status-text;
+    in-out property <string> action-text;
+    in-out property <bool> has-status: false;
+    in-out property <bool> playable: true;
+    in-out property <image> thumb;
+    in-out property <bool> has-thumb: false;
+    // Logical size set from Rust (the window root does not follow programmatic
+    // resizes on Windows, like PlayerBar).
+    in-out property <length> win-w: 292px;
+    in-out property <length> win-h: 62px;
+    in-out property <float> k: 1.0;
+    // Horizontal slide while the pointer drags the card to the right.
+    property <length> drag-dx: 0px;
+    property <length> move-dx: 0px;
+    property <bool> dragging: false;
+
+    callback watch();
+    callback dismissed();
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.win-w;
+        height: root.win-h;
+        border-radius: 16px * root.k;
+        background: #191919;
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.12);
+        clip: true;
+        Rectangle {
+            x: root.drag-dx;
+            y: 0;
+            width: root.win-w;
+            height: root.win-h;
+            HorizontalLayout {
+                padding-left: 9px * root.k;
+                padding-right: 9px * root.k;
+                padding-top: 8px * root.k;
+                padding-bottom: 8px * root.k;
+                spacing: 0px;
+                cross-axis-alignment: center;
+                Rectangle {
+                    width: 78px * root.k;
+                    height: 44px * root.k;
+                    border-radius: 9px * root.k;
+                    background: rgba(255, 255, 255, 0.08);
+                    clip: true;
+                    if (root.has-thumb) : Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.thumb;
+                        image-fit: cover;
                     }
-                    GhostButton {
-                        text: root.speed-text;
-                        active: root.menu == 3;
-                        min-w: (root.bar-compact ? 46px : 60px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.toggle-menu(3); }
+                }
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 8px * root.k;
+                    spacing: 4px * root.k;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px * root.k;
+                        Text {
+                            text: root.labels.next-episode;
+                            color: rgba(255, 255, 255, 0.8);
+                            font-size: 10px * root.k;
+                            font-weight: 500;
+                            horizontal-alignment: left;
+                            width: 100%;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.title-text;
+                            color: #FFFFFF;
+                            font-size: 12px * root.k;
+                            font-weight: 600;
+                            horizontal-alignment: left;
+                            width: 100%;
+                            overflow: elide;
+                        }
+                        if (root.has-status) : Text {
+                            text: root.status-text;
+                            color: rgba(255, 255, 255, 0.78);
+                            font-size: 10px * root.k;
+                            horizontal-alignment: left;
+                            width: 100%;
+                            overflow: elide;
+                        }
                     }
-                    GhostButton {
-                        text: root.labels.fullscreen;
-                        icon: Ico.fullscreen;
-                        has-icon: !root.bar-compact;
-                        min-w: (root.bar-compact ? 74px : 112px) * root.bar-k;
-                        height: 38px * root.bar-k;
-                        fs: 13px * root.bar-k;
-                        clicked => { root.toggle-fullscreen(); }
+                    Rectangle {
+                        height: 26px * root.k;
+                        border-radius: 13px * root.k;
+                        border-width: 1px;
+                        border-color: rgba(255, 255, 255, 0.2);
+                        background: ta.has-hover && root.playable
+                            ? rgba(255, 255, 255, 0.16)
+                            : rgba(255, 255, 255, 0.0);
+                        animate background { duration: 140ms; easing: ease-out; }
+                        opacity: root.playable ? 1.0 : 0.72;
+                        HorizontalLayout {
+                            alignment: center;
+                            cross-axis-alignment: center;
+                            padding-left: 8px * root.k;
+                            padding-right: 9px * root.k;
+                            spacing: 3px * root.k;
+                            Image {
+                                // Light icon like the other icons; the dark
+                                // play icon is invisible on the dark card.
+                                source: Ico.play-light;
+                                width: 11px * root.k;
+                                height: 11px * root.k;
+                                image-fit: contain;
+                            }
+                            Text {
+                                text: root.action-text;
+                                color: #FFFFFF;
+                                font-size: 11px * root.k;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ta := TouchArea {
+            mouse-cursor: root.playable ? pointer : default;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.drag-dx = 0px;
+                    root.move-dx = 0px;
+                    root.dragging = false;
+                } else if (event.kind == PointerEventKind.up) {
+                    if (root.dragging) {
+                        if (root.move-dx >= 60px * root.k) {
+                            root.dismissed();
+                        }
+                    } else if (event.button == PointerEventButton.left && root.playable) {
+                        root.watch();
+                    }
+                    root.drag-dx = 0px;
+                    root.move-dx = 0px;
+                    root.dragging = false;
+                } else if (event.kind == PointerEventKind.cancel) {
+                    root.drag-dx = 0px;
+                    root.move-dx = 0px;
+                    root.dragging = false;
+                }
+            }
+            moved => {
+                if (ta.pressed) {
+                    root.move-dx = ta.mouse-x - ta.pressed-x;
+                    if (!root.dragging && root.move-dx > 8px * root.k) {
+                        root.dragging = true;
+                    }
+                    if (root.dragging) {
+                        root.drag-dx = root.move-dx > 60px * root.k
+                            ? 60px * root.k
+                            : (root.move-dx < 0px ? 0px : root.move-dx);
                     }
                 }
             }

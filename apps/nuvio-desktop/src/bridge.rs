@@ -7,9 +7,16 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
-pub struct UiEvent {
-    pub event: String,
-    pub payload: serde_json::Value,
+pub enum UiEvent {
+    /// Generic event emitted with `AppHandle::emit` (JSON payload).
+    Json {
+        event: String,
+        payload: serde_json::Value,
+    },
+    /// Player state from the mpv event thread (5 Hz while playing), passed as
+    /// a typed value so it skips the `serde_json::to_value` / `from_value`
+    /// round trip on every update.
+    PlayerState(crate::player::PlayerStatePayload),
 }
 
 /// Handle used by the backend to send events and reach the app state.
@@ -32,11 +39,20 @@ impl FromApp for crate::AppState {
 impl AppHandle {
     pub fn emit<S: Serialize>(&self, event: &str, payload: S) {
         if let Ok(payload) = serde_json::to_value(payload) {
-            let _ = self.tx.send(UiEvent {
+            let _ = self.tx.send(UiEvent::Json {
                 event: event.to_string(),
                 payload,
             });
         }
+    }
+
+    /// Sends player state typed (see `UiEvent::PlayerState`). Silently dropped
+    /// when no UI receiver exists, like `emit`.
+    pub fn emit_player_state(
+        &self,
+        payload: crate::player::PlayerStatePayload,
+    ) {
+        let _ = self.tx.send(UiEvent::PlayerState(payload));
     }
 
     pub fn state<T: FromApp>(&self) -> &'static T {

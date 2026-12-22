@@ -26,7 +26,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 0.1.12) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 0.1.13) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -91,13 +91,13 @@ cargo test --release -p nuvio-desktop --lib player::player_tests
 | `apps/nuvio-desktop/src/ui_native_win.rs` | Win32 FFI: hosts the mpv child window, hooks mouse/keys/wheel, geometry |
 | `apps/nuvio-desktop/src/player.rs` | libmpv loading, embedded DLL extraction, mpv options, session, commands, events (~2,500 lines) |
 | `apps/nuvio-desktop/src/video_options.rs` | `PlaybackOptions` / `VideoOptions`: mpv options, buffer presets, GPU adapter, upscaling, custom mpv.conf |
-| `apps/nuvio-desktop/src/bridge.rs` | Native replacement for the Tauri bits the backend used: `AppHandle`, `UiEvent` channel, `FromApp` state access |
+| `apps/nuvio-desktop/src/bridge.rs` | Native replacement for the Tauri bits the backend used: `AppHandle`, `UiEvent` channel (`Json` for `emit`, typed `PlayerState` from `emit_player_state` so the 5 Hz mpv updates skip serde_json), `FromApp` state access |
 | `apps/nuvio-desktop/src/crash_log.rs` | Panic hook, `crash.log`, `note()` event log |
 | `apps/nuvio-desktop/src/media_controls.rs` | Windows SMTC media controls |
 | `apps/nuvio-desktop/src/player_assets.rs` | Subtitle cue parsing, fonts and `ui/player-ui/*` assets embedded at compile time |
-| `apps/nuvio-desktop/src/{party,services,connected,live_tv,skip,simkl,mdblist_lib,plugins_repo,metrics,updater}.rs` | Watch party, addon/service calls, connected accounts, Live TV, intro/outro skip, Simkl, MDBList, plugin repo, metrics, upstream updater |
+| `apps/nuvio-desktop/src/{party,services,connected,live_tv,skip,simkl,mdblist_lib,plugins_repo,metrics,updater}.rs` | Watch party, addon/service calls, connected accounts, Live TV, intro/outro skip, Simkl, MDBList, plugin repo, metrics, GitHub updater |
 | `apps/nuvio-desktop/src/player_overlay_linux.rs` | Linux-only overlay (not part of Windows releases) |
-| `apps/nuvio-desktop/ui-native/app.slint` | Entire Slint UI: components, global `L` (labels), global `Ico` (icons), views, `AppWindow`, `PlayerBar` (~2,900 lines) |
+| `apps/nuvio-desktop/ui-native/app.slint` | Entire Slint UI: components, global `L` (labels), global `Ico` (icons), views, `AppWindow`, `PlayerBar` (~4,100 lines) |
 | `apps/nuvio-desktop/ui-native/icons/*.svg` | Bundled line icons (white `#ECECF2`, play/pause dark `#111114`) |
 | `apps/nuvio-desktop/icons/` | App icon (`icon.png`, `icon.ico`) |
 | `apps/nuvio-desktop/ui/player-ui/*`, `apps/nuvio-desktop/ui/assets/jetbrains_sans_*.ttf` | Compiled into the binary by `player_assets.rs` (`include_str!` / `include_bytes!`). Do not delete or move |
@@ -162,6 +162,17 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   their own namespaces. Addons are read and written with `load_addons_inner` /
   `save_addons_inner` in `lib.rs`; settings with `load_settings_inner` and the
   `Ctl` save helpers in `ui_native.rs`.
+- Nuvio account sync (in `lib.rs`): watched pulls all snapshot pages of 900,
+  stores the server delta cursor per user and profile in `sync_state`
+  (`watched_<pid>_<uid>`) and applies `sync_pull_watched_items_delta`;
+  library pulls pages of 500 and pushes normalized server fields (`name`,
+  `poster_shape`, `added_at`, …); failed watched/library/progress/addon
+  pushes are queued (`watched_pending_*`, `library_pending_*`,
+  `progress_pending_*`, `addons_pending_*`) and retried before the next pull.
+  `sync_addons_from_cloud` pulls cloud addons on login. `owner_uid` in
+  `sync_state` (set by `ensure_sync_account` on sign-in) clears local sync
+  stores when a different account signs in; first sync against an empty
+  cloud account uploads local watched/library/addons instead of wiping them.
 
 ### Playback pipeline
 
@@ -203,10 +214,125 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 7. UI-thread mpv calls use the async helpers (`mpv_cmd_async`,
    `mpv_set_prop_async`) so a slow seek cannot block the window. `play()` and
    `stop()` are still synchronous; keep new heavy work off the UI thread.
-8. The player bar is a second Slint window (`PlayerBar` in `app.slint`); the
-   Win32 backend hooks it with `win::hook_bar_window` (`ui_native_win.rs`),
-   which turns video clicks, keys and the mouse wheel into player actions.
-   Keyboard and mouse bindings are listed in `README.md`.
+   The event thread builds the state payload with `build_payload`; the
+   overlay JS string (`build_update_js`: two JSON serializations plus a
+   `format!`) is only built under `#[cfg(target_os = "linux")]` because the
+   Windows player has no overlay window.
+8. The player bar is a second Slint window (`PlayerBar` in `app.slint`), but
+   it must behave like part of the main window, not a separate floating
+   window. `win::hook_bar_window` (`ui_native_win.rs`) makes it an owned
+   window of the main window (`GWLP_HWNDPARENT`), removes `WS_EX_APPWINDOW`,
+   sets `WS_EX_TOOLWINDOW` (no taskbar button, not in Alt+Tab) and clears
+   `WS_EX_TOPMOST`; `PlayerBar` has no `always-on-top`. `layout_bar` stores
+   the bar height with `win::set_bar_height(h)`, and `sync_player` (called
+   straight from the shell window procedure on `WM_ENTERSIZEMOVE`,
+   `WM_EXITSIZEMOVE`, `WM_WINDOWPOSCHANGED`, `WM_SIZE` and `WM_MOVE`) keeps
+   the bar on the bottom edge of the client area with the client width
+   (`max(cw, 200)`) and the stored height clamped to `ch.max(80)`, the same
+   rules as `layout_bar`, and resizes the video host and mpv's child window
+   to the client size. Window moves run inside Windows' modal loop, where
+   Slint's event loop (and `tick_player`) is blocked; without `sync_player`
+   the bar stays behind at the old position until the drag ends. A border
+   resize with the player open must NOT use the modal loop: the modal loop
+   also keeps the Slint layout (`win-w`, `bar-k`, `bar-pad`, `bar-compact`)
+   at the old size until the button is released. `WM_NCLBUTTONDOWN` with a
+   resize hit code (`HTLEFT`..`HTBOTTOMRIGHT`) starts `begin_size_drag`
+   instead: it captures the mouse; `WM_MOUSEMOVE` calls `size_drag_step`
+   (moves the dragged edges, clamps to `MIN_MAIN_W`/`MIN_MAIN_H` at the
+   window DPI, calls `SetWindowPos` on the main window) and `WM_LBUTTONUP` /
+   `WM_CAPTURECHANGED` ends it. The Slint event loop keeps running during
+   that drag, so `tick_player` -> `layout_bar` reflows the controls live.
+   Because `DefWindowProc` is not called for the press, the arm brings the
+   main window to the foreground itself when it is not already; Esc
+   (`WM_KEYDOWN` with `VK_ESCAPE` while a drag is active) calls
+   `cancel_size_drag` (restores the start rect, releases capture), and a
+   second press on the border during the drag (`WM_LBUTTONDOWN` /
+   `WM_LBUTTONDBLCLK` on the shell) is swallowed. Snap-to-edge from Windows'
+   modal sizing loop is lost for this border drag; accepted trade-off.
+   `close_player` calls `win::release_bar()`. The hooks turn video clicks, keys and the
+   mouse wheel into player actions. `player_key_action` maps the player
+   keys (Space, arrows, M, F/Enter, Esc), and they are handled on the video
+   host, on the bar and on the main window while a video plays: clicking the
+   bar (e.g. the volume slider) or the main title bar moves keyboard focus
+   to that window, and the shortcuts must still work. `WM_CLOSE` on the bar
+   (Alt+F4 while the controls have focus) is forwarded to the main window so
+   the app closes; otherwise Windows only hides the bar window and the
+   player keeps running without controls. Keyboard and mouse bindings are
+   listed in `README.md`. The hooks also count activity: clicks, the wheel,
+   keys, and `WM_SIZE` / `WM_MOVE` / `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE`
+   on the main window touch the idle timer, and `WM_ENTERSIZEMOVE` queues
+   `VideoAction::ShowBar` (a hidden bar comes back when the drag ends). Real
+   mouse movement is sampled in `tick_player` with `win::cursor_pos()`;
+   `WM_MOUSEMOVE` is not used because Windows sends synthetic moves when
+   another window hides or appears under the cursor (e.g. the bar itself).
+   The video host is a STATIC window, whose default hit-test is
+   `HTTRANSPARENT`: real mouse clicks and moves would pass through to the
+   main window below instead of the host hook. The host hook therefore
+   answers `WM_NCHITTEST` with `HTCLIENT` (the mpv child is disabled, so the
+   hit test goes to the host). A double click on the video sends
+   `TogglePause` again (undoing the first click's pause) and then
+   `ToggleFullscreen`. `tick_player` shows the bar again on any new activity
+   while a video
+   plays, keeps it up while the mouse hovers the client area in a normal
+   window (the cursor is compared with the client geometry `tick_player`
+   reads once per tick; the same tuple goes to `layout_bar(force, Some(geom))`,
+   so a tick does not query the geometry three times) but not in fullscreen
+   (the whole screen is video there; hover needs a real geometry, so the
+   non-Windows stub never counts as hovering), and hides it after 4 s idle
+   (never while the bar is being dragged: `!self.bar.get_dragging()`) or when
+   `main_visible` is
+   false or another app is the foreground window (`win::app_is_active`), so
+   the controls never sit over other windows while the player is not the
+   active window. The hide calls `touch()`, so the bar comes back when the
+   player becomes active again (paused, loading, open menu, or briefly on
+   new activity while playing). `tick_player` also follows the real client
+   size (`win::client_geometry`, physical pixels), so the video surface
+   keeps filling the window during a resize.
+9. Next episode: `init_next_episode` (called from `start_play`) finds the
+   next episode with `flatten_episodes` + `next_episode_after` (the same
+   order as the official player: all seasons, sorted by season/episode;
+   `parse_episode_groups` is shared with `apply_detail`). From the detail
+   page it uses `self.detail`; otherwise it fetches metadata in the
+   background (`Msg::NextEp` -> `on_next_ep_meta`, ignored when the player
+   closed or moved on). `set_next_episode` fills the card ("S1 E2 • title",
+   still/backdrop) and sets `next_aired` with `has_episode_aired` (official
+   rule: missing or unreadable date = aired, else YYYY-MM-DD must not be
+   after today, `win::local_date`). Only an aired episode shows the bar's
+   "Næste afsnit" pill (`bar.has-next`). The card honors the
+   `next_episode_enabled` setting.
+   `NextBanner` (`app.slint`) is a third Slint window: an owned borderless
+   tool window like the bar (`hook_banner_window`, `KIND_BAR`), 292 px wide
+   and 62 px tall (77 px with `has-status`); a right swipe of 60 px calls
+   `dismissed` -> `VideoAction::DismissNext`.
+   `update_banner` shows it in the last 1 % of episodes longer than 60 s
+   (official default threshold 99 %, `NEXT_EPISODE_THRESHOLD`) or when the
+   video ended, and while a next-episode search or countdown runs. A
+   dismissed card stays hidden at the threshold for that episode. It is
+   hidden while a menu is open, the main window is hidden or the app is not
+   the active window (same rule as the bar); `position_banner` places it
+   above the bar's area in the bottom-right corner with the bar's right
+   padding, and `sync_player` moves it during window moves and resizes.
+   `request_next_episode` (bar pill, card click, N key; official
+   `playNextEpisode`) keeps the video playing, shows "Finding source…" and
+   runs `start_stream_search` with its own generation
+   (`NEXT_SEARCH_GEN_BASE`; `streams:addon` events land in
+   `next_candidates` via `stream_choices`). `decide_next_episode` (on
+   `streams:done`, search timeout or `Msg::NextStreamAck` error) picks a
+   playable non-magnet stream with the same `behaviorHints.bingeGroup` as
+   the stream now playing (`current_binge_group`, set in `start_play`;
+   official default manual mode with `preferBingeGroup`), then counts down
+   3-2-1 ("Playing via X in Ns…") and calls `start_next_episode` ->
+   `start_play` with the player left open. Without a matching stream it
+   falls back to `open_next_streams` (close player, streams page). Swipe
+   right calls `dismiss_next_banner` (cancel search/countdown, hide card for
+   this episode; the bar pill restarts the flow). Official desktop uses the
+   same WebView `controls.js` card (292 px, thumb 78x44, header/title/status,
+   Play pill).
+   `set_banner_region` rounds its corners with a Win32 window region
+   (`CreateRoundRectRgn`);    `hook_banner_window` clears
+   `WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CAPTION | WS_SYSMENU |
+   WS_MINIMIZEBOX` (with `SWP_FRAMECHANGED`), otherwise Windows draws a
+   white "Nuvio" caption strip over the top of the card at small sizes.
 
 ### Buffer presets
 
@@ -236,19 +362,145 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
     neutral punctuation.
   - `Ico`: bundled icons. Load new icons in `load_icons()` (both the main
     window and the `PlayerBar` get their own copy because Slint globals are
-    per component instance).
-- Reusable button components: `PrimaryButton` (white, dark text/icon) and
-  `GhostButton` (dark, light text/icon; `active` = dark with white border,
-  `danger` = red tint). Both take `icon` + `has-icon`. Text needs room next to
-  the icon; check widths.
+    per component instance). Many player icons come from the official Nuvio
+    player sprite in `ui/player-ui/controls.html` (play, pause, replay10,
+    forward10, speed, volume, volume-muted, sync, check). Exception:
+    `back10.svg` and `forward10.svg` were redrawn here because the sprite's
+    glyphs drew the digits over the arc and the "10" was unreadable at 24 px:
+    a 1.9 px ring (open on the left for back, on the right for forward) with a
+    filled arrowhead at the top and the "10" (stroked "1" plus an oval "0",
+    cap height about 8 px) inside the ring with clear space around it. The bar
+    shows them at 26 px (`icon-size: 26px * root.bar-k`, like the official
+    `--side-icon`) in 40 px `RoundButton`s. Check the glyph at real size before
+    editing; keep the digits inside the inner radius and away from the
+    arrowhead.
+- Font: JetBrains Sans is embedded at compile time by the three
+  `import "../ui/assets/jetbrains_sans_*.ttf";` lines at the top of
+  `app.slint` and used through `default-font-family: "JetBrains Sans"` on both
+  windows (same font as the official Nuvio app).
+- Reusable components: `PrimaryButton` (white, dark text/icon), `GhostButton`
+  (dark, light text/icon; `active` = translucent light with border, `danger` =
+  red tint), `RoundButton` (round icon button; `primary` = white circle with
+  dark icon, for the player's play/pause), `PillButton` (icon + optional text
+  pill for the player menus), `ChoiceChip` (white pill with dark text for a
+  selected option in settings and season lists), `Spinner` (rotating loading
+  arc) and `VolumeBar` (custom 0..2 volume slider with mute in `PlayerBar`).
+  Buttons take `icon` + `has-icon`; text needs room next to the icon.
+- Account actions: the account card at the bottom of the sidebar is a button
+  (`account-ta` TouchArea in `AppWindow`, 46 px tall, same radius as
+  `NavButton`). Its inner `HorizontalLayout` needs
+  `cross-axis-alignment: center;` (`alignment` only controls the horizontal
+  axis), or the fixed-height logo circle and action icon stick to the top
+  edge. Clicking the card calls `sign-out`: a guest goes to the login page
+  (sign in, sign up or continue as guest); a signed-in user logs out. The
+  trailing icon is `Ico.login` (guest) or `Ico.logout` (signed in).
+  Indstillinger → Konto has its own buttons: white "Log ind"
+  (`L.btn-sign-in`) for guests and red "Log ud" (`L.sign-out`) for
+  signed-in users.
+- Hover polish: cards, buttons and rows animate `background`, `border-color`
+  or `transform-scale` with `animate ... { duration: 120–260ms; easing: ease-out; }`.
+  Avoid animating layout widths/heights of text; Slint's layout pass keeps
+  fixed geometry stable.
+- Player bar geometry: `PlayerBar` is 148 px tall at `bar-k` 1.0 (144 px of
+  rows + padding is tight; the extra 4 px absorbs JetBrains Sans line height),
+  and 600 px when a menu is open. The bar is an owned, non-topmost window of
+  the main window; it always spans the client width (`w = cw.max(200)`) and
+  sits on its bottom edge. While the user drags or resizes the window,
+  `sync_player` in `ui_native_win.rs` keeps it glued there with the client
+  width and the `BAR_H` height from `layout_bar` clamped to `ch.max(80)`
+  (same rules as `layout_bar`). The controls row is split into three fixed
+  cells: left `(width - center-w) / 2`, center `center-w`, right the rest.
+  The transport layout sits in the center cell, so it is in true center of
+  the bar without overlapping the volume or menu groups. Inner horizontal
+  layouts need `cross-axis-alignment: center;` (`alignment` only controls the
+  main axis), or fixed-height buttons sit at the top of the row. In compact
+  mode (`bar-compact`, below 900 logical px) the menus switch to round
+  icon-only buttons and the volume percent label is hidden. `layout_bar`
+  mirrors `app.window().is_fullscreen()` into the bar's `fullscreen`
+  property: in fullscreen the button shows `labels.exit-fullscreen` and
+  `Ico.fullscreen-exit` (`icons/fullscreen-exit.svg`). Dragging the seek bar
+  sends `seek-preview(fraction)` (no seek, and `on_bar` must not refocus the
+  video while dragging or Slint loses the pointer grab); `SeekTo` seeks and
+  refreshes the bar; the seek buttons call `push_bar_state` right away for
+  instant feedback. `start_play` resets `sub_delay_ms` and the bar's delay
+  text. Player menu lists (`audio-tracks`, `subtitle-tracks`,
+  `speed-options`) are assigned through `sync_bar_models()` with content
+  signatures (`audio_model_sig`, `subs_model_sig`, `speed_model_sig`, `fnv1a`
+  + `fnv_tracks`): `push_bar_state` runs on every player state update (5 Hz),
+  and a fresh `VecModel` each time re-lays out the open menu (and can reset
+  its scroll position). `push_bar_state` guards only the `format!`-backed
+  strings (`status_text`, `vol_text`, `speed_text`), updates the pos/dur
+  labels once per whole second (`last_pos_secs`, `last_dur_secs`), and plain
+  setters (`paused`, `buffered`, `position`, `duration`) rely on Slint
+  skipping equal values. The `PillButton` inner padding/spacing scale with
+  its `k` property, which every bar/menu pill sets to `root.bar-k`.
+  `PlayerStatePayload` arrives typed via `UiEvent::PlayerState`, and
+  `apply_player_state` maps `MediaTrack` to the UI's `TrackDto`.
 - Rows of option buttons use `FlexboxLayout` with
   `flex-wrap: FlexboxLayoutWrap.wrap;` (the property is `flex-wrap` and the
   enum value is `FlexboxLayoutWrap.wrap`, not `wrap`), so they wrap in narrow
-  windows. Preset buttons are 110 px wide; GPU adapter buttons 240 px.
-- Colors: background `#0D0D0F`, surfaces `#111116` / `#131318` / `#1D1D24`,
-  borders `#24242D`, primary text `#F2F2F6`, muted `#9A9AA6`, accent yellow
-  `#F0C75E`, positive green `#6FE3A1`. Keep the dark theme consistent with
-  the official Nuvio desktop app.
+  windows. `ChoiceChip` preset buttons are 104 px wide; GPU adapter 240 px.
+- Streams page (`StreamsView`): the list is grouped by quality. Rust
+  `stream_quality` reads "4K", "1440p", "1080p", "720p", "SD" or "other"
+  from the stream name/title/description (best tag wins).
+  `STREAM_QUALITIES` is the single bucket table (best first) used by
+  `rebuild_streams_model` and `pick_stream_quality`.
+  `rebuild_streams_model` fills two models: `streams_model` (rows: a header
+  row with `header` + `count-text`, then the cards of that category) and
+  `streams_cats_model` (filter chips "Alle" + each non-empty category with
+  count). `pick_stream_quality` sets `streams_filter` (key "" = all, reset
+  in `open_streams`); cards keep their index in `streams`, so `pick_stream`
+  still works under a filter. `split_stream_detail` splits the raw lines
+  into the text block (`detail`, word-wrapped, max 4 lines) and the short
+  emoji-prefixed info lines (size, language flag) shown on the muted `meta`
+  line. The name column is 240 px preferred (shrinks to 160 px) and wraps to
+  two lines; the per-row `quality` pill is hidden for "other" and below
+  700 px view width.
+- Colors: background `#0D0D0D`, surfaces `#111112` (sidebar) / `#161619` /
+  `#1B1B1F`, borders `rgba(255, 255, 255, 0.06–0.10)`, primary text `#F5F7F8`,
+  muted `#969CA3`, accent yellow `#F0C75E`, positive green `#6FE3A1`. Keep the
+  dark theme consistent with the official Nuvio desktop app (`ui/styles.css`).
+- Catalog grids use fixed poster widths like the official Nuvio desktop app:
+  `card-w` in `HomeView` / `SearchView` / `LibraryView` is 176 px (160 px
+  below 900 px view width, 140 px below 700 px). `SectionView` and the recent
+  search row wrap with `FlexboxLayout` (`flex-wrap:
+  FlexboxLayoutWrap.wrap`); Rust puts all cards of a section in one model row
+  (`CardGrid`), so there is no column count to keep in sync. Cards never grow
+  when the window is maximized. `CardItem.watched` shows the `WatchedBadge`
+  (white check circle, also used on watched episode thumbnails) in the
+  top-right corner of watched posters (Home, Search, Library; key is the
+  content id via `card_watched`). `refresh_watched_cards` updates the flag in
+  place through `CardGrid::set_watched` (keeps scroll) from `on_watched_keys`
+  when the set changes and from the movie auto-mark in `save_progress`.
+- Continue-watching cards use the `ContinueItem` model and `ContinueCard`: a
+  16:9 landscape tile (artwork cover, dark bottom fade, code/title/episode
+  bottom-left, badge top-right, progress line). Width is
+  `clamp((root.width - 100px) / 3, 240px, 345px)`, matching the official Nuvio
+  card (345 × 194 px); the 8 px slack keeps three tiles on one line. Rust prefers landscape art in `rebuild_cw`:
+  `artwork` → `background` → `poster`.
+- Sidebar item "Fortsæt" (`L.nav-continue`, `Ico.continue-watching`) opens the
+  dedicated Continue page `PAGE_CONTINUE = 8` (`ContinueView`). It shows the
+  same `continue-cards` model as the Home section in a full wrapping grid,
+  with `continue-loading` (spinner, only while no old cards are shown),
+  `continue-empty`, and a refresh button (`continue-refresh` -> `refresh_cw`).
+  `start_continue_watching` keeps up to `CONTINUE_WATCHING_LIMIT = 300`
+  in-progress titles (newest unfinished entry per content id, position > 0,
+  and under 95 % complete) and pulls up to the same number from
+  `sync_pull_watch_progress`. Playback started from the Continue page returns
+  to it when the player closes (`streams_from_page`).
+- `start_continue_watching` in `lib.rs` resolves card meta by id. For a
+  `tmdb:<id>` content id (synced from other devices) no addon cache matches,
+  so `resolve_tmdb_imdb` maps it to an IMDb id: TMDB API with
+  `tmdb_api_key`, else Wikidata P4983/P4947 → P345 via WDQS, with the QLever
+  mirror as fallback when WDQS fails or returns 429 (the `WIKI_UA` constant
+  needs the project URL; Wikimedia throttles UAs without contact info).
+  Lookups are serialized (`tmdb_lookup_gate`), hits cached for 7 days in
+  `CacheStore` (`tmdb_imdb_v2:…`), misses for 15 minutes. The addon `/meta`
+  lookup is retried with `tt…`. Keep the card's `content_id` unchanged;
+  click still plays through the stream addon with `tmdb_id`. For cards that
+  came from this tmdb fallback, `apply_cw_meta` also drops an episode still
+  that does not load (`image_url_ok`; metahub stills for some series 404)
+  and falls back to `background` → `poster`.
 - Errors shown to the user go through `Ctl::err()` and `translate_error_da`
   / `translate_network_da` in `ui_native.rs` so they follow the selected
   language. Add new English backend error strings to the translation table
@@ -342,9 +594,24 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   4. Run the unit tests that cover the change.
   5. Check the screens affected by the change in the running app.
   6. Commit, tag `v<version>` and push.
-- Automatic updates from upstream are off by default because they would
-  overwrite this exe (`updater.rs`). `NUVIO_UPSTREAM_UPDATES=1` enables the
-  upstream update check again.
+- Automatic updates come from this project's own GitHub repository
+  `cronner/nuvio-rust` (`GITHUB_LATEST_RELEASE_URL` in `updater.rs`). At
+  startup `ui_native::run()` calls `spawn_update_check`. A newer release shows
+  `UpdateBar` above every page after login (`update-banner-visible`,
+  `update-title-text`, `update-banner-status`, `update-progress`) and the
+  status plus buttons in Settings → About (`update-status`,
+  `update-can-install`). `Opdater` calls `install_app_update`, which downloads
+  the release `.exe`, starts the cmd script that waits for this process,
+  replaces the exe and restarts it, and quits the app. `Senere` hides the bar
+  for this session (`update-dismissed`); the check button in Settings runs
+  `spawn_update_check` again. `NUVIO_DISABLE_UPDATES=1` disables check and
+  install; Settings then says that automatic updates are disabled and hides
+  the check button (`update-enabled`). `NUVIO_UPDATE_API_URL` overrides the
+  release API for local tests.
+  A 404 (no release yet) counts as no update. The GitHub repository must be
+  public for unauthenticated checks. The `.github/workflows/release.yml`
+  assets (`Nuvio-rust-<ver>-windows-x64.exe` and `.zip`) are selected
+  automatically; only the exe is needed because libmpv is embedded.
 
 ## Common tasks
 
