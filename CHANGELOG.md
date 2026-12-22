@@ -3,6 +3,16 @@
 Alle vigtige ændringer i Nuvio-rust står her.
 Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
+## [2026.12.0] - 2026-12-22
+
+Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
+
+### Ændret
+
+- Versionsnumre bruger formatet `YYYY.M.PATCH`: første release i en måned
+  ender på `.0`, og hver senere release i samme måned øger det sidste tal.
+  Første dato-version er `2026.12.0`. Den forrige release var `0.1.13`.
+
 ## [0.1.13] - 2026-12-22
 
 Opdateringer og forbedringer siden 0.1.12.

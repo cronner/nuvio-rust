@@ -87,9 +87,17 @@ pusher et tag `v<version>`. Workflowet ligger i `.github/workflows/release.yml`.
 Det tjekker, at tagget passer til versionen i `Cargo.toml`, og bruger afsnittet
 for versionen i `CHANGELOG.md` som release-tekst.
 
+Versionsnumre følger udgivelsesdatoen som Sharkord-klienten og Home
+Assistant: `YYYY.M.PATCH`. Første release i en måned ender på `.0` (for
+eksempel `2026.12.0`), og hver senere release i samme måned øger det sidste tal
+(`2026.12.1`, `2026.12.2`, ...). Den eneste kilde er versionen i `Cargo.toml`.
+Appen, exe-filen og release-filerne bruger den. Et tag hedder `v<version>`, for
+eksempel `v2026.12.0`.
+
 Sådan laver du en release:
 
-1. Ret versionsnummeret i `Cargo.toml` under `[workspace.package]`.
+1. Ret versionsnummeret i `Cargo.toml` under `[workspace.package]` efter
+   reglen ovenfor.
 2. Skriv ændringerne i `CHANGELOG.md` under `## [<version>]`.
 3. Byg med `cargo build --release -p nuvio-desktop`, og kør de relevante tests.
 4. Commit og push til `main`.
@@ -133,8 +141,9 @@ Er der en ny version, viser den en bjælke øverst med "Opdater" og "Senere".
 Indstillinger → Om viser status og knapper. "Opdater" henter den nye exe,
 udskifter den og genstarter appen. Repoet skal være offentligt, og der skal
 være en publiceret GitHub Release. Ved en ny udgivelse skal versionen i
-`Cargo.toml` hæves, og der skal pushes et tag `vX.Y.Z`, så release-workflowen
-bygger den rigtige exe. Sæt `NUVIO_DISABLE_UPDATES=1` for at slå opdatering fra.
+`Cargo.toml` hæves efter dato-reglen ovenfor, og der skal pushes et tag
+`v<version>`, så release-workflowen bygger den rigtige exe. Sæt
+`NUVIO_DISABLE_UPDATES=1` for at slå opdatering fra.
 
 ## Data og log
 

@@ -23,6 +23,7 @@ jobs:
           $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           if (-not $line) { throw "Could not read workspace version from Cargo.toml" }
           $ver = $line.Matches[0].Groups[1].Value
+          if ($ver -notmatch '^[0-9]{4}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$') { throw "Cargo.toml version $ver is not YYYY.M.PATCH" }
           if ($env:TAG_NAME -ne "v$ver") { throw "Tag $($env:TAG_NAME) does not match Cargo.toml version $ver" }
           Write-Host "Tag $($env:TAG_NAME) matches Cargo.toml version $ver"
 

@@ -26,7 +26,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 0.1.13) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.0; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -48,7 +48,7 @@ cargo build --release -p nuvio-desktop
   `ci.yml` builds without it (warning only).
 - `build.rs` also embeds `icons/icon.ico` with `rc.exe` from the Windows SDK
   (override with `RC_EXE`).
-- The release build prints many pre-existing warnings (about 212 warning lines at 0.1.13).
+- The release build prints many pre-existing warnings (about 212 warning lines at 2026.12.0).
   Do not add new ones in code you touch.
   Do not add new ones in files you touch. Compare the count before and after.
 - A release build takes about 1 minute when dependencies are cached.
@@ -59,7 +59,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 68 unit tests at 0.1.13
+cargo test --release --workspace --lib     # 68 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 ```
@@ -575,6 +575,12 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 ## CI, release and versioning
 
+- Version numbers follow the release date like the Sharkord client and Home
+  Assistant: `YYYY.M.PATCH` in `[workspace.package]` in the root `Cargo.toml`.
+  The first release in a month ends in `.0` (`2026.12.0`), and each later
+  release in the same month bumps the last number (`2026.12.1`, ...). Tags
+  are `v<version>` (`v2026.12.0`); the app version text, asset names and
+  release tag all come from the same workspace version.
 - `.github/workflows/ci.yml`: on pushes to `main`/`master`, on pull requests
   and on manual dispatch, runs `cargo build --release -p nuvio-desktop` on
   `windows-latest` (without libmpv; the build only warns) and uploads
@@ -585,14 +591,14 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `dist/Nuvio-rust-<ver>-windows-x64.zip` (contains `nuvio-rust.exe`,
   `README.md`, `LICENSE`), copies the exe to
   `dist/Nuvio-rust-<ver>-windows-x64.exe`, and on a tag creates the GitHub
-  Release with both files. On tags it first fails if `v<tag>` does not match
-  `[workspace.package] version` in `Cargo.toml` (a mismatch would make the
-  updater offer the same version again), and it builds the release body from
-  the matching `## [<version>]` section in `CHANGELOG.md` (the section is
-  required).
+  Release with both files. On tags it first checks that the `Cargo.toml`
+  version is `YYYY.M.PATCH` and that `v<tag>` matches `[workspace.package]
+  version` (a mismatch would make the updater offer the same version again),
+  and it builds the release body from the matching `## [<version>]` section
+  in `CHANGELOG.md` (the section is required).
 - Manual release checklist:
   1. Bump the version in the root `Cargo.toml` under `[workspace.package]`
-     (all crates inherit `version.workspace = true`).
+     following `YYYY.M.PATCH` (all crates inherit `version.workspace = true`).
   2. Update `CHANGELOG.md`.
   3. `cargo build --release -p nuvio-desktop` must pass without new warnings.
   4. Run the unit tests that cover the change.

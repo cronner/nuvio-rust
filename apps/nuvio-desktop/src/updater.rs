@@ -680,6 +680,14 @@ mod tests {
         assert!(!is_newer_version("0.0.4", "v0.0.3"));
         assert!(!is_newer_version("0.0.4", "v0.0.4-beta"));
         assert!(is_newer_version("0.0.4", "v0.0.5-beta"));
+        // Date-based versions (YYYY.M.PATCH), also across the old 0.1.x scheme.
+        assert!(is_newer_version("0.1.13", "v2026.12.0"));
+        assert!(is_newer_version("2026.12.0", "v2026.12.1"));
+        assert!(is_newer_version("2026.12.9", "v2027.1.0"));
+        assert!(is_newer_version("2026.12.9", "v2027.1.0-beta"));
+        assert!(!is_newer_version("2026.12.1", "v2026.12.0"));
+        assert!(!is_newer_version("2026.12.0", "v2026.12.0"));
+        assert!(!is_newer_version("2026.12.0", "2026.12"));
     }
 
     #[test]
@@ -721,22 +729,22 @@ mod tests {
         assert!(GITHUB_LATEST_RELEASE_URL.contains("/repos/cronner/nuvio-rust/releases/latest"));
         let assets = vec![
             GitHubAsset {
-                name: "Nuvio-rust-0.1.13-windows-x64.zip".to_string(),
-                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v0.1.13/Nuvio-rust-0.1.13-windows-x64.zip".to_string(),
+                name: "Nuvio-rust-2026.12.0-windows-x64.zip".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v2026.12.0/Nuvio-rust-2026.12.0-windows-x64.zip".to_string(),
                 size: 50_000_000,
             },
             GitHubAsset {
-                name: "Nuvio-rust-0.1.13-windows-x64.exe".to_string(),
-                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v0.1.13/Nuvio-rust-0.1.13-windows-x64.exe".to_string(),
+                name: "Nuvio-rust-2026.12.0-windows-x64.exe".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v2026.12.0/Nuvio-rust-2026.12.0-windows-x64.exe".to_string(),
                 size: 87_000_000,
             },
         ];
         let picked = select_windows_asset(&assets, false).expect("exe asset");
-        assert_eq!(picked.name, "Nuvio-rust-0.1.13-windows-x64.exe");
+        assert_eq!(picked.name, "Nuvio-rust-2026.12.0-windows-x64.exe");
         assert!(is_allowed_download_url(&picked.browser_download_url));
         assert_eq!(
             select_windows_asset(&assets, true).map(|a| a.name.as_str()),
-            Some("Nuvio-rust-0.1.13-windows-x64.exe")
+            Some("Nuvio-rust-2026.12.0-windows-x64.exe")
         );
     }
 
