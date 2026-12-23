@@ -1,9 +1,7 @@
-use nuvio_core::integrations::{mdblist::MdbListClient, shared_http_client, tmdb::TmdbClient};
+use nuvio_core::integrations::{mdblist::MdbListClient, tmdb::TmdbClient};
 use nuvio_core::plugins::resolve_imdb_to_tmdb;
-use nuvio_core::storage::CacheStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,40 +92,41 @@ impl Services {
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             })
             .map(String::from);
-        if !key.is_empty() && (self.tmdb_enabled || (self.tmdb_collections && kind == "movie")) {
-            if let Ok(client) = TmdbClient::new(key, &self.tmdb_language) {
-                if tid.is_none()
-                    && let Some(imdb) = &imdb
-                {
-                    tid = resolve_imdb_to_tmdb(imdb, kind, key)
-                        .await
-                        .and_then(|n| n.parse().ok());
+        if !key.is_empty()
+            && (self.tmdb_enabled || (self.tmdb_collections && kind == "movie"))
+            && let Ok(client) = TmdbClient::new(key, &self.tmdb_language)
+        {
+            if tid.is_none()
+                && let Some(imdb) = &imdb
+            {
+                tid = resolve_imdb_to_tmdb(imdb, kind, key)
+                    .await
+                    .and_then(|n| n.parse().ok());
+            }
+            if tid.is_none()
+                && kind == "movie"
+                && let Some(title) = meta["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(search) = client.search_multi(title, 1).await
+            {
+                tid = search
+                    .results
+                    .into_iter()
+                    .find(|r| r.media_type.as_deref().unwrap_or("movie") == "movie")
+                    .map(|r| r.id);
+            }
+            if let Some(tid) = tid
+                && let Ok(data) = client.details(kind, tid).await
+            {
+                meta["tmdb_id"] = json!(tid);
+                if self.tmdb_enabled {
+                    self.merge_tmdb(meta, &data, kind);
                 }
-                if tid.is_none()
-                    && kind == "movie"
-                    && let Some(title) = meta["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && let Ok(search) = client.search_multi(title, 1).await
+                if self.tmdb_collections
+                    && let Some(id) = data["belongs_to_collection"]["id"].as_u64()
+                    && let Ok(collection) = client.collection(id).await
                 {
-                    tid = search
-                        .results
-                        .into_iter()
-                        .find(|r| r.media_type.as_deref().unwrap_or("movie") == "movie")
-                        .map(|r| r.id);
-                }
-                if let Some(tid) = tid
-                    && let Ok(data) = client.details(kind, tid).await
-                {
-                    meta["tmdb_id"] = json!(tid);
-                    if self.tmdb_enabled {
-                        self.merge_tmdb(meta, &data, kind);
-                    }
-                    if self.tmdb_collections
-                        && let Some(id) = data["belongs_to_collection"]["id"].as_u64()
-                        && let Ok(collection) = client.collection(id).await
-                    {
-                        meta["tmdbCollection"] = collection_cards(&collection["parts"]);
-                        meta["collectionName"] = collection["name"].clone();
-                    }
+                    meta["tmdbCollection"] = collection_cards(&collection["parts"]);
+                    meta["collectionName"] = collection["name"].clone();
                 }
             }
         }
@@ -700,1159 +699,162 @@ fn collection_cards(items: &Value) -> Value {
     }).collect::<Vec<_>>())
 }
 
-/// Full actor page: profile, biography and a filmography list built from the
-/// person's combined movie/TV credits.
-pub async fn person_details(
-    state: crate::State<'_, crate::AppState>,
-    person_id: Option<u64>,
-    name: Option<String>,
-) -> Result<Value, String> {
-    let s = crate::load_settings_inner(&state.kv);
-    if s.tmdb_api_key.trim().is_empty() {
-        return Err(
-            "Set the TMDB key in Settings → Discord, TMDB and MDBList to open cast pages."
-                .into(),
-        );
-    }
-    let client = TmdbClient::new(s.tmdb_api_key, s.services.tmdb_language)
-        .map_err(|e| e.to_string())?;
-    let person_id = match person_id.filter(|id| *id > 0) {
-        Some(id) => id,
-        None => {
-            let query = name.unwrap_or_default();
-            if query.trim().is_empty() {
-                return Err("Actor not identified.".into());
-            }
-            let found = client
-                .search_person(query.trim())
-                .await
-                .map_err(|e| e.to_string())?;
-            found["results"][0]["id"]
-                .as_u64()
-                .ok_or_else(|| "Actor not found on TMDB.".to_string())?
-        }
-    };
-    let data = client.person(person_id).await.map_err(|e| e.to_string())?;
-
-    let known_for = data["known_for_department"].as_str().unwrap_or("").trim();
-    let prefer_crew = !known_for.is_empty()
-        && !matches!(known_for.to_ascii_lowercase().as_str(), "acting" | "actors");
-    let cast_credits = map_person_credits(data["combined_credits"]["cast"].as_array(), false);
-    let crew_credits = map_person_credits(data["combined_credits"]["crew"].as_array(), true);
-    let mut credits = if (prefer_crew && !crew_credits.is_empty()) || cast_credits.is_empty() {
-        crew_credits
-    } else {
-        cast_credits
-    };
-    credits.sort_by(|a, b| {
-        b["rating"]
-            .as_f64()
-            .unwrap_or(0.0)
-            .total_cmp(&a["rating"].as_f64().unwrap_or(0.0))
-    });
-    let credit_count = credits.len();
-
-    Ok(json!({
-        "id": person_id,
-        "name": data["name"],
-        "biography": data["biography"],
-        "birthday": data["birthday"],
-        "deathday": data["deathday"],
-        "placeOfBirth": data["place_of_birth"],
-        "knownFor": data["known_for_department"],
-        "gender": data["gender"],
-        "profile": image(&data["profile_path"], "w500"),
-        "profileLarge": image(&data["profile_path"], "h632"),
-        "homepage": data["homepage"],
-        "creditCount": credit_count,
-        "credits": credits,
-    }))
-}
-
-fn localize_crew_job(job: &str) -> String {
-    match job.trim().to_ascii_lowercase().as_str() {
-        "director" => "Diretor".into(),
-        "writer" | "screenplay" => "Roteirista".into(),
-        "producer" => "Produtor".into(),
-        "executive producer" => "Produtor Executivo".into(),
-        "creator" => "Criador".into(),
-        _ => job.trim().to_string(),
-    }
-}
-
-fn map_person_credits(rows: Option<&Vec<Value>>, is_crew: bool) -> Vec<Value> {
-    let mut seen = std::collections::HashSet::new();
-    rows.into_iter()
-        .flatten()
-        .filter_map(|c| {
-            let media_type = c["media_type"].as_str()?;
-            if media_type != "movie" && media_type != "tv" {
-                return None;
-            }
-            let tmdb_id = c["id"].as_u64()?;
-            if !seen.insert(tmdb_id) {
-                return None;
-            }
-            let title = c["title"]
-                .as_str()
-                .or_else(|| c["name"].as_str())
-                .filter(|t| !t.trim().is_empty())?;
-            let poster = image(&c["poster_path"], "w342").or_else(|| image(&c["backdrop_path"], "w780"));
-            poster.as_ref()?;
-            let date = c["release_date"]
-                .as_str()
-                .or_else(|| c["first_air_date"].as_str())
-                .unwrap_or("");
-            let role = if is_crew {
-                localize_crew_job(c["job"].as_str().or_else(|| c["department"].as_str()).unwrap_or(""))
-            } else {
-                c["character"].as_str().unwrap_or("").to_string()
-            };
-            Some(json!({
-                "id": format!("tmdb:{tmdb_id}"),
-                "tmdbId": tmdb_id,
-                "type": if media_type == "movie" { "movie" } else { "series" },
-                "name": title,
-                "character": role,
-                "poster": poster,
-                "banner": image(&c["backdrop_path"], "w1280"),
-                "rating": c["vote_average"],
-                "year": date.get(0..4).unwrap_or(""),
-            }))
-        })
-        .collect()
-}
-
-pub async fn tmdb_season_episodes(
-    state: crate::State<'_, crate::AppState>,
-    series: u64,
-    season: u32,
-) -> Result<Vec<Value>, String> {
-    let s = crate::load_settings_inner(&state.kv);
-    if !s.services.tmdb_enabled || !s.services.tmdb_episodes {
-        return Ok(Vec::new());
-    }
-    let client = TmdbClient::new(s.tmdb_api_key, s.services.tmdb_language)
-        .map_err(|_| "Failed to configure TMDB")?;
-    let data = client
-        .season(series, season)
-        .await
-        .map_err(|_| "Season unavailable on TMDB")?;
-    Ok(data["episodes"].as_array().into_iter().flatten().filter_map(|ep| Some(json!({
-        "episode":ep["episode_number"].as_u64()?,"season":season,"title":ep["name"],"overview":ep["overview"],
-        "runtime":ep["runtime"],"vote_average":ep["vote_average"],
-        "released":ep["air_date"],"thumbnail":image(&ep["still_path"],"w500")
-    }))).collect())
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CalendarSeriesInput {
-    pub id: String,
-    pub name: String,
-    pub tmdb_id: Option<u64>,
-    pub imdb_id: Option<String>,
-    pub poster: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReconciledDates {
-    primary: String,
-    streaming_date: Option<String>,
-    tv_date: Option<String>,
-}
-
-fn parse_ymd_days(date_str: &str) -> Option<i64> {
-    let raw = date_str.trim().get(..10)?;
-    let mut parts = raw.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: i64 = parts.next()?.parse().ok()?;
-    let d: i64 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y_adj = y - i64::from(m <= 2);
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
-fn reconcile_episode_dates(
-    tmdb_date: Option<&str>,
-    tvmaze_date: Option<&str>,
-    has_web_channel: bool,
-    has_network: bool,
-) -> Option<ReconciledDates> {
-    let td = tmdb_date.map(str::trim).filter(|s| s.len() >= 10).map(|s| &s[..10]);
-    let md = tvmaze_date.map(str::trim).filter(|s| s.len() >= 10).map(|s| &s[..10]);
-    match (td, md) {
-        (Some(td), Some(md)) => {
-            if td == md {
-                return Some(ReconciledDates {
-                    primary: md.to_string(),
-                    streaming_date: has_web_channel.then(|| md.to_string()),
-                    tv_date: has_network.then(|| md.to_string()),
-                });
-            }
-            let diff = parse_ymd_days(td)
-                .zip(parse_ymd_days(md))
-                .map(|(a, b)| (a - b).abs())
-                .unwrap_or(999);
-            if diff <= 14 {
-                if has_web_channel {
-                    if md < td {
-                        // Streaming drops earlier than linear TV (e.g. Paramount+ Friday vs Showtime Sunday).
-                        return Some(ReconciledDates {
-                            primary: md.to_string(),
-                            streaming_date: Some(md.to_string()),
-                            tv_date: Some(td.to_string()),
-                        });
-                    }
-                    return Some(ReconciledDates {
-                        primary: td.to_string(),
-                        streaming_date: Some(td.to_string()),
-                        tv_date: Some(md.to_string()),
-                    });
-                }
-                if td < md {
-                    return Some(ReconciledDates {
-                        primary: td.to_string(),
-                        streaming_date: Some(td.to_string()),
-                        tv_date: Some(md.to_string()),
-                    });
-                }
-                return Some(ReconciledDates {
-                    primary: md.to_string(),
-                    streaming_date: None,
-                    tv_date: has_network.then(|| md.to_string()),
-                });
-            }
-            let primary = if has_web_channel { md } else { td };
-            Some(ReconciledDates {
-                primary: primary.to_string(),
-                streaming_date: has_web_channel.then(|| md.to_string()),
-                tv_date: if has_network || td != md {
-                    Some(td.to_string())
-                } else {
-                    None
-                },
-            })
-        }
-        (None, Some(md)) => Some(ReconciledDates {
-            primary: md.to_string(),
-            streaming_date: has_web_channel.then(|| md.to_string()),
-            tv_date: has_network.then(|| md.to_string()),
-        }),
-        (Some(td), None) => Some(ReconciledDates {
-            primary: td.to_string(),
-            streaming_date: None,
-            tv_date: Some(td.to_string()),
-        }),
-        (None, None) => None,
-    }
-}
-
-fn strip_html_tags(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn url_encode_query(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
-fn tvmaze_semaphore() -> &'static tokio::sync::Semaphore {
-    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| tokio::sync::Semaphore::new(6))
-}
-
-async fn tvmaze_get_json(http: &reqwest::Client, url: &str) -> Option<Value> {
-    for attempt in 0..2 {
-        let permit = tvmaze_semaphore().acquire().await.ok()?;
-        let Ok(resp) = http.get(url).send().await else {
-            return None;
-        };
-        let status = resp.status();
-        if status.as_u16() == 429 && attempt == 0 {
-            drop(permit);
-            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
-            continue;
-        }
-        if !status.is_success() {
-            return None;
-        }
-        return resp.json::<Value>().await.ok();
-    }
-    None
-}
-
-async fn fetch_tvmaze_show_with_episodes(
-    http: &reqwest::Client,
-    imdb_id: Option<&str>,
-    tvdb_id: Option<u64>,
-    name: &str,
-) -> Option<Value> {
-    let mut resolved_id = if let Some(imdb) = imdb_id.filter(|s| s.starts_with("tt")) {
-        let url = format!("https://api.tvmaze.com/lookup/shows?imdb={imdb}");
-        tvmaze_get_json(http, &url)
-            .await
-            .and_then(|val| val["id"].as_u64())
-    } else {
-        None
-    };
-
-    if resolved_id.is_none()
-        && let Some(tvdb) = tvdb_id.filter(|&v| v > 0)
-    {
-        let url = format!("https://api.tvmaze.com/lookup/shows?thetvdb={tvdb}");
-        resolved_id = tvmaze_get_json(http, &url)
-            .await
-            .and_then(|val| val["id"].as_u64());
-    }
-
-    if let Some(show_id) = resolved_id {
-        let url = format!("https://api.tvmaze.com/shows/{show_id}?embed=episodes");
-        if let Some(val) = tvmaze_get_json(http, &url).await {
-            return Some(val);
-        }
-    }
-
-    let trimmed = name.trim();
-    if !trimmed.is_empty() {
-        let url = format!(
-            "https://api.tvmaze.com/singlesearch/shows?q={}&embed=episodes",
-            url_encode_query(trimmed)
-        );
-        if let Some(val) = tvmaze_get_json(http, &url).await {
-            return Some(val);
-        }
-    }
-    None
-}
-
-async fn fetch_tmdb_calendar_data(
-    client: &TmdbClient,
-    cache: Option<&CacheStore>,
-    initial_tmdb_id: Option<u64>,
-    initial_imdb: Option<&str>,
-) -> (Option<u64>, Option<Value>, BTreeMap<(u64, u64), Value>) {
-    let mut resolved_tid = initial_tmdb_id;
-    if resolved_tid.is_none()
-        && let Some(imdb) = initial_imdb.filter(|s| s.starts_with("tt"))
-    {
-        let map_key = format!("imdb_tmdb_tv:{imdb}");
-        if let Some(store) = cache
-            && let Ok(Some(raw)) = store.get(&map_key)
-            && let Ok(parsed) = serde_json::from_slice::<u64>(&raw)
-            && parsed > 0
-        {
-            resolved_tid = Some(parsed);
-        }
-        if resolved_tid.is_none()
-            && let Ok(Some(found)) = client.find_by_imdb(imdb).await
-            && found > 0
-        {
-            resolved_tid = Some(found);
-            if let Some(store) = cache
-                && let Ok(bytes) = serde_json::to_vec(&found)
-            {
-                let _ = store.set(&map_key, &bytes, Some(7 * 86400));
-            }
-        }
-    }
-
-    let Some(tid) = resolved_tid else {
-        return (None, None, BTreeMap::new());
-    };
-    let Ok(data) = client.tv_with_externals(tid).await else {
-        return (Some(tid), None, BTreeMap::new());
-    };
-
-    let mut seasons_to_fetch: Vec<u64> = Vec::new();
-    for key in ["next_episode_to_air", "last_episode_to_air"] {
-        if let Some(s) = data[key]["season_number"].as_u64().filter(|&s| s > 0)
-            && !seasons_to_fetch.contains(&s)
-        {
-            seasons_to_fetch.push(s);
-        }
-    }
-    let mut season_set = tokio::task::JoinSet::new();
-    for season_no in seasons_to_fetch {
-        let client_clone = client.clone();
-        season_set.spawn(async move {
-            (season_no, client_clone.season(tid, season_no as u32).await.ok())
-        });
-    }
-
-    let mut tmdb_eps: BTreeMap<(u64, u64), Value> = BTreeMap::new();
-    while let Some(res) = season_set.join_next().await {
-        if let Ok((season_no, Some(season))) = res
-            && let Some(episodes) = season["episodes"].as_array()
-        {
-            for ep in episodes {
-                let Some(ep_no) = ep["episode_number"].as_u64() else {
-                    continue;
-                };
-                let s_no = ep["season_number"].as_u64().unwrap_or(season_no);
-                tmdb_eps.insert((s_no, ep_no), ep.clone());
-            }
-        }
-    }
-    if let Some(next_ep) = data["next_episode_to_air"].as_object()
-        && let (Some(s_no), Some(ep_no)) = (
-            next_ep.get("season_number").and_then(|v| v.as_u64()),
-            next_ep.get("episode_number").and_then(|v| v.as_u64()),
-        )
-    {
-        tmdb_eps
-            .entry((s_no, ep_no))
-            .or_insert_with(|| Value::Object(next_ep.clone()));
-    }
-
-    (Some(tid), Some(data), tmdb_eps)
-}
-
-async fn resolve_series_calendar_entries(
-    tmdb_client: Option<&TmdbClient>,
-    http: &reqwest::Client,
-    cache: Option<&CacheStore>,
-    input: &CalendarSeriesInput,
-) -> (Vec<Value>, bool) {
-    let initial_imdb = input
-        .imdb_id
-        .as_deref()
-        .or_else(|| input.id.starts_with("tt").then_some(input.id.as_str()))
-        .map(str::trim)
-        .filter(|s| s.starts_with("tt"))
-        .map(str::to_string);
-    let initial_tmdb = input
-        .tmdb_id
-        .filter(|&v| v > 0)
-        .or_else(|| input.id.strip_prefix("tmdb:").and_then(|raw| raw.parse::<u64>().ok()));
-
-    let can_query_tvmaze_early = initial_imdb.is_some() || !input.name.trim().is_empty();
-    let tmdb_fut = async {
-        match tmdb_client {
-            Some(client) => {
-                fetch_tmdb_calendar_data(client, cache, initial_tmdb, initial_imdb.as_deref())
-                    .await
-            }
-            None => (initial_tmdb, None, BTreeMap::new()),
-        }
-    };
-    let tvmaze_early_fut = async {
-        if can_query_tvmaze_early {
-            fetch_tvmaze_show_with_episodes(http, initial_imdb.as_deref(), None, &input.name).await
-        } else {
-            None
-        }
-    };
-    let ((tmdb_id, tmdb_data, tmdb_eps), early_tvmaze) = tokio::join!(tmdb_fut, tvmaze_early_fut);
-
-    let mut imdb_id = initial_imdb.clone();
-    let mut tvdb_id: Option<u64> = None;
-    let mut show_name = input.name.clone();
-    let mut poster: Option<String> = input.poster.clone().filter(|s| !s.is_empty());
-    let mut backdrop: Option<String> = None;
-    let mut tmdb_network: Option<String> = None;
-    let mut is_ended = false;
-
-    if let Some(ref data) = tmdb_data {
-        if imdb_id.is_none() {
-            imdb_id = data["external_ids"]["imdb_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| s.starts_with("tt"))
-                .map(str::to_string);
-        }
-        tvdb_id = data["external_ids"]["tvdb_id"].as_u64();
-        if let Some(n) = data["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            show_name = n.to_string();
-        }
-        if let Some(p) = image(&data["poster_path"], "w342") {
-            poster = Some(p);
-        }
-        backdrop = image(&data["backdrop_path"], "w780");
-        tmdb_network = data["networks"][0]["name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        is_ended = matches!(
-            data["status"].as_str().map(str::trim),
-            Some("Ended" | "Canceled")
-        );
-    }
-
-    // Fallback to TVMaze if earlier lookup was skipped (`tmdb:...` id with empty name) or lacked IDs.
-    let tvmaze = if early_tvmaze.is_some() {
-        early_tvmaze
-    } else if !can_query_tvmaze_early
-        || (initial_imdb.is_none() && (imdb_id.is_some() || tvdb_id.is_some()))
-    {
-        fetch_tvmaze_show_with_episodes(http, imdb_id.as_deref(), tvdb_id, &show_name).await
-    } else {
-        None
-    };
-
-    let mut web_channel: Option<String> = None;
-    let mut tv_network: Option<String> = tmdb_network;
-    let mut schedule_days: Vec<String> = Vec::new();
-    let mut tvmaze_eps: BTreeMap<(u64, u64), Value> = BTreeMap::new();
-
-    if let Some(ref show) = tvmaze {
-        if show["status"].as_str() == Some("Ended") {
-            is_ended = true;
-        }
-        if show_name.is_empty()
-            && let Some(n) = show["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
-        {
-            show_name = n.to_string();
-        }
-        if poster.is_none() {
-            poster = show["image"]["medium"]
-                .as_str()
-                .or_else(|| show["image"]["original"].as_str())
-                .map(str::to_string);
-        }
-        if imdb_id.is_none() {
-            imdb_id = show["externals"]["imdb"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| s.starts_with("tt"))
-                .map(str::to_string);
-        }
-        web_channel = show["webChannel"]["name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(net) = show["network"]["name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tv_network = Some(net.to_string());
-        }
-        if let Some(days) = show["schedule"]["days"].as_array() {
-            schedule_days = days
-                .iter()
-                .filter_map(|d| d.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect();
-        }
-        if let Some(episodes) = show["_embedded"]["episodes"].as_array() {
-            for ep in episodes {
-                let Some(s_no) = ep["season"].as_u64() else {
-                    continue;
-                };
-                let Some(ep_no) = ep["number"].as_u64() else {
-                    continue;
-                };
-                if s_no == 0 {
-                    continue;
-                }
-                tvmaze_eps.insert((s_no, ep_no), ep.clone());
-            }
-        }
-    }
-
-    let mut keys: BTreeMap<(u64, u64), ()> = BTreeMap::new();
-    for &k in tmdb_eps.keys() {
-        keys.insert(k, ());
-    }
-    for &k in tvmaze_eps.keys() {
-        keys.insert(k, ());
-    }
-
-    let has_web = web_channel.is_some();
-    let has_net = tv_network.is_some();
-    let mut out = Vec::new();
-    for (season_no, ep_no) in keys.keys().copied() {
-        let tm = tmdb_eps.get(&(season_no, ep_no));
-        let mz = tvmaze_eps.get(&(season_no, ep_no));
-        let tmdb_date = tm.and_then(|v| v["air_date"].as_str());
-        let tvmaze_date = mz.and_then(|v| v["airdate"].as_str());
-
-        let reconciled = reconcile_episode_dates(tmdb_date, tvmaze_date, has_web, has_net);
-        let title = tm
-            .and_then(|v| v["name"].as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .or_else(|| mz.and_then(|v| v["name"].as_str().map(str::trim).filter(|s| !s.is_empty())))
-            .unwrap_or("")
-            .to_string();
-        let tmdb_overview = tm
-            .and_then(|v| v["overview"].as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .map(str::to_string);
-        let overview = tmdb_overview.unwrap_or_else(|| {
-            mz.and_then(|v| v["summary"].as_str())
-                .map(strip_html_tags)
-                .unwrap_or_default()
-        });
-        let ep_thumb = tm
-            .and_then(|v| image(&v["still_path"], "w500"))
-            .or_else(|| {
-                mz.and_then(|v| {
-                    v["image"]["original"]
-                        .as_str()
-                        .or_else(|| v["image"]["medium"].as_str())
-                        .map(str::to_string)
-                })
-            });
-        let airstamp = mz
-            .and_then(|v| v["airstamp"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        match reconciled {
-            Some(rec) => {
-                out.push(json!({
-                    "id": &input.id,
-                    "tmdb_id": tmdb_id.unwrap_or(0),
-                    "imdb_id": &imdb_id,
-                    "name": &show_name,
-                    "season": season_no,
-                    "episode": ep_no,
-                    "title": title,
-                    "overview": overview,
-                    "released": rec.primary,
-                    "streaming_date": rec.streaming_date,
-                    "tv_date": rec.tv_date,
-                    "airstamp": airstamp,
-                    "platform": &web_channel,
-                    "network": &tv_network,
-                    "schedule_days": &schedule_days,
-                    "poster": &poster,
-                    "backdrop": ep_thumb.as_ref().or(backdrop.as_ref()),
-                }));
-            }
-            None => {
-                // Only emit undated episodes for the active/upcoming season from TMDB.
-                if tm.is_some() {
-                    out.push(json!({
-                        "id": &input.id,
-                        "tmdb_id": tmdb_id.unwrap_or(0),
-                        "imdb_id": &imdb_id,
-                        "name": &show_name,
-                        "season": season_no,
-                        "episode": ep_no,
-                        "title": title,
-                        "overview": overview,
-                        "released": "",
-                        "undated": true,
-                        "platform": &web_channel,
-                        "network": &tv_network,
-                        "schedule_days": &schedule_days,
-                        "poster": &poster,
-                        "backdrop": backdrop.as_ref(),
-                    }));
-                }
-            }
-        }
-    }
-    (out, is_ended)
-}
-
-/// Official release calendar for library series, reconciling streaming platforms (TVMaze)
-/// with TV/localized metadata (TMDB) so hybrid releases (e.g. Paramount+ Friday vs Showtime Sunday)
-/// appear on their true official release day.
-pub async fn calendar_episodes(
-    state: crate::State<'_, crate::AppState>,
-    series: Vec<CalendarSeriesInput>,
-    from: Option<String>,
-    force: Option<bool>,
-) -> Result<Vec<Value>, String> {
-    const CALENDAR_ACTIVE_CACHE_TTL_SECS: u64 = 6 * 3600;
-    const CALENDAR_ENDED_CACHE_TTL_SECS: u64 = 24 * 3600;
-    let s = crate::load_settings_inner(&state.kv);
-    let tmdb_client = if s.services.tmdb_enabled && !s.tmdb_api_key.trim().is_empty() {
-        TmdbClient::new(s.tmdb_api_key, s.services.tmdb_language).ok()
-    } else {
-        None
-    };
-    let http = shared_http_client().map_err(|e| e.to_string())?;
-    let lower_bound = from.unwrap_or_default().trim().to_string();
-    let force = force.unwrap_or(false);
-
-    let mut unique: Vec<CalendarSeriesInput> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-    for item in series.into_iter().take(120) {
-        let key = item.id.trim().to_string();
-        if key.is_empty() || !seen_ids.insert(key) {
-            continue;
-        }
-        unique.push(item);
-    }
-
-    let mut pending = unique.into_iter();
-    let mut tasks: tokio::task::JoinSet<Vec<Value>> = tokio::task::JoinSet::new();
-    let cache = state.cache.clone();
-    let spawn = |tasks: &mut tokio::task::JoinSet<Vec<Value>>, input: CalendarSeriesInput| {
-        let tmdb_client = tmdb_client.clone();
-        let http = http.clone();
-        let cache = cache.clone();
-        let tmdb_active = tmdb_client.is_some();
-        tasks.spawn(async move {
-            let cache_key = format!(
-                "calendar_series_v3:{}:{}:{}",
-                input.id,
-                input.tmdb_id.unwrap_or(0),
-                tmdb_active
-            );
-            if !force
-                && let Ok(Some(raw)) = cache.get(&cache_key)
-                && let Ok(cached) = serde_json::from_slice::<Vec<Value>>(&raw)
-            {
-                return cached;
-            }
-            let (resolved, is_ended) = resolve_series_calendar_entries(
-                tmdb_client.as_ref(),
-                &http,
-                Some(&cache),
-                &input,
-            )
-            .await;
-            if !resolved.is_empty()
-                && let Ok(bytes) = serde_json::to_vec(&resolved)
-            {
-                let ttl = if is_ended {
-                    CALENDAR_ENDED_CACHE_TTL_SECS
-                } else {
-                    CALENDAR_ACTIVE_CACHE_TTL_SECS
-                };
-                let _ = cache.set(&cache_key, &bytes, Some(ttl));
-            }
-            resolved
-        });
-    };
-
-    for _ in 0..12 {
-        match pending.next() {
-            Some(item) => spawn(&mut tasks, item),
-            None => break,
-        }
-    }
-
-    let mut out = Vec::new();
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(values) = res {
-            for ep in values {
-                let released = ep["released"].as_str().unwrap_or("");
-                let undated = ep["undated"].as_bool().unwrap_or(false);
-                if !undated && !lower_bound.is_empty() && released < lower_bound.as_str() {
-                    continue;
-                }
-                out.push(ep);
-            }
-        }
-        if let Some(item) = pending.next() {
-            spawn(&mut tasks, item);
-        }
-    }
-
-    out.sort_by(|a, b| {
-        calendar_sort_key(a)
-            .cmp(calendar_sort_key(b))
-            .then_with(|| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")))
-            .then_with(|| a["season"].as_u64().cmp(&b["season"].as_u64()))
-            .then_with(|| a["episode"].as_u64().cmp(&b["episode"].as_u64()))
-    });
-    Ok(out)
-}
-
-/// Upcoming episodes of every library series, for the release calendar.
-///
-/// `next_episode_to_air` only carries a single episode, so the season of that
-/// episode is fetched as well to return every remaining date. Both requests use
-/// the slim endpoints (no credits/images/videos) and run in parallel; `from`
-/// (YYYY-MM-DD) trims past episodes before they cross the IPC boundary.
-pub async fn tmdb_next_episodes(
-    state: crate::State<'_, crate::AppState>,
-    series: Vec<u64>,
-    from: Option<String>,
-) -> Result<Vec<Value>, String> {
-    let s = crate::load_settings_inner(&state.kv);
-    if !s.services.tmdb_enabled || s.tmdb_api_key.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let client = TmdbClient::new(s.tmdb_api_key, s.services.tmdb_language)
-        .map_err(|_| "Failed to configure TMDB")?;
-    let lower_bound = from.unwrap_or_default().trim().to_string();
-    let mut ids: Vec<u64> = series.into_iter().take(120).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let mut pending = ids.into_iter();
-    let mut tasks: tokio::task::JoinSet<Vec<Value>> = tokio::task::JoinSet::new();
-    let spawn = |tasks: &mut tokio::task::JoinSet<Vec<Value>>, id: u64| {
-        let client = client.clone();
-        let from = lower_bound.clone();
-        tasks.spawn(async move {
-            let mut out = Vec::new();
-            let Ok(data) = client.tv(id).await else {
-                return out;
-            };
-            let next = &data["next_episode_to_air"];
-            let Some(season_no) = next["season_number"].as_u64() else {
-                return out;
-            };
-            let next_date = next["air_date"].as_str().unwrap_or("");
-            let next_episode = next["episode_number"].as_u64().unwrap_or(0);
-            if next_date.is_empty() {
-                return out;
-            }
-            let mut has_dated = false;
-            let poster = image(&data["poster_path"], "w342");
-            let backdrop = image(&data["backdrop_path"], "w780");
-            let name = data["name"].clone();
-            if let Ok(season) = client.season(id, season_no as u32).await
-                && let Some(episodes) = season["episodes"].as_array()
-            {
-                for ep in episodes {
-                    let released = ep["air_date"].as_str().unwrap_or("");
-                    if released.is_empty() {
-                        // Episódio já listado no TMDB mas ainda sem data: entra na
-                        // agenda como "data a anunciar" em vez de desaparecer.
-                        if ep["episode_number"].as_u64().unwrap_or(0) > next_episode {
-                            out.push(json!({
-                                "tmdb_id": id,
-                                "name": &name,
-                                "season": ep["season_number"].as_u64().or(Some(season_no)),
-                                "episode": ep["episode_number"],
-                                "title": ep["name"],
-                                "overview": ep["overview"],
-                                "released": "",
-                                "undated": true,
-                                "poster": &poster,
-                                "backdrop": &backdrop,
-                            }));
-                        }
-                        continue;
-                    }
-                    if !from.is_empty() && released < from.as_str() {
-                        continue;
-                    }
-                    has_dated = true;
-                    out.push(json!({
-                        "tmdb_id": id,
-                        "name": &name,
-                        "season": ep["season_number"].as_u64().or(Some(season_no)),
-                        "episode": ep["episode_number"],
-                        "title": ep["name"],
-                        "overview": ep["overview"],
-                        "released": released,
-                        "poster": &poster,
-                        "backdrop": &backdrop,
-                    }));
-                }
-            }
-            if !has_dated {
-                // Temporada ainda não publicada no TMDB: mantém o episódio anunciado.
-                out.push(json!({
-                    "tmdb_id": id,
-                    "name": &name,
-                    "season": season_no,
-                    "episode": next["episode_number"],
-                    "title": next["name"],
-                    "overview": next["overview"],
-                    "released": next_date,
-                    "poster": &poster,
-                    "backdrop": &backdrop,
-                }));
-            }
-            out
-        });
-    };
-    for _ in 0..10 {
-        match pending.next() {
-            Some(id) => spawn(&mut tasks, id),
-            None => break,
-        }
-    }
-    let mut out = Vec::new();
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(mut values) = res {
-            out.append(&mut values);
-        }
-        if let Some(id) = pending.next() {
-            spawn(&mut tasks, id);
-        }
-    }
-    out.sort_by(|a, b| {
-        calendar_sort_key(a).cmp(calendar_sort_key(b)).then_with(|| {
-            a["name"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["name"].as_str().unwrap_or(""))
-        })
-    });
-    Ok(out)
-}
-
-/// Dated episodes first (oldest) and "data a anunciar" last.
-fn calendar_sort_key(episode: &Value) -> &str {
-    match episode["released"].as_str() {
-        Some(released) if !released.is_empty() => released,
-        _ => "9999-12-31",
-    }
-}
-
-pub async fn hero_ratings(
-    state: crate::State<'_, crate::AppState>,
-    id: String,
-    kind: String,
-) -> Result<Value, String> {
-    let s = crate::load_settings_inner(&state.kv).services;
-    let lookup = if id
-        .strip_prefix("tt")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        Some(("imdb", id.as_str()))
-    } else {
-        id.strip_prefix("tmdb:")
-            .filter(|n| n.parse::<u64>().is_ok())
-            .map(|n| ("tmdb", n))
-    };
-    if s.mdblist_enabled
-        && s.mdblist_hero
-        && !s.providers.is_empty()
-        && let Some((provider, id)) = lookup
-    {
-        let client =
-            MdbListClient::new(&s.mdblist_key).map_err(|_| "Failed to configure MDBList")?;
-        let rows = client
-            .ratings(provider, &kind, id)
-            .await
-            .map_err(|_| "Ratings unavailable")?;
-        return Ok(s.ratings(&rows));
-    }
-    Ok(json!([]))
-}
-
-fn person_photo_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Value>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-pub async fn resolve_people_photos(
-    state: crate::State<'_, crate::AppState>,
-    names: Vec<String>,
-) -> Result<std::collections::HashMap<String, Value>, String> {
-    let s = crate::load_settings_inner(&state.kv);
-    if s.tmdb_api_key.trim().is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let client = TmdbClient::new(s.tmdb_api_key, s.services.tmdb_language)
-        .map_err(|e| e.to_string())?;
-    let mut out = std::collections::HashMap::new();
-    let mut pending = Vec::new();
-    {
-        let cache = person_photo_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for raw in names.into_iter().take(18) {
-            let trimmed = raw.trim().to_string();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = trimmed.to_lowercase();
-            if let Some(hit) = cache.get(&key) {
-                out.insert(trimmed, hit.clone());
-            } else if !pending.iter().any(|p: &String| p.eq_ignore_ascii_case(&trimmed)) {
-                pending.push(trimmed);
-            }
-        }
-    }
-    for name in pending {
-        let Ok(found) = client.search_person(&name).await else {
-            continue;
-        };
-        let Some(first) = found["results"].get(0) else {
-            continue;
-        };
-        let entry = json!({
-            "id": first["id"],
-            "photo": image(&first["profile_path"], "w185"),
-        });
-        person_photo_cache()
-            .lock()
-            .expect("photo cache")
-            .insert(name.to_lowercase(), entry.clone());
-        out.insert(name, entry);
-    }
-    Ok(out)
-}
-
-/// Normaliza um item do TMDB para o formato dos cards do app.
-fn tmdb_folder_item(value: &Value, kind: &str) -> Option<Value> {
-    let null = Value::Null;
-    let id = value.get("id").and_then(|v| v.as_u64())?;
-    let media_type = value
-        .get("media_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or(kind);
-    let is_tv = matches!(media_type, "tv" | "series");
-    let name = value
-        .get("title")
-        .and_then(|v| v.as_str())
-        .or_else(|| value.get("name").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let date = value
-        .get("release_date")
-        .and_then(|v| v.as_str())
-        .or_else(|| value.get("first_air_date").and_then(|v| v.as_str()))
-        .unwrap_or("");
-    let poster_path = value.get("poster_path").unwrap_or(&null);
-    let backdrop_path = value.get("backdrop_path").unwrap_or(&null);
-    Some(json!({
-        "id": format!("tmdb:{id}"),
-        "tmdbId": id,
-        "type": if is_tv { "series" } else { "movie" },
-        "name": name,
-        "description": value.get("overview").cloned().unwrap_or(null.clone()),
-        "poster": image(poster_path, "w342").or_else(|| image(backdrop_path, "w780")),
-        "banner": image(backdrop_path, "w1280"),
-        "release_info": date.get(0..4).unwrap_or(""),
-        "imdb_rating": value.get("vote_average").cloned().unwrap_or(null),
-    }))
-}
-
-/// Itens de uma pasta de coleção com fonte TMDB (TmdbCollectionSourceType do NuvioMobile):
-/// lista, coleção, produtora, emissora, pessoa, diretor e discover.
-pub async fn tmdb_folder_items(
-    state: crate::State<'_, crate::AppState>,
-    source: Value,
-    skip: Option<u32>,
-) -> Result<Vec<Value>, String> {
-    let settings = crate::load_settings_inner(&state.kv);
-    if settings.tmdb_api_key.trim().is_empty() {
-        return Err("TMDB has no API key (Settings → Integrations).".into());
-    }
-    let client = TmdbClient::new(settings.tmdb_api_key, settings.services.tmdb_language)
-        .map_err(|_| "Failed to configure TMDB".to_string())?;
-
-    let text = |keys: &[&str]| {
-        keys.iter().find_map(|key| {
-            source
-                .get(*key)
-                .and_then(|v| v.as_str())
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        })
-    };
-    let source_type = text(&["tmdbSourceType", "tmdb_source_type"])
-        .unwrap_or_else(|| "DISCOVER".to_string())
-        .to_uppercase();
-    let media_type = text(&["mediaType", "media_type"]).unwrap_or_else(|| "movie".to_string());
-    let is_tv = matches!(media_type.as_str(), "tv" | "series");
-    let kind = if is_tv { "tv" } else { "movie" };
-    let tmdb_id = source
-        .get("tmdbId")
-        .or_else(|| source.get("tmdb_id"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
-    let sort_by = text(&["sortBy", "sort_by"]).unwrap_or_else(|| "popularity.desc".to_string());
-    let skip = skip.unwrap_or(0);
-    let page = (skip / 20) + 1;
-
-    let data = match source_type.as_str() {
-        "COLLECTION" => {
-            let id = tmdb_id.ok_or("TMDB collection source has no id.")?;
-            let collection = client
-                .get(&format!("collection/{id}"), &[])
-                .await
-                .map_err(|error| error.to_string())?;
-            return Ok(collection
-                .get("parts")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|item| tmdb_folder_item(item, "movie"))
-                .collect());
-        }
-        "LIST" => {
-            let id = tmdb_id.ok_or("Lista TMDB sem id.")?;
-            client
-                .get(&format!("list/{id}"), &[])
-                .await
-                .map_err(|error| error.to_string())?
-        }
-        "PERSON" | "DIRECTOR" | "COMPANY" | "NETWORK" => {
-            let id = tmdb_id.ok_or("Fonte TMDB sem id.")?;
-            let (param, discover_kind) = match source_type.as_str() {
-                "PERSON" => ("with_cast", kind),
-                "DIRECTOR" => ("with_crew", kind),
-                "COMPANY" => ("with_companies", "movie"),
-                _ => ("with_networks", "tv"),
-            };
-            client
-                .get(
-                    &format!("discover/{discover_kind}"),
-                    &[
-                        (param, id.to_string()),
-                        ("sort_by", sort_by),
-                        ("page", page.to_string()),
-                        ("include_adult", "false".to_string()),
-                    ],
-                )
-                .await
-                .map_err(|error| error.to_string())?
-        }
-        _ => {
-            let mut params: Vec<(&str, String)> = vec![
-                ("sort_by", sort_by),
-                ("page", page.to_string()),
-                ("include_adult", "false".to_string()),
-            ];
-            if let Some(genres) = text(&["withGenres", "with_genres", "genres"]) {
-                params.push(("with_genres", genres));
-            }
-            if let Some(year) = text(&["year"]) {
-                params.push(("year", year));
-            }
-            if let Some(from) = text(&["yearFrom", "year_from"]) {
-                params.push((if is_tv { "first_air_date.gte" } else { "primary_release_date.gte" }, format!("{from}-01-01")));
-            }
-            if let Some(to) = text(&["yearTo", "year_to"]) {
-                params.push((if is_tv { "first_air_date.lte" } else { "primary_release_date.lte" }, format!("{to}-12-31")));
-            }
-            client
-                .get(&format!("discover/{kind}"), &params)
-                .await
-                .map_err(|error| error.to_string())?
-        }
-    };
-
-    let rows = data
-        .get("items")
-        .or_else(|| data.get("results"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    Ok(rows
-        .iter()
-        .filter_map(|item| tmdb_folder_item(item, kind))
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ReconciledDates {
+        primary: String,
+        streaming_date: Option<String>,
+        tv_date: Option<String>,
+    }
+
+    fn parse_ymd_days(date_str: &str) -> Option<i64> {
+        let raw = date_str.trim().get(..10)?;
+        let mut parts = raw.split('-');
+        let y: i64 = parts.next()?.parse().ok()?;
+        let m: i64 = parts.next()?.parse().ok()?;
+        let d: i64 = parts.next()?.parse().ok()?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            return None;
+        }
+        let y_adj = y - i64::from(m <= 2);
+        let era = y_adj.div_euclid(400);
+        let yoe = y_adj.rem_euclid(400);
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        Some(era * 146_097 + doe - 719_468)
+    }
+
+    fn reconcile_episode_dates(
+        tmdb_date: Option<&str>,
+        tvmaze_date: Option<&str>,
+        has_web_channel: bool,
+        has_network: bool,
+    ) -> Option<ReconciledDates> {
+        let td = tmdb_date.map(str::trim).filter(|s| s.len() >= 10).map(|s| &s[..10]);
+        let md = tvmaze_date.map(str::trim).filter(|s| s.len() >= 10).map(|s| &s[..10]);
+        match (td, md) {
+            (Some(td), Some(md)) => {
+                if td == md {
+                    return Some(ReconciledDates {
+                        primary: md.to_string(),
+                        streaming_date: has_web_channel.then(|| md.to_string()),
+                        tv_date: has_network.then(|| md.to_string()),
+                    });
+                }
+                let diff = parse_ymd_days(td)
+                    .zip(parse_ymd_days(md))
+                    .map(|(a, b)| (a - b).abs())
+                    .unwrap_or(999);
+                if diff <= 14 {
+                    if has_web_channel {
+                        if md < td {
+                            // Streaming drops earlier than linear TV (e.g. Paramount+ Friday vs Showtime Sunday).
+                            return Some(ReconciledDates {
+                                primary: md.to_string(),
+                                streaming_date: Some(md.to_string()),
+                                tv_date: Some(td.to_string()),
+                            });
+                        }
+                        return Some(ReconciledDates {
+                            primary: td.to_string(),
+                            streaming_date: Some(td.to_string()),
+                            tv_date: Some(md.to_string()),
+                        });
+                    }
+                    if td < md {
+                        return Some(ReconciledDates {
+                            primary: td.to_string(),
+                            streaming_date: Some(td.to_string()),
+                            tv_date: Some(md.to_string()),
+                        });
+                    }
+                    return Some(ReconciledDates {
+                        primary: md.to_string(),
+                        streaming_date: None,
+                        tv_date: has_network.then(|| md.to_string()),
+                    });
+                }
+                let primary = if has_web_channel { md } else { td };
+                Some(ReconciledDates {
+                    primary: primary.to_string(),
+                    streaming_date: has_web_channel.then(|| md.to_string()),
+                    tv_date: if has_network || td != md {
+                        Some(td.to_string())
+                    } else {
+                        None
+                    },
+                })
+            }
+            (None, Some(md)) => Some(ReconciledDates {
+                primary: md.to_string(),
+                streaming_date: has_web_channel.then(|| md.to_string()),
+                tv_date: has_network.then(|| md.to_string()),
+            }),
+            (Some(td), None) => Some(ReconciledDates {
+                primary: td.to_string(),
+                streaming_date: None,
+                tv_date: Some(td.to_string()),
+            }),
+            (None, None) => None,
+        }
+    }
+
+    fn localize_crew_job(job: &str) -> String {
+        match job.trim().to_ascii_lowercase().as_str() {
+            "director" => "Diretor".into(),
+            "writer" | "screenplay" => "Roteirista".into(),
+            "producer" => "Produtor".into(),
+            "executive producer" => "Produtor Executivo".into(),
+            "creator" => "Criador".into(),
+            _ => job.trim().to_string(),
+        }
+    }
+
+    fn map_person_credits(rows: Option<&Vec<Value>>, is_crew: bool) -> Vec<Value> {
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let media_type = c["media_type"].as_str()?;
+                if media_type != "movie" && media_type != "tv" {
+                    return None;
+                }
+                let tmdb_id = c["id"].as_u64()?;
+                if !seen.insert(tmdb_id) {
+                    return None;
+                }
+                let title = c["title"]
+                    .as_str()
+                    .or_else(|| c["name"].as_str())
+                    .filter(|t| !t.trim().is_empty())?;
+                let poster = image(&c["poster_path"], "w342").or_else(|| image(&c["backdrop_path"], "w780"));
+                poster.as_ref()?;
+                let date = c["release_date"]
+                    .as_str()
+                    .or_else(|| c["first_air_date"].as_str())
+                    .unwrap_or("");
+                let role = if is_crew {
+                    localize_crew_job(c["job"].as_str().or_else(|| c["department"].as_str()).unwrap_or(""))
+                } else {
+                    c["character"].as_str().unwrap_or("").to_string()
+                };
+                Some(json!({
+                    "id": format!("tmdb:{tmdb_id}"),
+                    "tmdbId": tmdb_id,
+                    "type": if media_type == "movie" { "movie" } else { "series" },
+                    "name": title,
+                    "character": role,
+                    "poster": poster,
+                    "banner": image(&c["backdrop_path"], "w1280"),
+                    "rating": c["vote_average"],
+                    "year": date.get(0..4).unwrap_or(""),
+                }))
+            })
+            .collect()
+    }
     #[test]
     fn enrichment_preserves_disabled_fields_and_addon_episodes() {
         let prefs = Services {

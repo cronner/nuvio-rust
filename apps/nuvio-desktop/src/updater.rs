@@ -118,7 +118,7 @@ fn is_msi_installed() -> bool {
         || path_lower.contains("\\program files (x86)\\")
 }
 
-fn select_windows_asset<'a>(assets: &'a [GitHubAsset], prefer_msi: bool) -> Option<&'a GitHubAsset> {
+fn select_windows_asset(assets: &[GitHubAsset], prefer_msi: bool) -> Option<&GitHubAsset> {
     if prefer_msi {
         let msis: Vec<&GitHubAsset> = assets
             .iter()
@@ -441,7 +441,7 @@ async fn download_update_to(
         let pct_int = percent.floor() as i64;
         if pct_int != last_pct || downloaded_bytes == total_bytes {
             last_pct = pct_int;
-            let _ = app.emit(
+            app.emit(
                 "app:update_progress",
                 AppUpdateProgress {
                     downloaded_bytes,

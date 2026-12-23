@@ -22,7 +22,8 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 
 - Nativt UI i Rust med Slint. Ingen WebView, ingen browserproces.
 - **Hjem**: kataloger fra installerede addons og "Fortsæt med at se".
-- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med (op til 300).
+- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Under Indstillinger → Hjem vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge.
+- **Kalender**: månedskalender og dagsliste med kommende afsnit for de serier, du er i gang med, og serier fra dit bibliotek. Under Indstillinger → Kalender vælger du, om Igangværende serier (standard til) og Bibliotek (standard fra) skal være med. Klik på et afsnit åbner seriens detaljeside.
 - **Søg**: søgning på film og serier med gemt søgehistorik.
 - **Opdatering**: appen tjekker GitHub for en ny release ved opstart og viser en bjælke med "Opdater".
 - **Detalje**: backdrop, beskrivelse, sæsoner og afsnit, bibliotek og
@@ -48,12 +49,16 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
-- **Konto**: log ind med Nuvio-konto eller fortsæt som gæst. Server-URL kan
+- **Konto**: log ind med Nuvio-konto eller fortsæt som gæst. Når du er logget ind,
+  viser Konto-kortet under Indstillinger et grønt "Forbundet"-mærke og
+  serveradressen; som gæst viser det "Ikke forbundet". Server-URL kan
   skiftes. Set-markering, "Fortsæt med at se", bibliotek og addons
   synkroniseres med kontoen (set-historik i sider à 900 med delta, bibliotek
   i sider à 500). Ændringer, der ikke kan sendes, prøves igen ved næste
   synkronisering.
-- **Sprog**: dansk og engelsk. Dansk er standard.
+- **Floppy**: forbind til en selvhostet Floppy-server med server-URL og app-token under Indstillinger → Floppy. Når du er forbundet, viser kortet et grønt "Forbundet"-mærke, serveren og en grøn synkroniseringsstatus; Forbind-formularen skjules. Afspilning og manuelle set-markeringer sendes til Floppy, og Floppy-set-status og fremskridt vises i Fortsæt og på plakater. Synkroniserer automatisk hvert minut; "Synkroniser nu" henter straks.
+- **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → Systembakke for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut".
+- **Sprog**: dansk og engelsk. Dansk er standard. I dansk UI har Cinemeta-katalogerne danske navne (fx "Populært · Film"), og film- og seriebeskrivelser er danske: først fra dansk Wikipedia, ellers automatisk oversat fra engelsk. Afsnitsbeskrivelser bliver også oversat til dansk, når en sæson vises.
 - **Crash-log**: panics og hændelser skrives til `crash.log`.
 
 ## Krav

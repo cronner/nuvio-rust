@@ -144,6 +144,15 @@ impl Resolve for NuvioDnsResolver {
     }
 }
 
+fn cached_ips(cache_key: &str) -> Option<Vec<IpAddr>> {
+    let hit = CACHE.read().expect("dns cache lock").get(cache_key).cloned()?;
+    if Instant::now() < hit.expires_at && !hit.ips.is_empty() {
+        Some(hit.ips)
+    } else {
+        None
+    }
+}
+
 async fn resolve_host_ips(
     host: &str,
 ) -> std::result::Result<Vec<IpAddr>, Box<dyn std::error::Error + Send + Sync>> {
@@ -161,86 +170,92 @@ async fn resolve_host_ips(
     }
 
     let cache_key = format!("{}|{}|{}", cfg.mode, cfg.custom, clean.to_ascii_lowercase());
-    loop {
-        if let Some(hit) = CACHE.read().expect("dns cache lock").get(&cache_key).cloned()
-            && Instant::now() < hit.expires_at
-            && !hit.ips.is_empty()
-        {
-            return Ok(hit.ips);
+    if let Some(ips) = cached_ips(&cache_key) {
+        return Ok(ips);
+    }
+
+    let role: std::result::Result<InFlightGuard, Arc<Notify>> = {
+        let mut map = IN_FLIGHT.lock().expect("dns inflight lock");
+        if let Some(existing) = map.get(&cache_key) {
+            Err(Arc::clone(existing))
+        } else {
+            let notify = Arc::new(Notify::new());
+            map.insert(cache_key.clone(), Arc::clone(&notify));
+            Ok(InFlightGuard {
+                key: cache_key.clone(),
+                notify,
+            })
         }
+    };
 
-        let role: std::result::Result<InFlightGuard, Arc<Notify>> = {
-            let mut map = IN_FLIGHT.lock().expect("dns inflight lock");
-            if let Some(existing) = map.get(&cache_key) {
-                Err(Arc::clone(existing))
+    match role {
+        Ok(_guard) => {
+            let provider_key = format!("{}|{}", cfg.mode, cfg.custom);
+            let provider_degraded = {
+                let guard = DEGRADED_PROVIDER.lock().expect("dns degraded lock");
+                guard
+                    .as_ref()
+                    .is_some_and(|(k, until)| k == &provider_key && Instant::now() < *until)
+            };
+
+            let resolved = if provider_degraded {
+                Err(())
             } else {
-                let notify = Arc::new(Notify::new());
-                map.insert(cache_key.clone(), Arc::clone(&notify));
-                Ok(InFlightGuard {
-                    key: cache_key.clone(),
-                    notify,
-                })
-            }
-        };
-
-        match role {
-            Ok(_guard) => {
-                let provider_key = format!("{}|{}", cfg.mode, cfg.custom);
-                let provider_degraded = {
-                    let guard = DEGRADED_PROVIDER.lock().expect("dns degraded lock");
-                    guard
-                        .as_ref()
-                        .is_some_and(|(k, until)| k == &provider_key && Instant::now() < *until)
-                };
-
-                let resolved = if provider_degraded {
-                    Err(())
-                } else {
-                    let lookup = async {
-                        match cfg.mode.as_str() {
-                            "google" => doh_or_udp("https://dns.google/dns-query", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), clean).await,
-                            "quad9" => doh_or_udp("https://dns.quad9.net/dns-query", IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), clean).await,
-                            "adguard" => doh_or_udp("https://dns.adguard-dns.com/dns-query", IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)), clean).await,
-                            "custom" => resolve_custom(&cfg.custom, clean).await,
-                            _ => doh_or_udp("https://1.1.1.1/dns-query", IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), clean).await,
-                        }
-                    };
-                    tokio::time::timeout(Duration::from_millis(2200), lookup)
-                        .await
-                        .unwrap_or(Err(()))
-                };
-
-                let (ips, ttl) = match resolved {
-                    Ok(list) if !list.is_empty() => (list, CACHE_TTL),
-                    _ => {
-                        if !provider_degraded {
-                            *DEGRADED_PROVIDER.lock().expect("dns degraded lock") =
-                                Some((provider_key, Instant::now() + PROVIDER_BACKOFF_TTL));
-                        }
-                        let sys = system_lookup(clean).await?;
-                        (sys, FALLBACK_CACHE_TTL)
+                let lookup = async {
+                    match cfg.mode.as_str() {
+                        "google" => doh_or_udp("https://dns.google/dns-query", IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), clean).await,
+                        "quad9" => doh_or_udp("https://dns.quad9.net/dns-query", IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), clean).await,
+                        "adguard" => doh_or_udp("https://dns.adguard-dns.com/dns-query", IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)), clean).await,
+                        "custom" => resolve_custom(&cfg.custom, clean).await,
+                        _ => doh_or_udp("https://1.1.1.1/dns-query", IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), clean).await,
                     }
                 };
+                tokio::time::timeout(Duration::from_millis(2200), lookup)
+                    .await
+                    .unwrap_or(Err(()))
+            };
 
-                CACHE.write().expect("dns cache lock").insert(
-                    cache_key,
-                    CachedAddrs {
-                        ips: ips.clone(),
-                        expires_at: Instant::now() + ttl,
-                    },
-                );
+            let (ips, ttl) = match resolved {
+                Ok(list) if !list.is_empty() => (list, CACHE_TTL),
+                _ => {
+                    if !provider_degraded {
+                        *DEGRADED_PROVIDER.lock().expect("dns degraded lock") =
+                            Some((provider_key, Instant::now() + PROVIDER_BACKOFF_TTL));
+                    }
+                    let sys = system_lookup(clean).await?;
+                    (sys, FALLBACK_CACHE_TTL)
+                }
+            };
+
+            CACHE.write().expect("dns cache lock").insert(
+                cache_key,
+                CachedAddrs {
+                    ips: ips.clone(),
+                    expires_at: Instant::now() + ttl,
+                },
+            );
+            Ok(ips)
+        }
+        Err(notify) => {
+            // Register for the wakeup before checking the cache, so a leader that
+            // finishes in between cannot leave this waiter asleep.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(ips) = cached_ips(&cache_key) {
                 return Ok(ips);
             }
-            Err(notify) => {
-                notify.notified().await;
-                if let Some(hit) = CACHE.read().expect("dns cache lock").get(&cache_key).cloned()
-                    && Instant::now() < hit.expires_at
-                    && !hit.ips.is_empty()
-                {
-                    return Ok(hit.ips);
+            let leader_running = IN_FLIGHT
+                .lock()
+                .expect("dns inflight lock")
+                .contains_key(&cache_key);
+            if leader_running {
+                notified.as_mut().await;
+                if let Some(ips) = cached_ips(&cache_key) {
+                    return Ok(ips);
                 }
-                return system_lookup(clean).await;
             }
+            system_lookup(clean).await
         }
     }
 }

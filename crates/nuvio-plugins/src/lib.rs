@@ -3,9 +3,9 @@ pub mod runtime;
 
 pub use dom::DomBridge;
 pub use runtime::{
-    PluginCallArgs, PluginExecOptions, PluginRuntime, PluginStreamResult, TmdbCacheStats,
-    clear_tmdb_cache, prefetch_tmdb_for_plugins, reset_tmdb_cache_stats, resolve_imdb_to_tmdb,
-    tmdb_cache_stats,
+    CancelToken, PluginCallArgs, PluginExecOptions, PluginRuntime, PluginStreamResult,
+    TmdbCacheStats, clear_tmdb_cache, prefetch_tmdb_for_plugins, reset_tmdb_cache_stats,
+    resolve_imdb_to_tmdb, tmdb_cache_stats,
 };
 
 #[derive(Debug, thiserror::Error)]

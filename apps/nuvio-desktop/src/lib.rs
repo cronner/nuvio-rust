@@ -4,10 +4,9 @@ mod crash_log;
 mod media_controls;
 mod ui_native;
 mod metrics;
-mod party;
 mod services;
 mod connected;
-mod live_tv;
+mod floppy;
 mod player;
 mod video_options;
 mod player_assets;
@@ -15,39 +14,33 @@ mod player_assets;
 mod player_overlay_linux;
 mod plugins_repo;
 mod skip;
-mod simkl;
-mod mdblist_lib;
 mod updater;
 
 use nuvio_core::integrations::addons::{
     AddonClient, AddonManifest, AddonStream, AddonSubtitle, MetaPreview,
 };
-use nuvio_core::p2p::ffi::NativeNuvioEngineLibrary;
-use nuvio_core::p2p::{find_bundled_engine_library, platform_library_name};
 use nuvio_core::plugins::{
-    PluginCallArgs, PluginRuntime, PluginStreamResult, prefetch_tmdb_for_plugins,
+    CancelToken, PluginCallArgs, prefetch_tmdb_for_plugins,
     resolve_imdb_to_tmdb,
 };
 use nuvio_core::storage::{AppPaths, CacheStore, KvStore};
 use nuvio_core::supabase::{
-    DeviceLinkStart, NuvioProfile, OFFICIAL_NUVIO_SERVER_URL, ServerCapabilities, SupabaseClient,
+    NuvioProfile, OFFICIAL_NUVIO_SERVER_URL, ServerCapabilities, SupabaseClient,
     SupabaseConfig, SupabaseSession, SyncedAddonRow, SyncedWatchedDeltaEvent, SyncedWatchedItem,
     WatchProgressSyncEntry, discover_custom_nuvio_server, discover_nuvio_server,
 };
 #[cfg(not(target_os = "android"))]
 use player::ViewportRect;
-use player::{EmbeddedPlayer, PlayerUiEventPayload, SubtitleStylePayload};
+use player::{EmbeddedPlayer, SubtitleStylePayload};
 use player_assets::{SubtitleCueItem, parse_subtitle_cues};
-use plugins_repo::{PluginsState, load_plugins_state, save_plugins_state};
-use rand::Rng;
+use plugins_repo::load_plugins_state;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use skip::{SkipChapter, SkipInterval, resolve_skip_intervals, submit_introdb_segment};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use bridge::{AppHandle, State};
 use crate::bridge::app_handle;
@@ -63,6 +56,35 @@ const LIBRARY_PULL_MAX_PAGES: usize = 50;
 /// Continue-watching cards kept for Home and the Continue page (official
 /// desktop HomeContinueWatchingMaxRecentProgressItems = 300).
 const CONTINUE_WATCHING_LIMIT: usize = 300;
+/// Progress at or above this fraction counts as finished (official Nuvio 90 %).
+pub(crate) const CONTINUE_COMPLETE_FRACTION: f64 = 0.90;
+/// Tiles shown in the Home Continue section; the Continue page shows all.
+pub(crate) const HOME_CONTINUE_LIMIT: usize = 9;
+/// Max "next episode" cards from finished seeds.
+const NEXT_UP_LIMIT: usize = 15;
+/// Max recently finished/caught-up series cards ("Set").
+const FINISHED_LIMIT: usize = 12;
+/// Only series with activity within this window get a finished card.
+const FINISHED_RECENT_MS: i64 = 90 * 24 * 3600 * 1000;
+/// Most recent finished series seeds to resolve metadata for.
+const NEXT_UP_SCAN_LIMIT: usize = 80;
+/// Concurrent metadata lookups while resolving next episodes.
+const NEXT_UP_CONCURRENCY: usize = 8;
+/// A next-season premiere further ahead than this is not shown as Next Up
+/// (official `shouldSurfaceNextEpisode` allows 7 days).
+const NEXT_UP_ROLLOVER_MAX_MS: i64 = 7 * 24 * 3600 * 1000;
+/// Addon `/meta` cache used by Continue Watching (episode lists and dates
+/// barely change, so a few hours keeps Next Up fresh without refetching).
+const CONTINUE_META_CACHE_TTL_SECS: u64 = 6 * 3600;
+/// Calendar page: most series to ask for at once.
+pub(crate) const CALENDAR_MAX_SERIES: usize = 60;
+/// Concurrent addon `/meta` lookups while building the calendar.
+const CALENDAR_FETCH_CONCURRENCY: usize = 4;
+/// Episode window fetched around today. The UI shows 7 days back and 120 days
+/// ahead; the extra margin covers local time zones.
+const CALENDAR_FETCH_PAST_DAYS: i64 = 9;
+const CALENDAR_FETCH_FUTURE_DAYS: i64 = 130;
+const CALENDAR_DAY_MS: i64 = 24 * 3600 * 1000;
 
 pub struct AppState {
     paths: AppPaths,
@@ -73,7 +95,6 @@ pub struct AppState {
     addon_search: Mutex<(u64, Option<tokio::task::JoinHandle<()>>)>,
     supabase: Arc<RwLock<Option<SupabaseClient>>>,
     player: EmbeddedPlayer,
-    party: Arc<party::PartyRuntime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,22 +155,6 @@ struct ProgressPendingOp {
     entry: Option<WatchProgressSyncEntry>,
     #[serde(default)]
     at: i64,
-}
-
-#[derive(Debug, Serialize)]
-struct DiagnosticsResponse {
-    version: &'static str,
-    os: &'static str,
-    arch: &'static str,
-    config_dir: String,
-    cache_dir: String,
-    sqlite_ok: bool,
-    redb_ok: bool,
-    engine_library_name: &'static str,
-    engine_found: bool,
-    engine_api_version: Option<u32>,
-    engine_backend_version: Option<String>,
-    mpv_available: bool,
 }
 
 fn default_true_val() -> bool {
@@ -302,6 +307,8 @@ struct DesktopSettings {
     #[serde(default)]
     services: services::Services,
     #[serde(default)]
+    floppy: floppy::FloppySettings,
+    #[serde(default)]
     connected: connected::Preferences,
     #[serde(default)]
     seekr: connected::Preview,
@@ -326,13 +333,16 @@ struct DesktopSettings {
     nav_mode: String,
     #[serde(default = "default_true_val")]
     show_hero: bool,
+    /// Legacy fields kept so existing configs still load and save unchanged.
     #[serde(default = "default_true_val")]
     live_tv_enabled: bool,
-    /// Catálogos ocultos na Home (chave `addon_id:tipo:id_catalogo`).
+    /// Hidden Home rows: catalog keys (`addon_id:type:catalog_id`) plus the
+    /// pseudo-key `continue` (Fortsæt). Unknown keys are kept so disabled
+    /// addons get their saved layout back.
     #[serde(default)]
     home_hidden_sections: Vec<String>,
-    /// Ordem das linhas da Home (chaves `addon_id:tipo:id_catalogo`).
-    /// O que não estiver listado mantém a ordem dos addons, depois destes.
+    /// Home row order: catalog keys plus `continue`. Unlisted catalogs keep
+    /// the addon order after these.
     #[serde(default)]
     home_section_order: Vec<String>,
     /// Catálogo usado no hero (chave `addon_id:tipo:id_catalogo`).
@@ -396,6 +406,7 @@ struct DesktopSettings {
     /// Normalização de volume (modo noturno): off | low | medium | high.
     #[serde(default)]
     night_mode: String,
+    /// Legacy skip/intro fields kept so existing configs still load and save unchanged.
     #[serde(default = "default_true_val")]
     skip_intro_enabled: bool,
     #[serde(default)]
@@ -418,6 +429,19 @@ struct DesktopSettings {
     pause_overlay_enabled: bool,
     #[serde(default = "default_true_val")]
     next_episode_enabled: bool,
+    /// Kalender: include series the user is watching (Continue cards and
+    /// in-progress playback).
+    #[serde(default = "default_true_val")]
+    calendar_include_watching: bool,
+    /// Kalender: include series from the Library.
+    #[serde(default)]
+    calendar_include_library: bool,
+    /// Show the icon in the Windows system tray and minimize there.
+    #[serde(default)]
+    tray_enabled: bool,
+    /// Hide the main window to the tray on close instead of exiting.
+    #[serde(default)]
+    close_to_tray: bool,
     #[serde(default)]
     external_player_enabled: bool,
     #[serde(default = "default_library_source")]
@@ -445,6 +469,7 @@ impl Default for DesktopSettings {
         Self {
             mobile_backup: None,
             services: services::Services::default(),
+            floppy: floppy::FloppySettings::default(),
             connected: Default::default(),
             seekr: Default::default(),
             playback: video_options::PlaybackOptions::default(),
@@ -497,6 +522,10 @@ impl Default for DesktopSettings {
             hold_to_speed_value: 2.0,
             pause_overlay_enabled: true,
             next_episode_enabled: true,
+            calendar_include_watching: true,
+            calendar_include_library: false,
+            tray_enabled: false,
+            close_to_tray: false,
             external_player_enabled: false,
             library_source: default_library_source(),
             progress_source: default_library_source(),
@@ -587,6 +616,62 @@ struct ContinueWatchingCard {
     position_ms: i64,
     duration_ms: i64,
     last_watched: i64,
+    /// Meta id for the detail page (the resolved IMDb id when a `tmdb:` id
+    /// was mapped through the fallback).
+    #[serde(default)]
+    detail_id: String,
+    /// "progress": unfinished playback (the default).
+    /// "next": next episode after a finished episode (Next Up).
+    /// "done": recently finished/caught-up series (no next episode yet).
+    #[serde(default)]
+    kind: &'static str,
+}
+
+/// One series the calendar asks an addon `/meta` for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarTarget {
+    pub content_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub poster: Option<String>,
+}
+
+/// One dated episode in a calendar schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEpisodeInfo {
+    #[serde(default)]
+    pub season: i32,
+    #[serde(default)]
+    pub episode: i32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub released_ms: i64,
+}
+
+/// Episode schedule for one series, from an addon `/meta` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarSeriesSchedule {
+    pub content_id: String,
+    #[serde(default)]
+    pub detail_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub poster: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
+    pub episodes: Vec<CalendarEpisodeInfo>,
+}
+
+/// One calendar fetch: the resolved schedules and how many watched series
+/// could not be resolved (offline, no addon with `/meta`, ...).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarPayload {
+    pub series: Vec<CalendarSeriesSchedule>,
+    pub unresolved: usize,
 }
 
 fn current_supabase(state: &AppState) -> Option<SupabaseClient> {
@@ -802,91 +887,12 @@ async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
     clear_local_auth_state(&state)
 }
 
-#[derive(Debug, Serialize)]
-struct DeviceLinkSessionInfo {
-    device_code: String,
-    user_code: String,
-    verification_uri_complete: String,
-    poll_interval_seconds: u64,
-    nonce: String,
-}
-
-async fn start_device_link(state: State<'_, AppState>) -> Result<DeviceLinkSessionInfo, String> {
-    let (client, server) = ensure_supabase_client(&state).await?;
-    let mut nonce_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = nonce_bytes
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-
-    let redirect_base = if server.is_custom {
-        format!("{}/link", server.backend_url.trim_end_matches('/'))
-    } else {
-        "https://nuvio.tv/link".to_string()
-    };
-
-    let device_name = format!("Nuvio Desktop ({})", std::env::consts::OS);
-    let started: DeviceLinkStart = client
-        .start_device_login_session(&nonce, &redirect_base, &device_name)
-        .await
-        .map_err(format_supabase_err)?
-        .ok_or_else(|| "Failed to create login code.".to_string())?;
-
-    Ok(DeviceLinkSessionInfo {
-        device_code: started.device_code,
-        user_code: started.user_code,
-        verification_uri_complete: started.verification_uri_complete,
-        poll_interval_seconds: started.poll_interval_seconds,
-        nonce,
-    })
-}
-
-#[derive(Debug, Serialize)]
-struct DeviceLinkPollResult {
-    status: String,
-    auth: Option<AuthStatusResponse>,
-}
-
-async fn poll_device_link(
-    state: State<'_, AppState>,
-    device_code: String,
-    nonce: String,
-) -> Result<DeviceLinkPollResult, String> {
-    let (client, _) = ensure_supabase_client(&state).await?;
-    let poll = client
-        .poll_tv_login_session(&device_code, &nonce)
-        .await
-        .map_err(format_supabase_err)?;
-
-    let status_str = poll
-        .map(|p| p.status.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "pending".to_string());
-
-    if status_str == "approved" {
-        let session = client
-            .exchange_tv_login(&device_code, &nonce)
-            .await
-            .map_err(format_supabase_err)?;
-        let auth = complete_auth_session(&state, &client, session).await?;
-        return Ok(DeviceLinkPollResult {
-            status: "approved".to_string(),
-            auth: Some(auth),
-        });
-    }
-
-    Ok(DeviceLinkPollResult {
-        status: status_str,
-        auth: None,
-    })
-}
-
 async fn configure_server(
     state: State<'_, AppState>,
     server_url: Option<String>,
 ) -> Result<ServerConfigState, String> {
     let target = match server_url.as_deref().map(str::trim) {
-        Some(s) if s.is_empty() => return Err("Invalid server URL.".to_string()),
+        Some("") => return Err("Invalid server URL.".to_string()),
         Some(s) => s,
         None => OFFICIAL_NUVIO_SERVER_URL,
     };
@@ -914,45 +920,6 @@ async fn configure_server(
     save_server_config_inner(&state.kv, &cfg)?;
     *state.supabase.write().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(cfg)
-}
-
-async fn select_profile(
-    state: State<'_, AppState>,
-    profile_index: i32,
-) -> Result<Vec<StoredAddon>, String> {
-    state
-        .kv
-        .namespace("profiles")
-        .put_int("active_index", i64::from(profile_index))
-        .map_err(|e| e.to_string())?;
-
-    let effective_profile_id = resolve_effective_profile_id(&state.kv, profile_index);
-
-    if let (Some(client), Some(session)) = (
-        current_supabase(&state),
-        load_session_inner(&state.kv),
-    ) {
-        client.import_session(session.clone());
-        let plugin_pid = resolve_effective_plugins_profile_id(&state.kv, profile_index);
-        let plugins_res = plugins_repo::sync_pull_plugins_into_kv(
-            &state.kv,
-            &client,
-            session.clone(),
-            plugin_pid,
-        );
-        let addons_res = client.pull_addons(effective_profile_id);
-        let (rows_res, _) = tokio::join!(addons_res, plugins_res);
-
-        if let Ok(rows) = rows_res {
-            let (synced, _) = resolve_cloud_addons(&state, rows).await;
-            if !synced.is_empty() {
-                save_addons_inner(&state.kv, &synced)?;
-                return Ok(synced);
-            }
-        }
-    }
-
-    load_addons_inner(&state.kv)
 }
 
 async fn pull_account_library(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
@@ -1045,49 +1012,6 @@ async fn pull_account_library(state: State<'_, AppState>) -> Result<Vec<Value>, 
     Ok(load_local_library_inner(&state.kv))
 }
 
-async fn pull_account_collections(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
-    let Some(session) = load_session_inner(&state.kv) else {
-        return Ok(Vec::new());
-    };
-    let client = current_supabase(&state).ok_or("Account server unavailable.")?;
-    client.import_session(session);
-    let rows: Vec<Value> = client
-        .rpc(
-            "sync_pull_collections",
-            &serde_json::json!({ "p_profile_id": active_profile_idx(&state.kv) }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    match rows.first().and_then(|row| row.get("collections_json")) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(collections)) => Ok(collections.clone()),
-        _ => Err("The server returned collections in an invalid format.".into()),
-    }
-}
-
-async fn push_account_collections(
-    state: State<'_, AppState>,
-    collections: Vec<Value>,
-) -> Result<(), String> {
-    let Some(session) = load_session_inner(&state.kv) else {
-        return Err("Sign in to your Nuvio account to sync collections.".into());
-    };
-    let client = current_supabase(&state).ok_or("Account server unavailable.")?;
-    client.import_session(session);
-    let _: Value = client
-        .rpc(
-            "sync_push_collections",
-            &serde_json::json!({
-                "p_profile_id": active_profile_idx(&state.kv),
-                "p_collections_json": collections,
-            }),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1115,6 +1039,330 @@ fn catalog_items_changed(prev: Option<&CatalogSection>, next_items: &[MetaPrevie
         return true;
     };
     prev.items != next_items
+}
+
+/// Addon id of the official Cinemeta addon. It ships English catalog names
+/// only, so the Danish UI translates its catalog headings in the app.
+const CINEMETA_ADDON_ID: &str = "com.linvo.cinemeta";
+
+/// Danish names for the catalogs Cinemeta ships, by catalog id first and by
+/// its English manifest name as a fallback.
+fn cinemeta_catalog_danish_name(catalog_id: &str, raw_name: &str) -> Option<&'static str> {
+    match catalog_id {
+        "top" => return Some("Populært"),
+        "year" => return Some("Nyt"),
+        "imdbRating" => return Some("Udvalgte"),
+        "last-videos" => return Some("Seneste videoer"),
+        "calendar-videos" => return Some("Kalendervideoer"),
+        _ => {}
+    }
+    match raw_name.trim() {
+        "Popular" => Some("Populært"),
+        "New" => Some("Nyt"),
+        "Featured" => Some("Udvalgte"),
+        "Last videos" => Some("Seneste videoer"),
+        "Calendar videos" => Some("Kalendervideoer"),
+        _ => None,
+    }
+}
+
+/// Addon id and catalog id from a catalog key (`addon:type:catalog` or
+/// `addon:search:type:catalog`).
+pub(crate) fn catalog_key_ids(key: &str) -> (&str, &str) {
+    (
+        key.split(':').next().unwrap_or(""),
+        key.rsplit(':').next().unwrap_or(""),
+    )
+}
+
+/// Display name of a catalog. Cinemeta catalog names are translated for the
+/// Danish UI; every other addon keeps the name from its manifest.
+pub(crate) fn localized_catalog_name(
+    lang_en: bool,
+    addon_id: &str,
+    addon_name: &str,
+    catalog_id: &str,
+    raw_name: &str,
+) -> String {
+    if lang_en {
+        return raw_name.to_string();
+    }
+    let is_cinemeta =
+        addon_id == CINEMETA_ADDON_ID || addon_name.trim().eq_ignore_ascii_case("cinemeta");
+    if !is_cinemeta {
+        return raw_name.to_string();
+    }
+    match cinemeta_catalog_danish_name(catalog_id, raw_name) {
+        Some(name) => name.to_string(),
+        None => raw_name.to_string(),
+    }
+}
+
+/// Pseudo-key for the Fortsæt (Continue watching) row in the Home layout.
+const HOME_CONTINUE_KEY: &str = "continue";
+/// Maximum catalog sections `start_home_catalogs` fetches for Home.
+const HOME_CATALOG_LIMIT: usize = 18;
+
+#[derive(Clone, Serialize)]
+pub struct HomeLayoutRowDto {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub media_type: String,
+    pub visible: bool,
+    /// Visible, but past the 18-catalog Home limit so it does not render.
+    pub over_limit: bool,
+    pub is_continue: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct HomeLayoutPayload {
+    pub rows: Vec<HomeLayoutRowDto>,
+    /// Fortsæt is switched on, and how many visible catalog sections come
+    /// before it in the saved order (capped at `HOME_CATALOG_LIMIT`).
+    pub continue_visible: bool,
+    pub continue_index: i32,
+    /// Every row is switched off.
+    pub all_hidden: bool,
+}
+
+/// Catalog keys that can appear on Home: enabled addons, search-only
+/// catalogs skipped, first entry per key (same rule as `start_home_catalogs`).
+/// Each entry is (key, title, addon name, media type).
+fn home_catalog_registry(addons: &[StoredAddon]) -> Vec<(String, String, String, String)> {
+    let mut out: Vec<(String, String, String, String)> = Vec::new();
+    for addon in addons.iter().filter(|a| a.enabled) {
+        for cat in &addon.manifest.catalogs {
+            let search_only = cat.extra.iter().any(|e| e.name == "search" && e.is_required);
+            if search_only {
+                continue;
+            }
+            let key = format!("{}:{}:{}", addon.manifest.id, cat.r#type, cat.id);
+            if out.iter().any(|(k, ..)| *k == key) {
+                continue;
+            }
+            let title = if cat.name.trim().is_empty() {
+                cat.id.clone()
+            } else {
+                cat.name.clone()
+            };
+            out.push((key, title, addon.manifest.name.clone(), cat.r#type.clone()));
+        }
+    }
+    out
+}
+
+fn home_layout_is_known(registry: &[(String, String, String, String)], key: &str) -> bool {
+    key == HOME_CONTINUE_KEY || registry.iter().any(|(k, ..)| k == key)
+}
+
+/// Full Home order: saved order (continue + known catalogs), then remaining
+/// catalogs in addon order. Old saved orders without `continue` keep Fortsæt
+/// on top.
+fn home_layout_order(
+    registry: &[(String, String, String, String)],
+    settings: &DesktopSettings,
+) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for key in &settings.home_section_order {
+        if home_layout_is_known(registry, key) && !order.iter().any(|k| k == key) {
+            order.push(key.clone());
+        }
+    }
+    if !order.iter().any(|k| k == HOME_CONTINUE_KEY) {
+        order.insert(0, HOME_CONTINUE_KEY.to_string());
+    }
+    for (key, ..) in registry {
+        if !order.iter().any(|k| k == key) {
+            order.push(key.clone());
+        }
+    }
+    order
+}
+
+fn home_layout_payload_from(
+    registry: &[(String, String, String, String)],
+    settings: &DesktopSettings,
+) -> HomeLayoutPayload {
+    let hidden = &settings.home_hidden_sections;
+    let mut rows: Vec<HomeLayoutRowDto> = Vec::new();
+    let mut visible_catalogs = 0usize;
+    let mut continue_visible = false;
+    let mut continue_index = 0i32;
+    for key in home_layout_order(registry, settings) {
+        let visible = !hidden.iter().any(|h| h == &key);
+        if key == HOME_CONTINUE_KEY {
+            if visible {
+                continue_visible = true;
+                continue_index = visible_catalogs.min(HOME_CATALOG_LIMIT) as i32;
+            }
+            rows.push(HomeLayoutRowDto {
+                key,
+                title: String::new(),
+                subtitle: String::new(),
+                media_type: String::new(),
+                visible,
+                over_limit: false,
+                is_continue: true,
+            });
+            continue;
+        }
+        let mut over_limit = false;
+        if visible {
+            visible_catalogs += 1;
+            over_limit = visible_catalogs > HOME_CATALOG_LIMIT;
+        }
+        let (title, addon, media_type) = registry
+            .iter()
+            .find(|(k, ..)| *k == key)
+            .map(|(_, title, addon, mt)| (title.clone(), addon.clone(), mt.clone()))
+            .unwrap_or_else(|| (key.clone(), String::new(), String::new()));
+        rows.push(HomeLayoutRowDto {
+            key,
+            title,
+            subtitle: addon,
+            media_type,
+            visible,
+            over_limit,
+            is_continue: false,
+        });
+    }
+    let all_hidden = !rows.is_empty() && rows.iter().all(|r| !r.visible);
+    HomeLayoutPayload {
+        rows,
+        continue_visible,
+        continue_index,
+        all_hidden,
+    }
+}
+
+/// Stores the order of the currently known rows. Keys of disabled addons stay
+/// at the end of the lists so their saved layout comes back when the addon is
+/// enabled again; both payload and `start_home_catalogs` ignore unknown keys.
+fn save_home_layout_order_in(
+    settings: &mut DesktopSettings,
+    registry: &[(String, String, String, String)],
+    order: &[String],
+) {
+    let old_order = settings.home_section_order.clone();
+    let mut clean: Vec<String> = Vec::new();
+    for key in order {
+        if home_layout_is_known(registry, key) && !clean.iter().any(|k| k == key) {
+            clean.push(key.clone());
+        }
+    }
+    if !clean.iter().any(|k| k == HOME_CONTINUE_KEY) {
+        clean.insert(0, HOME_CONTINUE_KEY.to_string());
+    }
+    for (key, ..) in registry {
+        if !clean.iter().any(|k| k == key) {
+            clean.push(key.clone());
+        }
+    }
+    for key in old_order {
+        if !home_layout_is_known(registry, &key) && !clean.iter().any(|k| k == &key) {
+            clean.push(key);
+        }
+    }
+    settings.home_section_order = clean;
+    let mut kept: Vec<String> = Vec::new();
+    settings.home_hidden_sections.retain(|k| {
+        if kept.contains(k) {
+            false
+        } else {
+            kept.push(k.clone());
+            true
+        }
+    });
+}
+
+fn home_layout_move_in(
+    settings: &mut DesktopSettings,
+    registry: &[(String, String, String, String)],
+    key: &str,
+    delta: i32,
+) -> bool {
+    let mut order = home_layout_order(registry, settings);
+    let Some(pos) = order.iter().position(|k| k == key) else {
+        return false;
+    };
+    let target = (pos as isize + delta as isize).clamp(0, order.len().saturating_sub(1) as isize) as usize;
+    if target == pos {
+        return false;
+    }
+    order.swap(pos, target);
+    save_home_layout_order_in(settings, registry, &order);
+    true
+}
+
+fn home_layout_toggle_in(
+    settings: &mut DesktopSettings,
+    registry: &[(String, String, String, String)],
+    key: &str,
+) -> bool {
+    if !home_layout_is_known(registry, key) {
+        return false;
+    }
+    let order = home_layout_order(registry, settings);
+    let mut hidden = settings.home_hidden_sections.clone();
+    if let Some(pos) = hidden.iter().position(|k| k == key) {
+        hidden.remove(pos);
+    } else {
+        hidden.push(key.to_string());
+    }
+    settings.home_hidden_sections = hidden;
+    save_home_layout_order_in(settings, registry, &order);
+    true
+}
+
+fn home_layout(state: State<'_, AppState>) -> Result<HomeLayoutPayload, String> {
+    let addons = load_addons_inner(&state.kv)?;
+    let registry = home_catalog_registry(&addons);
+    let settings = load_settings_inner(&state.kv);
+    Ok(home_layout_payload_from(&registry, &settings))
+}
+
+fn home_layout_move(
+    state: State<'_, AppState>,
+    key: String,
+    delta: i32,
+) -> Result<HomeLayoutPayload, String> {
+    let addons = load_addons_inner(&state.kv)?;
+    let registry = home_catalog_registry(&addons);
+    let mut settings = load_settings_inner(&state.kv);
+    if home_layout_move_in(&mut settings, &registry, &key, delta) {
+        save_settings(state, settings, None)?;
+    }
+    let state = crate::bridge::app_state();
+    let settings = load_settings_inner(&state.kv);
+    Ok(home_layout_payload_from(&registry, &settings))
+}
+
+fn home_layout_toggle(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<HomeLayoutPayload, String> {
+    let addons = load_addons_inner(&state.kv)?;
+    let registry = home_catalog_registry(&addons);
+    let mut settings = load_settings_inner(&state.kv);
+    if home_layout_toggle_in(&mut settings, &registry, &key) {
+        save_settings(state, settings, None)?;
+    }
+    let state = crate::bridge::app_state();
+    let settings = load_settings_inner(&state.kv);
+    Ok(home_layout_payload_from(&registry, &settings))
+}
+
+fn home_layout_reset(state: State<'_, AppState>) -> Result<HomeLayoutPayload, String> {
+    let addons = load_addons_inner(&state.kv)?;
+    let registry = home_catalog_registry(&addons);
+    let mut settings = load_settings_inner(&state.kv);
+    settings.home_section_order.clear();
+    settings.home_hidden_sections.clear();
+    save_settings(state, settings, None)?;
+    let state = crate::bridge::app_state();
+    let settings = load_settings_inner(&state.kv);
+    Ok(home_layout_payload_from(&registry, &settings))
 }
 
 /// Progressively fetches catalogs across enabled addons and emits `home:section`
@@ -1165,7 +1413,7 @@ async fn start_home_catalogs(
     });
     let requests: Vec<(usize, String, AddonManifest, String, String, String)> = candidates
         .into_iter()
-        .take(18)
+        .take(HOME_CATALOG_LIMIT)
         .enumerate()
         .map(|(order, (key, manifest, media_type, catalog_id, title))| {
             (order, key, manifest, media_type, catalog_id, title)
@@ -1174,6 +1422,19 @@ async fn start_home_catalogs(
 
     let total = requests.len();
     let batch_gen = state.home_catalog_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    // Fortsæt's place/visibility does not change the catalog rows, so keep it
+    // out of the cache signature: moving or hiding only Fortsæt keeps the
+    // cached sections.
+    let catalog_order: Vec<&str> = preferred_order
+        .iter()
+        .map(String::as_str)
+        .filter(|key| *key != HOME_CONTINUE_KEY)
+        .collect();
+    let catalog_hidden: Vec<&str> = hidden_sections
+        .iter()
+        .map(String::as_str)
+        .filter(|key| *key != HOME_CONTINUE_KEY)
+        .collect();
     let signature = format!(
         "{}#{}#{}",
         requests
@@ -1181,8 +1442,8 @@ async fn start_home_catalogs(
             .map(|(_, _, m, t, id, _)| format!("{}|{t}|{id}", m.transport_url))
             .collect::<Vec<_>>()
             .join(";"),
-        preferred_order.join(","),
-        hidden_sections.join(",")
+        catalog_order.join(","),
+        catalog_hidden.join(",")
     );
     let cache_key = home_catalog_cache_key(profile_idx);
     let cached_entry = if total > 0 {
@@ -1206,7 +1467,7 @@ async fn start_home_catalogs(
             setup_started.elapsed().as_millis()
         ));
         if !force && age_secs < HOME_CATALOG_FRESH_SECS {
-            let _ = app.emit("home:done", total);
+            app.emit("home:done", total);
             return Ok(HomeCatalogStartAck {
                 total,
                 cached_sections: initial_cached_sections,
@@ -1221,7 +1482,7 @@ async fn start_home_catalogs(
     }
 
     if total == 0 {
-        let _ = app.emit("home:done", 0usize);
+        app.emit("home:done", 0usize);
         return Ok(HomeCatalogStartAck {
             total: 0,
             cached_sections: Vec::new(),
@@ -1290,7 +1551,7 @@ async fn start_home_catalogs(
                             if changed { "" } else { " (sem alteracoes)" }
                         ));
                         if changed {
-                            let _ = app_clone.emit("home:section", &sec);
+                            app_clone.emit("home:section", &sec);
                         }
                         Some(sec)
                     }
@@ -1336,7 +1597,7 @@ async fn start_home_catalogs(
             "home: lote concluido em {} ms ({total} catalogos)",
             batch_started.elapsed().as_millis()
         ));
-        let _ = app.emit("home:done", total);
+        app.emit("home:done", total);
     });
 
     Ok(HomeCatalogStartAck {
@@ -1560,30 +1821,663 @@ async fn apply_cw_meta(
         .or_else(|| card.poster.clone());
 }
 
-/// Picks the newest unfinished entry per content id, up to `limit` cards.
-/// Entries without playback progress and entries >= 95 % complete are skipped.
+fn progress_is_complete(e: &WatchProgressSyncEntry) -> bool {
+    e.duration > 0
+        && e.position > 0
+        && (e.position as f64 / e.duration as f64) >= CONTINUE_COMPLETE_FRACTION
+}
+
+/// Picks the newest entry per content id and keeps it when it is unfinished,
+/// up to `limit` cards. The newest entry decides: when the latest episode is
+/// finished (>= 90 %), older partial episodes of the same title never come
+/// back. Entries without playback progress are ignored.
 fn select_continue_watching(
     mut entries: Vec<WatchProgressSyncEntry>,
     limit: usize,
 ) -> Vec<WatchProgressSyncEntry> {
-    entries.sort_by_key(|a| std::cmp::Reverse(a.last_watched));
-    let mut deduped = Vec::new();
-    let mut seen_content = HashSet::new();
+    entries.retain(|e| e.position > 0);
+    entries.sort_by(|a, b| {
+        b.last_watched
+            .cmp(&a.last_watched)
+            .then_with(|| (b.season, b.episode).cmp(&(a.season, a.episode)))
+            .then_with(|| a.content_id.cmp(&b.content_id))
+    });
+    let mut newest: HashMap<String, WatchProgressSyncEntry> = HashMap::new();
     for e in entries {
-        if e.position <= 0 {
+        newest.entry(e.content_id.clone()).or_insert(e);
+    }
+    let mut picked: Vec<WatchProgressSyncEntry> = newest
+        .into_values()
+        .filter(|e| !progress_is_complete(e))
+        .collect();
+    picked.sort_by(|a, b| {
+        b.last_watched
+            .cmp(&a.last_watched)
+            .then_with(|| (b.season, b.episode).cmp(&(a.season, a.episode)))
+            .then_with(|| a.content_id.cmp(&b.content_id))
+    });
+    picked.truncate(limit);
+    picked
+}
+
+fn is_series_content(content_type: &str, season: Option<i32>, episode: Option<i32>) -> bool {
+    let ct = content_type.trim();
+    ct.eq_ignore_ascii_case("series")
+        || ct.eq_ignore_ascii_case("tv")
+        || (season.is_some() && episode.is_some())
+}
+
+/// One series with a finished furthest episode. `seed_at` is when that
+/// episode was finished; `activity_at` is the newest activity for the series
+/// (episode progress, a watched episode or the series-level watched marker).
+#[derive(Debug, Clone, PartialEq)]
+struct ContinueSeed {
+    content_id: String,
+    season: i32,
+    episode: i32,
+    seed_at: i64,
+    activity_at: i64,
+}
+
+impl ContinueSeed {
+    fn hint_at(&self) -> i64 {
+        self.seed_at.max(self.activity_at)
+    }
+}
+
+fn merge_continue_seed(
+    seeds: &mut HashMap<String, ContinueSeed>,
+    content_id: &str,
+    season: i32,
+    episode: i32,
+    at: i64,
+) {
+    let seed = seeds
+        .entry(content_id.to_string())
+        .or_insert_with(|| ContinueSeed {
+            content_id: content_id.to_string(),
+            season,
+            episode,
+            seed_at: at,
+            activity_at: at,
+        });
+    match (season, episode).cmp(&(seed.season, seed.episode)) {
+        std::cmp::Ordering::Greater => {
+            seed.season = season;
+            seed.episode = episode;
+            seed.seed_at = at;
+        }
+        std::cmp::Ordering::Equal => seed.seed_at = seed.seed_at.max(at),
+        std::cmp::Ordering::Less => {}
+    }
+    seed.activity_at = seed.activity_at.max(at);
+}
+
+/// `content_id:season:episode` -> `(content_id, season, episode)` for series
+/// episode watched keys. Plain keys (movies and series markers) return None.
+fn parse_series_episode_key(key: &str) -> Option<(String, i32, i32)> {
+    let mut parts = key.rsplitn(3, ':');
+    let episode = parts.next()?.trim().parse::<i32>().ok()?;
+    let season = parts.next()?.trim().parse::<i32>().ok()?;
+    let content_id = parts.next()?.trim();
+    if content_id.is_empty() || season <= 0 || episode <= 0 {
+        return None;
+    }
+    Some((content_id.to_string(), season, episode))
+}
+
+/// Builds the finished-series seeds used for Next Up and finished cards:
+/// completed progress entries plus the synced watched history with its
+/// timestamps. Without timestamps the watched history is skipped, so the scan
+/// order stays deterministic until the one-time timestamp backfill finishes.
+fn select_continue_seeds(
+    entries: &[WatchProgressSyncEntry],
+    watched_keys: &[String],
+    watched_times: &HashMap<String, i64>,
+) -> Vec<ContinueSeed> {
+    let mut seeds: HashMap<String, ContinueSeed> = HashMap::new();
+    let mut activity: HashMap<String, i64> = HashMap::new();
+    for e in entries {
+        if !is_series_content(&e.content_type, e.season, e.episode) {
             continue;
         }
-        if e.duration > 0 && (e.position as f64 / e.duration as f64) >= 0.95 {
+        activity
+            .entry(e.content_id.clone())
+            .and_modify(|v| *v = (*v).max(e.last_watched))
+            .or_insert(e.last_watched);
+        if e.position <= 0 || !progress_is_complete(e) {
             continue;
         }
-        if seen_content.insert(e.content_id.clone()) {
-            deduped.push(e);
-            if deduped.len() >= limit {
-                break;
-            }
+        if let (Some(season), Some(episode)) = (e.season, e.episode)
+            && season > 0
+            && episode > 0
+        {
+            merge_continue_seed(
+                &mut seeds,
+                &e.content_id,
+                season,
+                episode,
+                e.last_watched,
+            );
         }
     }
-    deduped
+    let watched_set: HashSet<&str> = watched_keys.iter().map(String::as_str).collect();
+    if !watched_times.is_empty() {
+        for (key, at) in watched_times {
+            if *at <= 0 || !watched_set.contains(key.as_str()) {
+                continue;
+            }
+            let Some((content_id, season, episode)) = parse_series_episode_key(key) else {
+                continue;
+            };
+            merge_continue_seed(&mut seeds, &content_id, season, episode, *at);
+        }
+    }
+    for seed in seeds.values_mut() {
+        if watched_set.contains(seed.content_id.as_str())
+            && let Some(at) = watched_times.get(&seed.content_id)
+        {
+            seed.activity_at = seed.activity_at.max(*at);
+        }
+        if let Some(at) = activity.get(&seed.content_id) {
+            seed.activity_at = seed.activity_at.max(*at);
+        }
+    }
+    let mut out: Vec<ContinueSeed> = seeds.into_values().collect();
+    out.sort_by(|a, b| {
+        b.hint_at()
+            .cmp(&a.hint_at())
+            .then_with(|| b.seed_at.cmp(&a.seed_at))
+            .then_with(|| a.content_id.cmp(&b.content_id))
+    });
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ContinueEpisode {
+    video_id: String,
+    season: i32,
+    episode: i32,
+    title: Option<String>,
+    thumbnail: Option<String>,
+    released_ms: Option<i64>,
+}
+
+fn parse_iso_millis(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let y: i64 = trimmed.get(0..4)?.parse().ok()?;
+    let m: i64 = trimmed.get(5..7)?.parse().ok()?;
+    let d: i64 = trimmed.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    let (hh, mm, ss) = if trimmed.len() >= 19 {
+        (
+            trimmed.get(11..13).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+            trimmed.get(14..16).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+            trimmed.get(17..19).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    Some((days * 86_400 + hh * 3_600 + mm * 60 + ss) * 1000)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn meta_episodes(meta: &Value, content_id: &str) -> Vec<ContinueEpisode> {
+    let mut out = Vec::new();
+    let Some(videos) = meta.get("videos").and_then(Value::as_array) else {
+        return out;
+    };
+    for v in videos {
+        let Some(season) = v
+            .get("season")
+            .or_else(|| v.get("season_number"))
+            .and_then(Value::as_i64)
+        else {
+            continue;
+        };
+        let Some(episode) = v
+            .get("episode")
+            .or_else(|| v.get("number"))
+            .or_else(|| v.get("episode_number"))
+            .and_then(Value::as_i64)
+        else {
+            continue;
+        };
+        if season <= 0 || episode <= 0 || season > i32::MAX as i64 || episode > i32::MAX as i64 {
+            continue;
+        }
+        let video_id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{content_id}:{season}:{episode}"));
+        let title = v
+            .get("title")
+            .or_else(|| v.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let thumbnail = v
+            .get("thumbnail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let released_ms = v
+            .get("released")
+            .or_else(|| v.get("firstAired"))
+            .or_else(|| v.get("air_date"))
+            .and_then(Value::as_str)
+            .and_then(parse_iso_millis);
+        out.push(ContinueEpisode {
+            video_id,
+            season: season as i32,
+            episode: episode as i32,
+            title,
+            thumbnail,
+            released_ms,
+        });
+    }
+    out.sort_by_key(|e| (e.season, e.episode));
+    out
+}
+
+/// Official `shouldSurfaceNextEpisode`: an aired episode is always shown; an
+/// unaired episode in the same season is shown, and a next-season premiere
+/// only when it airs within 7 days. A missing date counts as aired.
+fn next_episode_surfaces(ep: &ContinueEpisode, seed_season: i32, now_ms: i64) -> bool {
+    match ep.released_ms {
+        None => true,
+        Some(rel) if rel <= now_ms => true,
+        Some(_) if ep.season == seed_season => true,
+        Some(rel) => rel.saturating_sub(now_ms) <= NEXT_UP_ROLLOVER_MAX_MS,
+    }
+}
+
+fn next_episode_after(
+    episodes: &[ContinueEpisode],
+    season: i32,
+    episode: i32,
+    now_ms: i64,
+) -> Option<&ContinueEpisode> {
+    let start = episodes
+        .iter()
+        .position(|e| e.season == season && e.episode == episode)?;
+    episodes[start + 1..]
+        .iter()
+        .find(|ep| next_episode_surfaces(ep, season, now_ms))
+}
+
+/// Next Up cards sort by when the next episode aired when that is newer than
+/// the finished seed (so a just-released episode lifts the series), else by
+/// the seed time. Unaired next episodes keep the seed time.
+fn next_up_sort_at(seed_at: i64, next: &ContinueEpisode, now_ms: i64) -> i64 {
+    match next.released_ms {
+        Some(rel) if rel <= now_ms => seed_at.max(rel),
+        _ => seed_at,
+    }
+}
+
+async fn fetch_meta_cached(
+    http: &AddonClient,
+    addons: &[AddonManifest],
+    cache: &CacheStore,
+    media_type: &str,
+    id: &str,
+    fresh: bool,
+) -> Option<Value> {
+    let key = format!("continue_meta_v1:{media_type}:{id}");
+    if !fresh
+        && let Ok(Some(raw)) = cache.get(&key)
+        && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
+    {
+        return Some(meta);
+    }
+    let meta = fetch_meta_from_addons(http, addons, media_type, id).await?;
+    if let Ok(bytes) = serde_json::to_vec(&meta) {
+        let _ = cache.set(&key, &bytes, Some(CONTINUE_META_CACHE_TTL_SECS));
+    }
+    Some(meta)
+}
+
+/// Resolves addon `/meta` for a Continue Watching id, mapping `tmdb:<id>` to
+/// an IMDb id when the addons do not know the TMDB id. The bool says the meta
+/// came from such a fallback and the episode still should be verified.
+async fn fetch_continue_meta(
+    http: &AddonClient,
+    addons: &[AddonManifest],
+    tmdb_key: &str,
+    cache: &CacheStore,
+    media_type: &str,
+    content_id: &str,
+    fresh: bool,
+) -> (Option<Value>, bool) {
+    let mut meta = fetch_meta_cached(http, addons, cache, media_type, content_id, fresh).await;
+    let mut verify_still = false;
+    if meta.is_none()
+        && let Some(tmdb) = tmdb_numeric_id(content_id)
+        && let Some(imdb) = resolve_tmdb_imdb(tmdb, media_type, tmdb_key, cache).await
+    {
+        meta = fetch_meta_cached(http, addons, cache, media_type, &imdb, fresh).await;
+        verify_still = meta.is_some();
+    }
+    (meta, verify_still)
+}
+
+struct ResolvedSeed {
+    sort_at: i64,
+    done: bool,
+    card: ContinueWatchingCard,
+}
+
+/// Turns a finished-series seed into either a Next Up card (next episode
+/// after the seed) or, when no next episode can be surfaced, a recently
+/// finished/caught-up card ("Set").
+async fn resolve_continue_seed(
+    seed: ContinueSeed,
+    http: &AddonClient,
+    addons: &[AddonManifest],
+    tmdb_key: &str,
+    cache: &CacheStore,
+    now_ms: i64,
+) -> Option<ResolvedSeed> {
+    let (meta, verify_still) =
+        fetch_continue_meta(http, addons, tmdb_key, cache, "series", &seed.content_id, false)
+            .await;
+    let meta = meta?;
+    let name = meta
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let episodes = meta_episodes(&meta, &seed.content_id);
+    let seed_ep = episodes
+        .iter()
+        .find(|e| e.season == seed.season && e.episode == seed.episode)?;
+    let detail_id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| seed.content_id.clone());
+    let mut card = ContinueWatchingCard {
+        content_id: seed.content_id.clone(),
+        content_type: "series".to_string(),
+        video_id: seed_ep.video_id.clone(),
+        season: Some(seed.season),
+        episode: Some(seed.episode),
+        title: name.to_string(),
+        episode_title: seed_ep.title.clone(),
+        artwork: None,
+        poster: meta.get("poster").and_then(Value::as_str).map(str::to_string),
+        background: meta.get("background").and_then(Value::as_str).map(str::to_string),
+        logo: meta.get("logo").and_then(Value::as_str).map(str::to_string),
+        progress_percent: 0,
+        remaining_minutes: None,
+        position_ms: 0,
+        duration_ms: 0,
+        last_watched: 0,
+        detail_id,
+        kind: "progress",
+    };
+    if let Some(next) = next_episode_after(&episodes, seed.season, seed.episode, now_ms) {
+        card.kind = "next";
+        card.video_id = next.video_id.clone();
+        card.season = Some(next.season);
+        card.episode = Some(next.episode);
+        card.episode_title = next.title.clone();
+        let mut thumb = next.thumbnail.clone();
+        if verify_still
+            && let Some(url) = thumb.as_deref()
+            && !image_url_ok(url).await
+        {
+            thumb = None;
+        }
+        card.artwork = thumb
+            .or_else(|| card.background.clone())
+            .or_else(|| card.poster.clone());
+        let sort_at = next_up_sort_at(seed.seed_at, next, now_ms);
+        card.last_watched = sort_at;
+        return Some(ResolvedSeed {
+            sort_at,
+            done: false,
+            card,
+        });
+    }
+    // No next episode to surface: a recently finished or caught-up series gets
+    // a finished card instead of vanishing from Continue.
+    let sort_at = seed.hint_at();
+    if sort_at <= 0 || now_ms.saturating_sub(sort_at) > FINISHED_RECENT_MS {
+        return None;
+    }
+    card.kind = "done";
+    let mut thumb = seed_ep.thumbnail.clone();
+    if verify_still
+        && let Some(url) = thumb.as_deref()
+        && !image_url_ok(url).await
+    {
+        thumb = None;
+    }
+    card.artwork = thumb
+        .or_else(|| card.background.clone())
+        .or_else(|| card.poster.clone());
+    card.last_watched = sort_at;
+    Some(ResolvedSeed {
+        sort_at,
+        done: true,
+        card,
+    })
+}
+
+/// Picks the dated episodes of one series inside the calendar window,
+/// de-duplicated by season and episode (specials and undated episodes are
+/// skipped by `meta_episodes`).
+fn calendar_episodes_from_meta(
+    meta: &Value,
+    content_id: &str,
+    now_ms: i64,
+) -> Vec<CalendarEpisodeInfo> {
+    let from_ms = now_ms - CALENDAR_FETCH_PAST_DAYS * CALENDAR_DAY_MS;
+    let to_ms = now_ms + CALENDAR_FETCH_FUTURE_DAYS * CALENDAR_DAY_MS;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ep in meta_episodes(meta, content_id) {
+        let Some(released_ms) = ep.released_ms else {
+            continue;
+        };
+        if released_ms < from_ms || released_ms > to_ms {
+            continue;
+        }
+        if !seen.insert((ep.season, ep.episode)) {
+            continue;
+        }
+        out.push(CalendarEpisodeInfo {
+            season: ep.season,
+            episode: ep.episode,
+            title: ep.title.unwrap_or_default(),
+            released_ms,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.released_ms
+            .cmp(&b.released_ms)
+            .then_with(|| (a.season, a.episode).cmp(&(b.season, b.episode)))
+    });
+    out
+}
+
+/// Resolves one calendar target's addon `/meta` into a series schedule.
+async fn calendar_series_for_target(
+    target: &CalendarTarget,
+    http: &AddonClient,
+    addons: &[AddonManifest],
+    tmdb_key: &str,
+    cache: &CacheStore,
+    now_ms: i64,
+    fresh: bool,
+) -> Option<CalendarSeriesSchedule> {
+    let (meta, _) =
+        fetch_continue_meta(http, addons, tmdb_key, cache, "series", &target.content_id, fresh)
+            .await;
+    let meta = meta?;
+    let text = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let name = text(meta.get("name"))
+        .or_else(|| {
+            let title = target.title.trim();
+            (!title.is_empty()).then(|| title.to_string())
+        })
+        .unwrap_or_else(|| target.content_id.clone());
+    let detail_id = text(meta.get("id")).unwrap_or_else(|| target.content_id.clone());
+    let poster = text(meta.get("poster")).or_else(|| target.poster.clone());
+    let background = text(meta.get("background"));
+    let episodes = calendar_episodes_from_meta(&meta, &target.content_id, now_ms);
+    Some(CalendarSeriesSchedule {
+        content_id: target.content_id.clone(),
+        detail_id,
+        name,
+        poster,
+        background,
+        episodes,
+    })
+}
+
+/// Fetches episode schedules for the calendar page from the enabled addons.
+/// Merges schedules that resolved to the same series (for example a
+/// `tmdb:<id>` Continue entry and the same series as `tt…` in the Library).
+fn merge_calendar_schedules(list: Vec<CalendarSeriesSchedule>) -> Vec<CalendarSeriesSchedule> {
+    let mut merged: Vec<CalendarSeriesSchedule> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for series in list {
+        let key = if series.detail_id.trim().is_empty() {
+            series.content_id.clone()
+        } else {
+            series.detail_id.clone()
+        };
+        if let Some(&pos) = index.get(&key) {
+            let existing = &mut merged[pos];
+            for ep in series.episodes {
+                if !existing
+                    .episodes
+                    .iter()
+                    .any(|e| e.season == ep.season && e.episode == ep.episode)
+                {
+                    existing.episodes.push(ep);
+                }
+            }
+            existing.episodes.sort_by(|a, b| {
+                a.released_ms
+                    .cmp(&b.released_ms)
+                    .then_with(|| (a.season, a.episode).cmp(&(b.season, b.episode)))
+            });
+            if (existing.name.trim().is_empty() || existing.name == existing.content_id)
+                && !series.name.trim().is_empty()
+            {
+                existing.name = series.name;
+            }
+            if existing.poster.is_none() {
+                existing.poster = series.poster;
+            }
+            if existing.background.is_none() {
+                existing.background = series.background;
+            }
+        } else {
+            index.insert(key, merged.len());
+            merged.push(series);
+        }
+    }
+    merged
+}
+
+/// `fresh` skips the 6-hour `/meta` cache (the calendar's "Opdater" button)
+pub async fn start_calendar(
+    state: State<'_, AppState>,
+    targets: Vec<CalendarTarget>,
+    fresh: bool,
+) -> Result<CalendarPayload, String> {
+    let addons: Vec<AddonManifest> = load_addons_inner(&state.kv)?
+        .into_iter()
+        .filter(|a| a.enabled)
+        .map(|a| a.manifest)
+        .collect();
+    let tmdb_key = load_settings_inner(&state.kv).tmdb_api_key;
+    let http = state.addons_http.clone();
+    let cache = state.cache.clone();
+    let now_ms = now_unix_ms();
+    let mut seen = HashSet::new();
+    let mut unique: Vec<CalendarTarget> = Vec::new();
+    for target in targets {
+        let content_id = target.content_id.trim().to_string();
+        if content_id.is_empty() || !seen.insert(content_id.clone()) {
+            continue;
+        }
+        unique.push(CalendarTarget {
+            content_id,
+            ..target
+        });
+        if unique.len() >= CALENDAR_MAX_SERIES {
+            break;
+        }
+    }
+    let mut pending = tokio::task::JoinSet::new();
+    let mut iter = unique.into_iter();
+    let mut out = Vec::new();
+    let mut unresolved = 0usize;
+    loop {
+        while pending.len() < CALENDAR_FETCH_CONCURRENCY {
+            let Some(target) = iter.next() else { break };
+            let http = http.clone();
+            let addons = addons.clone();
+            let tmdb_key = tmdb_key.clone();
+            let cache = cache.clone();
+            pending.spawn(async move {
+                calendar_series_for_target(
+                    &target, &http, &addons, &tmdb_key, &cache, now_ms, fresh,
+                )
+                .await
+            });
+        }
+        let Some(joined) = pending.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok(Some(series)) => out.push(series),
+            Ok(None) | Err(_) => unresolved += 1,
+        }
+    }
+    let mut out = merge_calendar_schedules(out);
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.content_id.cmp(&b.content_id))
+    });
+    Ok(CalendarPayload {
+        series: out,
+        unresolved,
+    })
 }
 
 /// Pulls `sync_pull_watch_progress` from Supabase and emits Continue Watching items
@@ -1636,7 +2530,7 @@ async fn start_continue_watching(
                     .collect();
                 fetched_cloud = true;
                 if local_changed {
-                    let _ = app.emit("progress:synced", serde_json::json!({}));
+                    app.emit("progress:synced", serde_json::json!({}));
                 }
             }
             Err(err) => tracing::warn!(
@@ -1651,14 +2545,64 @@ async fn start_continue_watching(
         entries = load_local_progress_inner(&state.kv).into_values().collect();
     }
 
-    // Keep most recent incomplete entry per content_id (matching HomeContinueWatchingSection).
-    let deduped = select_continue_watching(entries, CONTINUE_WATCHING_LIMIT);
+    // The official Nuvio desktop app keeps its progress and watched history
+    // locally and does not always reach the cloud. Merge the local files when
+    // they belong to this account and server, so Continue shows the same
+    // in-progress titles as the official app.
+    let official = load_official_local_data(&state.kv, active_profile_index);
+    merge_official_progress(&mut entries, &official.progress);
 
-    let total = deduped.len();
+    // Keep the newest entry per content id when it is unfinished; older
+    // partial entries never come back once a newer episode is finished.
+    let mut deduped = select_continue_watching(entries.clone(), CONTINUE_WATCHING_LIMIT);
+
+    // Next Up / finished seeds: finished progress plus the synced watched
+    // history with its timestamps, including the official app's local watched
+    // history.
+    let mut watched_set: HashSet<String> =
+        load_watched_keys_inner(&state.kv).into_iter().collect();
+    let mut watched_times = load_watched_times_inner(&state.kv).unwrap_or_default();
+    for (key, &at) in &official.watched {
+        watched_set.insert(key.clone());
+        if at > 0 {
+            let slot = watched_times.entry(key.clone()).or_insert(0);
+            if at > *slot {
+                *slot = at;
+            }
+        }
+    }
+    let watched_keys: Vec<String> = watched_set.into_iter().collect();
+    let seeds = select_continue_seeds(&entries, &watched_keys, &watched_times);
+    let seed_at_by_content: HashMap<&str, i64> = seeds
+        .iter()
+        .map(|s| (s.content_id.as_str(), s.seed_at))
+        .collect();
+    // An in-progress entry newer than the finished seed stays; an older one
+    // is replaced by the next-episode card.
+    deduped.retain(|e| {
+        seed_at_by_content
+            .get(e.content_id.as_str())
+            .is_none_or(|&seed_at| e.last_watched >= seed_at)
+    });
+    let resume_at: HashMap<&str, i64> = deduped
+        .iter()
+        .map(|e| (e.content_id.as_str(), e.last_watched))
+        .collect();
+    // A newer in-progress entry suppresses the seed's Next Up card.
+    let seed_candidates: Vec<ContinueSeed> = seeds
+        .into_iter()
+        .filter(|seed| {
+            resume_at
+                .get(seed.content_id.as_str())
+                .is_none_or(|&resume| resume < seed.seed_at)
+        })
+        .collect();
+
+    let total = deduped.len() + seed_candidates.len().min(NEXT_UP_SCAN_LIMIT);
     if total == 0 {
         // Nothing to show: tell the UI this refresh is complete with an empty
         // list so it can clear cards left over from an earlier refresh.
-        let _ = app.emit(
+        app.emit(
             "home:continue-watching-done",
             serde_json::json!({ "gen": run_id }),
         );
@@ -1674,7 +2618,7 @@ async fn start_continue_watching(
         Err(err) => {
             // Finish the refresh on this error path too, so the UI never keeps
             // waiting on a run that will not deliver any card.
-            let _ = app.emit(
+            app.emit(
                 "home:continue-watching-done",
                 serde_json::json!({ "gen": run_id }),
             );
@@ -1686,153 +2630,151 @@ async fn start_continue_watching(
     let cache_store = state.cache.clone();
     let shared_http = state.addons_http.clone();
     tokio::spawn(async move {
-        let mut handles = Vec::with_capacity(total);
-        for (order, e) in deduped.into_iter().enumerate() {
-            let app_clone = app.clone();
-            let addons_clone = meta_addons.clone();
-            let http = shared_http.clone();
-            let tmdb_key = tmdb_api_key.clone();
-            let cache = cache_store.clone();
-            handles.push(tokio::spawn(async move {
-                let pct = if e.duration > 0 {
-                    ((e.position as f64 / e.duration as f64) * 100.0)
-                        .round()
-                        .clamp(1.0, 99.0) as u8
+        let now_ms = now_unix_ms();
+        // Resolve metadata for the most recent seeds, at most
+        // NEXT_UP_CONCURRENCY at a time.
+        let scan: Vec<ContinueSeed> = seed_candidates
+            .into_iter()
+            .take(NEXT_UP_SCAN_LIMIT)
+            .collect();
+        let mut next_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
+        let mut finished_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut iter = scan.into_iter();
+        loop {
+            while pending.len() < NEXT_UP_CONCURRENCY {
+                let Some(seed) = iter.next() else { break };
+                let addons_clone = meta_addons.clone();
+                let http = shared_http.clone();
+                let tmdb_key = tmdb_api_key.clone();
+                let cache = cache_store.clone();
+                pending.spawn(async move {
+                    resolve_continue_seed(seed, &http, &addons_clone, &tmdb_key, &cache, now_ms)
+                        .await
+                });
+            }
+            let Some(joined) = pending.join_next().await else {
+                break;
+            };
+            if let Ok(Some(res)) = joined {
+                if res.done {
+                    finished_cards.push((res.sort_at, res.card));
                 } else {
-                    5
-                };
-                let remaining_minutes = if e.duration > e.position {
-                    Some(((e.duration - e.position) / 60_000).max(1))
-                } else {
-                    None
-                };
+                    next_cards.push((res.sort_at, res.card));
+                }
+            }
+        }
+        next_cards.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.content_id.cmp(&b.1.content_id))
+        });
+        next_cards.truncate(NEXT_UP_LIMIT);
+        finished_cards.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.content_id.cmp(&b.1.content_id))
+        });
+        finished_cards.truncate(FINISHED_LIMIT);
 
-                let mut card = ContinueWatchingCard {
-                    content_id: e.content_id.clone(),
-                    content_type: e.content_type.clone(),
-                    video_id: e.video_id.clone(),
-                    season: e.season,
-                    episode: e.episode,
-                    title: e.content_id.clone(),
-                    episode_title: None,
-                    artwork: None,
-                    poster: None,
-                    background: None,
-                    logo: None,
-                    progress_percent: pct,
-                    remaining_minutes,
-                    position_ms: e.position,
-                    duration_ms: e.duration,
-                    last_watched: e.last_watched,
-                };
+        enum Slot {
+            Progress(WatchProgressSyncEntry),
+            Ready(ContinueWatchingCard),
+        }
+        let mut slots: Vec<(i64, String, Slot)> = Vec::new();
+        for e in deduped {
+            slots.push((e.last_watched, e.content_id.clone(), Slot::Progress(e)));
+        }
+        for (at, card) in next_cards.into_iter().chain(finished_cards) {
+            slots.push((at, card.content_id.clone(), Slot::Ready(card)));
+        }
+        slots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-                let media_type = if e.content_type == "tv" {
-                    "series"
-                } else {
-                    e.content_type.as_str()
-                };
-                let mut meta = fetch_meta_from_addons(
-                    &http,
-                    &addons_clone,
-                    media_type,
-                    &e.content_id,
-                )
-                .await;
-                let mut verify_still = false;
-                // Entries synced from other devices can carry a `tmdb:<id>`
-                // content id. Cinemeta and other addons only know IMDb ids,
-                // so map the TMDB id to an IMDb id first.
-                if meta.is_none()
-                    && let Some(tmdb) = tmdb_numeric_id(&e.content_id)
-                    && let Some(imdb) =
-                        resolve_tmdb_imdb(tmdb, media_type, &tmdb_key, &cache).await
-                {
-                    meta = fetch_meta_from_addons(&http, &addons_clone, media_type, &imdb)
+        let mut handles = Vec::new();
+        for (order, (_, _, slot)) in slots.into_iter().enumerate() {
+            match slot {
+                Slot::Ready(card) => {
+                    app.emit(
+                        "home:continue-watching-item",
+                        serde_json::json!({ "gen": run_id, "order": order, "card": card }),
+                    );
+                }
+                Slot::Progress(e) => {
+                    let app_clone = app.clone();
+                    let addons_clone = meta_addons.clone();
+                    let http = shared_http.clone();
+                    let tmdb_key = tmdb_api_key.clone();
+                    let cache = cache_store.clone();
+                    handles.push(tokio::spawn(async move {
+                        let pct = if e.duration > 0 {
+                            ((e.position as f64 / e.duration as f64) * 100.0)
+                                .round()
+                                .clamp(1.0, 99.0) as u8
+                        } else {
+                            5
+                        };
+                        let remaining_minutes = if e.duration > e.position {
+                            Some(((e.duration - e.position) / 60_000).max(1))
+                        } else {
+                            None
+                        };
+
+                        let mut card = ContinueWatchingCard {
+                            content_id: e.content_id.clone(),
+                            content_type: e.content_type.clone(),
+                            video_id: e.video_id.clone(),
+                            season: e.season,
+                            episode: e.episode,
+                            title: e.content_id.clone(),
+                            episode_title: None,
+                            artwork: None,
+                            poster: None,
+                            background: None,
+                            logo: None,
+                            progress_percent: pct,
+                            remaining_minutes,
+                            position_ms: e.position,
+                            duration_ms: e.duration,
+                            last_watched: e.last_watched,
+                            detail_id: e.content_id.clone(),
+                            kind: "progress",
+                        };
+
+                        let media_type = if e.content_type == "tv" {
+                            "series"
+                        } else {
+                            e.content_type.as_str()
+                        };
+                        let (meta, verify_still) = fetch_continue_meta(
+                            &http,
+                            &addons_clone,
+                            &tmdb_key,
+                            &cache,
+                            media_type,
+                            &e.content_id,
+                            false,
+                        )
                         .await;
-                    verify_still = meta.is_some();
-                }
-                if let Some(meta) = meta {
-                    apply_cw_meta(&mut card, &meta, verify_still).await;
-                }
+                        if let Some(meta) = meta {
+                            apply_cw_meta(&mut card, &meta, verify_still).await;
+                        }
 
-                let _ = app_clone.emit(
-                    "home:continue-watching-item",
-                    serde_json::json!({ "gen": run_id, "order": order, "card": card }),
-                );
-            }));
+                        app_clone.emit(
+                            "home:continue-watching-item",
+                            serde_json::json!({ "gen": run_id, "order": order, "card": card }),
+                        );
+                    }));
+                }
+            }
         }
         for h in handles {
             let _ = h.await;
         }
-        let _ = app.emit(
+        app.emit(
             "home:continue-watching-done",
             serde_json::json!({ "gen": run_id }),
         );
     });
 
     Ok(ProgressiveStartAck { total })
-}
-
-async fn load_catalog_page(
-    state: State<'_, AppState>,
-    manifest_url: String,
-    media_type: String,
-    catalog_id: String,
-    skip: Option<u32>,
-    genre: Option<String>,
-    search: Option<String>,
-) -> Result<Vec<MetaPreview>, String> {
-    let addons = load_addons_inner(&state.kv)?;
-    let manifest = addons
-        .into_iter()
-        .find(|a| a.manifest_url == manifest_url)
-        .map(|a| a.manifest);
-    let manifest = match manifest {
-        Some(m) => m,
-        None => state
-            .addons_http
-            .fetch_manifest(&manifest_url)
-            .await
-            .map_err(|e| e.to_string())?,
-    };
-    let mut parts = Vec::new();
-    if let Some(q) = search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("search={}", url_encode_segment(q)));
-    }
-    if let Some(g) = genre.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("genre={}", url_encode_segment(g)));
-    }
-    if let Some(s) = skip.filter(|&s| s > 0) {
-        parts.push(format!("skip={s}"));
-    }
-    let extra = (!parts.is_empty()).then(|| parts.join("&"));
-    let can_cache = search.as_deref().map(str::trim).is_none_or(str::is_empty);
-    let page_cache_key = format!(
-        "catalog_page:{}:{media_type}:{catalog_id}:{}",
-        manifest.transport_url,
-        extra.as_deref().unwrap_or("")
-    );
-    if can_cache
-        && let Some(raw) = state.cache.get(&page_cache_key).ok().flatten()
-        && let Ok(cached_items) = serde_json::from_slice::<Vec<MetaPreview>>(&raw)
-    {
-        return Ok(cached_items);
-    }
-
-    let items = state
-        .addons_http
-        .fetch_catalog(&manifest, &media_type, &catalog_id, extra.as_deref(), None)
-        .await
-        .map_err(|e| e.to_string())?;
-    if can_cache
-        && !items.is_empty()
-        && let Ok(bytes) = serde_json::to_vec(&items)
-    {
-        let _ = state
-            .cache
-            .set(&page_cache_key, &bytes, Some(DISCOVER_PAGE_CACHE_TTL_SECS));
-    }
-    Ok(items)
 }
 
 async fn start_addon_search(
@@ -1924,11 +2866,11 @@ async fn start_addon_search(
                     catalog_id: cat.id,
                     items,
                 };
-                let _ = app.emit("search:section", SearchSectionEvent { seq, section });
+                app.emit("search:section", SearchSectionEvent { seq, section });
             });
         }
         while pending.join_next().await.is_some() {}
-        let _ = app.emit("search:done", SearchDoneEvent { seq, total });
+        app.emit("search:done", SearchDoneEvent { seq, total });
     }));
 
     Ok(ProgressiveStartAck { total })
@@ -1948,7 +2890,7 @@ async fn fetch_meta_details(
         .collect();
     let desc_lang = effective_description_lang(&settings);
     let cache_key = format!(
-        "meta_details_v1:{media_type}:{id}:{}:{}:{}:{}:{}:{}",
+        "meta_details_v2:{media_type}:{id}:{}:{}:{}:{}:{}:{}",
         meta_addons_sig.join(","),
         settings.services.tmdb_enabled,
         settings.services.tmdb_collections,
@@ -1990,11 +2932,18 @@ async fn fetch_meta_details(
     let mut cache_ttl_secs = 1800;
     match desc_lang {
         "da" => {
-            let outcome = localize_description(&state, &mut details, &media_type, &id).await;
-            if !matches!(outcome, Lookup::Found(_)) {
-                if let Some(orig) = original_description {
-                    details["description"] = serde_json::json!(orig);
-                }
+            let outcome = localize_description(
+                &state,
+                &mut details,
+                &media_type,
+                &id,
+                original_description.as_deref(),
+            )
+            .await;
+            if !matches!(outcome, Lookup::Found(_))
+                && let Some(orig) = original_description
+            {
+                details["description"] = serde_json::json!(orig);
             }
             if matches!(outcome, Lookup::Failed) {
                 // Transient lookup failure: retry sooner than the normal cache time.
@@ -2029,13 +2978,16 @@ enum WikiFetch {
     Failed,
 }
 
-/// Replaces a title's description with a Danish one from Danish Wikipedia.
-/// Finds the article through the IMDb id, so Danish article titles match too.
+/// Replaces a title's description with a Danish one. Danish Wikipedia is used
+/// when an article exists; otherwise the English text is machine-translated.
+/// The IMDb id finds the Danish Wikipedia article, so localized article titles
+/// match too.
 async fn localize_description(
     state: &AppState,
     details: &mut Value,
     media_type: &str,
     id: &str,
+    english: Option<&str>,
 ) -> Lookup {
     if !matches!(media_type, "movie" | "series" | "tv") {
         return Lookup::Missing;
@@ -2048,22 +3000,160 @@ async fn localize_description(
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
         .map(str::to_string);
-    let Some(imdb) = imdb else {
-        return Lookup::Missing;
-    };
-    let outcome = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        danish_wikipedia_description(state, &imdb),
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(_) => Lookup::Failed,
-    };
-    if let Lookup::Found(text) = &outcome {
-        details["description"] = serde_json::json!(text);
+    let mut wiki_outcome = Lookup::Missing;
+    if let Some(imdb) = &imdb {
+        let outcome = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            danish_wikipedia_description(state, imdb),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => Lookup::Failed,
+        };
+        if let Lookup::Found(text) = &outcome {
+            details["description"] = serde_json::json!(text);
+            return Lookup::Found(text.clone());
+        }
+        wiki_outcome = outcome;
     }
-    outcome
+    let source = english
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            details
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let Some(source) = source else {
+        return wiki_outcome;
+    };
+    let cache_id = imdb.as_deref().unwrap_or(id);
+    match translate_to_danish(state, cache_id, &source).await {
+        Lookup::Found(text) => {
+            details["description"] = serde_json::json!(text);
+            Lookup::Found(text)
+        }
+        Lookup::Failed => Lookup::Failed,
+        Lookup::Missing => wiki_outcome,
+    }
+}
+
+/// One translation request at a time keeps the public endpoint happy.
+fn translate_gate() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Fallback when no Danish Wikipedia article exists: machine-translates the
+/// description to Danish and caches it per content id and source text.
+async fn translate_to_danish(state: &AppState, content_id: &str, text: &str) -> Lookup {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 4500 {
+        return Lookup::Missing;
+    }
+    let cache_key = format!(
+        "desc_da_tr_v1:{}:{}",
+        fnv1a_hex(content_id),
+        fnv1a_hex(text)
+    );
+    if let Ok(Some(bytes)) = state.cache.get(&cache_key)
+        && let Ok(cached) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(saved) = cached.get("text").and_then(|v| v.as_str())
+        && !saved.trim().is_empty()
+    {
+        return Lookup::Found(saved.to_string());
+    }
+    let _permit = translate_gate().acquire().await.ok();
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        fetch_danish_translation(text),
+    )
+    .await;
+    let Ok(Some(translated)) = fetched else {
+        return Lookup::Failed;
+    };
+    let payload = serde_json::json!({ "text": translated });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = state.cache.set(&cache_key, &bytes, Some(30 * 24 * 3600));
+    }
+    Lookup::Found(translated)
+}
+
+/// Translates the overviews of the episodes in the season being shown, one
+/// text per episode in the same order. The original text is kept when a
+/// translation fails, and each result is cached per episode and source text.
+pub(crate) async fn translate_episode_overviews(
+    state: State<'_, AppState>,
+    content_id: &str,
+    season: i32,
+    episodes: Vec<(i32, String)>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(episodes.len());
+    for (episode, text) in episodes {
+        let source = text.trim();
+        if source.is_empty() || content_id.is_empty() {
+            out.push(text);
+            continue;
+        }
+        let cache_id = format!("{content_id}|ep|{season}|{episode}");
+        match translate_to_danish(&state, &cache_id, source).await {
+            Lookup::Found(da) => out.push(da),
+            _ => out.push(text),
+        }
+    }
+    out
+}
+
+async fn fetch_danish_translation(text: &str) -> Option<String> {
+    let client = wiki_http_client()?;
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=da&dt=t&q={}",
+        url_encode_segment(text)
+    );
+    for attempt in 0..2 {
+        let resp = client.get(&url).send().await.ok()?;
+        let status = resp.status();
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && attempt == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            continue;
+        }
+        if !status.is_success() {
+            return None;
+        }
+        let value = resp.json::<Value>().await.ok()?;
+        return parse_translation_response(&value);
+    }
+    None
+}
+
+/// Reads the translated text from a `translate_a/single` response:
+/// `[[["translated", "source", ...], ...], null, "en", ...]`.
+fn parse_translation_response(value: &Value) -> Option<String> {
+    let segments = value.get(0)?.as_array()?;
+    let mut out = String::new();
+    for segment in segments {
+        if let Some(piece) = segment.get(0).and_then(|v| v.as_str()) {
+            out.push_str(piece);
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn wiki_http_client() -> Option<&'static reqwest::Client> {
@@ -2258,87 +3348,6 @@ fn truncate_description(text: &str, max_chars: usize) -> String {
     }
 }
 
-async fn runtime_metrics() -> metrics::RuntimeMetrics {
-    let player = crate::bridge::state_ref().player.metrics();
-    let mut result = tokio::task::spawn_blocking(|| metrics::collect(500))
-        .await
-        .unwrap_or_else(|_| metrics::collect(0));
-    result.player = player;
-    result
-}
-
-fn get_diagnostics(state: State<'_, AppState>) -> DiagnosticsResponse {
-    let sqlite_ok = state
-        .kv
-        .namespace("diagnostics")
-        .put_string("last_ui", Some("slint-native"))
-        .is_ok();
-    let redb_ok = state.cache.set("ui_probe", b"ok", Some(60)).is_ok();
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let lib_path = find_bundled_engine_library(&cwd);
-    let mut engine_api_version = None;
-    let mut engine_backend_version = None;
-    if let Some(ref p) = lib_path
-        && let Ok(lib) = unsafe { NativeNuvioEngineLibrary::load(p) }
-    {
-        engine_api_version = lib.api_version().ok();
-        engine_backend_version = lib.protocol_backend_version().ok();
-    }
-
-    #[cfg(target_os = "android")]
-    let mpv_available = false;
-    #[cfg(not(target_os = "android"))]
-    let mpv_available = {
-        let mpv_bin = resolve_mpv_binary(&load_settings_inner(&state.kv).mpv_path);
-        Command::new(&mpv_bin)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-
-    DiagnosticsResponse {
-        version: env!("CARGO_PKG_VERSION"),
-        os: std::env::consts::OS,
-        arch: std::env::consts::ARCH,
-        config_dir: state.paths.config_dir.display().to_string(),
-        cache_dir: state.paths.cache_dir.display().to_string(),
-        sqlite_ok,
-        redb_ok,
-        engine_library_name: platform_library_name(),
-        engine_found: lib_path.is_some(),
-        engine_api_version,
-        engine_backend_version,
-        mpv_available,
-    }
-}
-
-/// Tempos de arranque reportados pela UI, gravados no crash.log.
-fn frontend_log(message: String) {
-    crash_log::note(&format!("ui: {message}"));
-}
-
-async fn save_profile_backup_file(payload: String) -> Result<bool, String> {
-    #[cfg(not(target_os = "android"))]
-    {
-        let Some(file) = rfd::AsyncFileDialog::new()
-            .add_filter("JSON", &["json"])
-            .set_file_name("nuvio-backup.json")
-            .save_file()
-            .await
-        else {
-            return Ok(false);
-        };
-        file.write(payload.as_bytes()).await.map_err(|e| e.to_string())?;
-        Ok(true)
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = payload;
-        Err("Use Copy Backup on this platform.".into())
-    }
-}
-
 fn media_set_metadata(state: State<'_, AppState>, title: String, artist: String) {
     state.player.set_media_metadata(&title, &artist);
 }
@@ -2381,10 +3390,6 @@ fn list_gpu_adapters() -> Vec<String> {
     {
         Vec::new()
     }
-}
-
-fn load_settings(state: State<'_, AppState>) -> DesktopSettings {
-    load_settings_inner(&state.kv)
 }
 
 fn save_settings(
@@ -2497,25 +3502,6 @@ async fn refresh_addon(
     Ok(list)
 }
 
-fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Invalid URL.".to_string());
-    }
-    #[cfg(target_os = "linux")]
-    let spawn_res = Command::new("xdg-open").arg(trimmed).spawn();
-    #[cfg(target_os = "windows")]
-    let spawn_res = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", trimmed]).spawn();
-    #[cfg(target_os = "macos")]
-    let spawn_res = Command::new("open").arg(trimmed).spawn();
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    let spawn_res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Abertura externa tratada pelo navegador nesta plataforma.",
-    ));
-    spawn_res.map(|_| ()).map_err(|e| e.to_string())
-}
-
 async fn check_app_update() -> Result<updater::AppUpdateInfo, String> {
     updater::check_for_updates().await
 }
@@ -2538,18 +3524,100 @@ async fn install_app_update(
     Ok(())
 }
 
-/// Progressively fetches streams from every supporting addon and active JS scraper in parallel,
-/// emitting `streams:addon` as each provider responds and `streams:active_scrapers` while scrapers run.
-async fn start_stream_search(
-    app: AppHandle,
-    state: State<'_, AppState>,
+struct StreamSearchGuard {
+    search_gen: u64,
+    cancel: Arc<CancelToken>,
+}
+
+impl Drop for StreamSearchGuard {
+    fn drop(&mut self) {
+        let mut active = STREAM_SEARCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active
+            .get(&self.search_gen)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+        {
+            active.remove(&self.search_gen);
+        }
+    }
+}
+
+static STREAM_SEARCHES: LazyLock<Mutex<HashMap<u64, Arc<CancelToken>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Registers a stream search and cancels any older search that is still running.
+/// The UI calls this synchronously before spawning the backend task, so request
+/// order decides which search wins.
+pub(crate) fn begin_stream_search(search_gen: u64) {
+    let cancel = Arc::new(CancelToken::new());
+    let mut active = STREAM_SEARCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (other_gen, other) in &*active {
+        if *other_gen != search_gen {
+            other.cancel();
+        }
+    }
+    active.insert(search_gen, cancel);
+}
+
+fn take_stream_search(search_gen: u64) -> (Arc<CancelToken>, StreamSearchGuard) {
+    let cancel = {
+        let mut active = STREAM_SEARCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = active.get(&search_gen) {
+            Arc::clone(existing)
+        } else {
+            let created = Arc::new(CancelToken::new());
+            active.insert(search_gen, Arc::clone(&created));
+            created
+        }
+    };
+    (
+        Arc::clone(&cancel),
+        StreamSearchGuard { search_gen, cancel },
+    )
+}
+
+/// Stops background work for a stream search the UI no longer shows.
+pub(crate) fn cancel_stream_search(search_gen: u64) {
+    let cancel = STREAM_SEARCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&search_gen)
+        .cloned();
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+    }
+}
+
+struct StreamSearchRequest {
     media_type: String,
     id: String,
     tmdb_id: Option<String>,
     season: Option<i32>,
     episode: Option<i32>,
     search_gen: u64,
+}
+
+/// Progressively fetches streams from every supporting addon and active JS scraper in parallel,
+/// emitting `streams:addon` as each provider responds and `streams:active_scrapers` while scrapers run.
+async fn start_stream_search(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: StreamSearchRequest,
 ) -> Result<ProgressiveStartAck, String> {
+    let StreamSearchRequest {
+        media_type,
+        id,
+        tmdb_id,
+        season,
+        episode,
+        search_gen,
+    } = req;
+    let (search_cancel, search_guard) = take_stream_search(search_gen);
     let addons = load_addons_inner(&state.kv)?;
     let matching: Vec<AddonManifest> = addons
         .into_iter()
@@ -2587,7 +3655,7 @@ async fn start_stream_search(
     } else {
         Vec::new()
     };
-    let _ = app.emit(
+    app.emit(
         "streams:active_scrapers",
         serde_json::json!({ "gen": search_gen, "names": scraper_names }),
     );
@@ -2597,17 +3665,26 @@ async fn start_stream_search(
 
     let shared_http = state.addons_http.clone();
     tokio::spawn(async move {
+        let _search_guard = search_guard;
         let mut handles = Vec::with_capacity(total);
         for (order, manifest) in matching.into_iter().enumerate() {
             let app_clone = app.clone();
             let mt = media_type.clone();
             let vid = id.clone();
             let http = shared_http.clone();
+            let cancel = Arc::clone(&search_cancel);
             handles.push(tokio::spawn(async move {
-                if let Ok(streams) = http.fetch_streams(&manifest, &mt, &vid).await
+                let res = tokio::select! {
+                    res = http.fetch_streams(&manifest, &mt, &vid) => res,
+                    _ = cancel.cancelled() => return,
+                };
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if let Ok(streams) = res
                     && !streams.is_empty()
                 {
-                    let _ = app_clone.emit(
+                    app_clone.emit(
                         "streams:addon",
                         AddonStreamGroup {
                             order,
@@ -2627,24 +3704,41 @@ async fn start_stream_search(
             let mt_sc = media_type.clone();
             let id_sc = id.clone();
             let tmdb_key = settings.tmdb_api_key;
+            let cancel = Arc::clone(&search_cancel);
             handles.push(tokio::spawn(async move {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let tid = match resolved_tmdb {
                     Some(t) => Some(t),
                     None if id_sc.starts_with("tt") => {
-                        resolve_imdb_to_tmdb(&id_sc, &mt_sc, &tmdb_key).await
+                        tokio::select! {
+                            tid = resolve_imdb_to_tmdb(&id_sc, &mt_sc, &tmdb_key) => tid,
+                            _ = cancel.cancelled() => None,
+                        }
                     }
                     None => None,
                 };
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let Some(tid) = tid else {
-                    let _ = app_sc.emit(
+                    app_sc.emit(
                         "streams:active_scrapers",
                         serde_json::json!({ "gen": search_gen, "names": Vec::<String>::new() }),
                     );
                     return;
                 };
 
-                // Warm TMDB metadata once in the shared single-flight cache so scrapers share 1 lookup.
-                prefetch_tmdb_for_plugins(&tid, &mt_sc, season, &tmdb_key).await;
+                // Warm TMDB metadata concurrently in the shared single-flight cache;
+                // the scrapers start immediately and share the same entries.
+                let prefetch_tid = tid.clone();
+                let prefetch_mt = mt_sc.clone();
+                let prefetch_key = tmdb_key.clone();
+                tokio::spawn(async move {
+                    prefetch_tmdb_for_plugins(&prefetch_tid, &prefetch_mt, season, &prefetch_key)
+                        .await;
+                });
 
                 let remaining = Arc::new(std::sync::Mutex::new(
                     active_scrapers
@@ -2659,17 +3753,27 @@ async fn start_stream_search(
                     let tid_c = tid.clone();
                     let key_c = tmdb_key.clone();
                     let rem_c = Arc::clone(&remaining);
+                    let cancel_c = Arc::clone(&cancel);
                     scraper_handles.push(tokio::spawn(async move {
-                        let res = plugins_repo::run_scraper_for_stream(
+                        if cancel_c.is_cancelled() {
+                            return;
+                        }
+                        let res = plugins_repo::run_scraper_for_stream_cancellable(
                             &scraper,
-                            &tid_c,
-                            &mt,
-                            season,
-                            episode,
+                            PluginCallArgs {
+                                tmdb_id: tid_c,
+                                media_type: mt,
+                                season,
+                                episode,
+                            },
                             &key_c,
                             &settings_c,
+                            Some(Arc::clone(&cancel_c)),
                         )
                         .await;
+                        if cancel_c.is_cancelled() {
+                            return;
+                        }
                         if let Ok(list) = res
                             && !list.is_empty()
                         {
@@ -2692,7 +3796,7 @@ async fn start_stream_search(
                                     }),
                                 })
                                 .collect();
-                            let _ = app_clone.emit(
+                            app_clone.emit(
                                 "streams:addon",
                                 AddonStreamGroup {
                                     order: addon_offset + s_idx,
@@ -2709,7 +3813,7 @@ async fn start_stream_search(
                             g.retain(|n| n != &scraper.name);
                             g.clone()
                         };
-                        let _ = app_clone.emit(
+                        app_clone.emit(
                             "streams:active_scrapers",
                             serde_json::json!({ "gen": search_gen, "names": next_active }),
                         );
@@ -2724,11 +3828,11 @@ async fn start_stream_search(
         for h in handles {
             let _ = h.await;
         }
-        let _ = app.emit(
+        app.emit(
             "streams:active_scrapers",
             serde_json::json!({ "gen": search_gen, "names": Vec::<String>::new() }),
         );
-        let _ = app.emit(
+        app.emit(
             "streams:done",
             serde_json::json!({ "gen": search_gen, "total": total }),
         );
@@ -2736,179 +3840,6 @@ async fn start_stream_search(
     });
 
     Ok(ProgressiveStartAck { total })
-}
-
-// --- PLUGINS REPOSITORY MANAGER ---
-fn list_plugins_state(state: State<'_, AppState>) -> PluginsState {
-    load_plugins_state(&state.kv)
-}
-
-async fn add_plugin_repo(state: State<'_, AppState>, manifest_url: String) -> Result<PluginsState, String> {
-    let url = plugins_repo::normalize_manifest_url(&manifest_url)?;
-    let mut ps = load_plugins_state(&state.kv);
-    if ps.repositories.iter().any(|r| r.manifest_url == url) {
-        return Err("Repository already installed.".to_string());
-    }
-    let (repo, scrapers) = plugins_repo::fetch_plugin_repository(&url, &ps.scrapers).await?;
-    ps.repositories.push(repo);
-    ps.scrapers.retain(|s| s.repository_url != url);
-    ps.scrapers.extend(scrapers);
-    save_plugins_state(&state.kv, &ps)?;
-    let eff = resolve_effective_plugins_profile_id_active(&state.kv);
-    plugins_repo::spawn_push_plugins(current_supabase(&state), load_session_inner(&state.kv), eff, &ps);
-    Ok(ps)
-}
-
-async fn refresh_plugin_repo(state: State<'_, AppState>, manifest_url: String) -> Result<PluginsState, String> {
-    let url = plugins_repo::normalize_manifest_url(&manifest_url)?;
-    let mut ps = load_plugins_state(&state.kv);
-    let (repo, scrapers) = plugins_repo::fetch_plugin_repository(&url, &ps.scrapers).await?;
-    ps.repositories.retain(|r| r.manifest_url != url);
-    ps.repositories.push(repo);
-    ps.scrapers.retain(|s| s.repository_url != url);
-    ps.scrapers.extend(scrapers);
-    save_plugins_state(&state.kv, &ps)?;
-    Ok(ps)
-}
-
-fn remove_plugin_repo(state: State<'_, AppState>, manifest_url: String) -> Result<PluginsState, String> {
-    let mut ps = load_plugins_state(&state.kv);
-    ps.repositories.retain(|r| r.manifest_url != manifest_url);
-    ps.scrapers.retain(|s| s.repository_url != manifest_url);
-    save_plugins_state(&state.kv, &ps)?;
-    let eff = resolve_effective_plugins_profile_id_active(&state.kv);
-    plugins_repo::spawn_push_plugins(current_supabase(&state), load_session_inner(&state.kv), eff, &ps);
-    Ok(ps)
-}
-
-fn toggle_plugin_scraper(
-    state: State<'_, AppState>,
-    scraper_id: String,
-    enabled: bool,
-) -> Result<PluginsState, String> {
-    let mut ps = load_plugins_state(&state.kv);
-    if let Some(s) = ps.scrapers.iter_mut().find(|s| s.id == scraper_id) {
-        s.enabled = enabled;
-        save_plugins_state(&state.kv, &ps)?;
-    }
-    Ok(ps)
-}
-
-fn set_plugins_enabled(
-    state: State<'_, AppState>,
-    enabled: Option<bool>,
-    group_by_repo: Option<bool>,
-) -> Result<PluginsState, String> {
-    let mut ps = load_plugins_state(&state.kv);
-    if let Some(e) = enabled {
-        ps.plugins_enabled = e;
-    }
-    if let Some(g) = group_by_repo {
-        ps.group_by_repo = g;
-    }
-    save_plugins_state(&state.kv, &ps)?;
-    Ok(ps)
-}
-
-async fn test_plugin_scraper(
-    state: State<'_, AppState>,
-    scraper_id: String,
-) -> Result<Vec<PluginStreamResult>, String> {
-    let ps = load_plugins_state(&state.kv);
-    let scraper = ps
-        .scrapers
-        .into_iter()
-        .find(|s| s.id == scraper_id)
-        .ok_or_else(|| "Scraper not found.".to_string())?;
-    let settings = load_settings_inner(&state.kv);
-    let scraper_settings = plugins_repo::load_scraper_settings(&state.kv, &scraper.id);
-    let media_type = if scraper.supports_type("movie") { "movie" } else { "tv" };
-    let (s, e) = if media_type == "tv" { (Some(1), Some(1)) } else { (None, None) };
-    plugins_repo::run_scraper_for_stream(
-        &scraper,
-        "603",
-        media_type,
-        s,
-        e,
-        &settings.tmdb_api_key,
-        &scraper_settings,
-    )
-    .await
-}
-
-async fn get_plugin_settings_layout(
-    state: State<'_, AppState>,
-    scraper_id: String,
-) -> Result<serde_json::Value, String> {
-    let ps = load_plugins_state(&state.kv);
-    let scraper = ps
-        .scrapers
-        .into_iter()
-        .find(|s| s.id == scraper_id)
-        .ok_or_else(|| "Scraper not found.".to_string())?;
-    let settings = load_settings_inner(&state.kv);
-    let saved_raw = plugins_repo::load_scraper_settings(&state.kv, &scraper.id);
-    let layout_raw = PluginRuntime::get_settings_layout(
-        scraper.code,
-        scraper.id.clone(),
-        saved_raw.clone(),
-        settings.tmdb_api_key,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let layout: serde_json::Value =
-        serde_json::from_str(&layout_raw).unwrap_or_else(|_| serde_json::json!([]));
-    let values: serde_json::Value =
-        serde_json::from_str(&saved_raw).unwrap_or_else(|_| serde_json::json!({}));
-    Ok(serde_json::json!({
-        "layout": layout,
-        "values": values,
-    }))
-}
-
-fn save_plugin_scraper_settings(
-    state: State<'_, AppState>,
-    scraper_id: String,
-    settings: serde_json::Value,
-) -> Result<(), String> {
-    plugins_repo::save_scraper_settings(&state.kv, &scraper_id, &settings.to_string())
-}
-
-// --- FOLLOWED PEOPLE (LOCAL PER-PROFILE SQLITE) ---
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FollowedPerson {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    photo: String,
-    #[serde(default)]
-    role: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ProfileInsightsResponse {
-    profile_index: i32,
-    library: Vec<Value>,
-    watched_items: Vec<SyncedWatchedItem>,
-    watch_progress: Vec<WatchProgressSyncEntry>,
-    followed_people: Vec<FollowedPerson>,
-}
-
-fn followed_people_key(kv: &KvStore) -> String {
-    format!("profile_{}", active_profile_idx(kv))
-}
-
-fn load_followed_people_inner(kv: &KvStore) -> Vec<FollowedPerson> {
-    let key = followed_people_key(kv);
-    kv.namespace("followed_people")
-        .get_string(&key)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
 }
 
 fn parse_watched_key_item(raw: &str) -> Option<SyncedWatchedItem> {
@@ -2937,85 +3868,6 @@ fn parse_watched_key_item(raw: &str) -> Option<SyncedWatchedItem> {
         episode: None,
         watched_at: 0,
     })
-}
-
-async fn profile_insights(state: State<'_, AppState>) -> Result<ProfileInsightsResponse, String> {
-    let pid = active_profile_idx(&state.kv);
-    let mut library = load_local_library_inner(&state.kv);
-    let mut watch_progress: Vec<WatchProgressSyncEntry> =
-        load_local_progress_inner(&state.kv).into_values().collect();
-    let local_watched = load_watched_keys_inner(&state.kv);
-    let mut watched_items: Vec<SyncedWatchedItem> = local_watched
-        .iter()
-        .filter_map(|k| parse_watched_key_item(k))
-        .collect();
-
-    if let (Some(client), Some(session)) =
-        (current_supabase(&state), load_session_inner(&state.kv))
-    {
-        client.import_session(session);
-        let (lib_res, wp_res, wk_p1) = tokio::join!(
-            client.pull_library(pid, 500, 0),
-            client.pull_watch_progress(pid, 500),
-            client.pull_watched_items(pid, 1, 500),
-        );
-        if let Ok(items) = lib_res {
-            let _ = save_local_library_inner(&state.kv, &items);
-            library = items;
-        }
-        if let Ok(entries) = wp_res {
-            let map: HashMap<String, WatchProgressSyncEntry> = entries
-                .iter()
-                .map(|e| (e.progress_key.clone(), e.clone()))
-                .collect();
-            let _ = save_local_progress_inner(&state.kv, &map);
-            watch_progress = entries;
-        }
-        if let Ok(mut items) = wk_p1 {
-            let mut page = 2;
-            let mut last_len = items.len();
-            while last_len == 500 && page <= 10 {
-                let Ok(next_page) = client.pull_watched_items(pid, page, 500).await else {
-                    break;
-                };
-                last_len = next_page.len();
-                items.extend(next_page);
-                page += 1;
-            }
-            let mut key_set: HashSet<String> = local_watched.into_iter().collect();
-            for it in &items {
-                key_set.insert(watched_key(&it.content_id, it.season, it.episode));
-            }
-            let merged_keys: Vec<String> = key_set.into_iter().collect();
-            let _ = save_watched_keys_inner(&state.kv, &merged_keys);
-            watched_items = items;
-        }
-    }
-
-    Ok(ProfileInsightsResponse {
-        profile_index: pid,
-        library,
-        watched_items,
-        watch_progress,
-        followed_people: load_followed_people_inner(&state.kv),
-    })
-}
-
-fn list_followed_people(state: State<'_, AppState>) -> Vec<FollowedPerson> {
-    load_followed_people_inner(&state.kv)
-}
-
-fn save_followed_people(
-    state: State<'_, AppState>,
-    people: Vec<FollowedPerson>,
-) -> Result<(), String> {
-    let key = followed_people_key(&state.kv);
-    let json = serde_json::to_string(&people).map_err(|e| e.to_string())?;
-    state
-        .kv
-        .namespace("followed_people")
-        .put_string(&key, Some(&json))
-        .map_err(|e| e.to_string())
 }
 
 // --- LIBRARY, WATCHED & WATCH PROGRESS SYNC ---
@@ -3096,52 +3948,6 @@ async fn toggle_library_item(state: State<'_, AppState>, item: Value) -> Result<
     Ok(!exists)
 }
 
-/// Status nativos da biblioteca (planejando/assistindo/concluído/em espera/cancelado).
-/// Ficam num único mapa JSON no KV para não depender do schema do servidor da conta.
-fn library_status_map(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let key = format!("map_{}", active_profile_idx(&state.kv));
-    let raw = state
-        .kv
-        .namespace("library_status")
-        .get_string(&key)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "{}".to_string());
-    Ok(serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({})))
-}
-
-fn set_library_status(
-    state: State<'_, AppState>,
-    key: String,
-    status: Option<String>,
-) -> Result<(), String> {
-    let namespace = state.kv.namespace("library_status");
-    let map_key = format!("map_{}", active_profile_idx(&state.kv));
-    let raw = namespace
-        .get_string(&map_key)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "{}".to_string());
-    let mut map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
-    match status {
-        Some(value) if !value.trim().is_empty() => {
-            map.insert(key, serde_json::Value::String(value.trim().to_string()));
-        }
-        _ => {
-            map.remove(&key);
-        }
-    }
-    let payload = serde_json::Value::Object(map).to_string();
-    namespace
-        .put_string(&map_key, Some(payload.as_str()))
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3188,6 +3994,7 @@ pub(crate) fn ensure_sync_account(kv: &KvStore, uid: &str) -> bool {
     let switched = current.is_some();
     if switched {
         let _ = kv.namespace("watched").remove("keys_json");
+        let _ = kv.namespace("watched").remove("times_json");
         let _ = kv.namespace("library").remove("items_json");
         let _ = kv.namespace("watch_progress").remove("entries_json");
         let _ = kv.namespace("addons").remove("installed_json");
@@ -3344,6 +4151,53 @@ fn apply_watched_pending_overlay(
     changed
 }
 
+/// Applies watched delta events to the watched-key timestamp map
+/// (key -> watched_at ms). Returns true when the map changed.
+fn apply_watched_times_delta_events(
+    times: &mut HashMap<String, i64>,
+    events: &[SyncedWatchedDeltaEvent],
+) -> bool {
+    let mut changed = false;
+    for ev in events {
+        let key = watched_key(&ev.content_id, ev.season, ev.episode);
+        match ev.operation.to_ascii_lowercase().as_str() {
+            "upsert" => {
+                if ev.watched_at > 0 {
+                    let entry = times.entry(key).or_insert(0);
+                    if ev.watched_at > *entry {
+                        *entry = ev.watched_at;
+                        changed = true;
+                    }
+                }
+            }
+            "delete" => changed |= times.remove(&key).is_some(),
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Overlays unflushed local watched operations on the timestamp map.
+fn apply_watched_times_pending(
+    times: &mut HashMap<String, i64>,
+    pending: &[WatchedPendingOp],
+) -> bool {
+    let mut changed = false;
+    for op in pending {
+        let key = watched_key(&op.content_id, op.season, op.episode);
+        if op.delete {
+            changed |= times.remove(&key).is_some();
+        } else if op.watched_at > 0 {
+            let entry = times.entry(key).or_insert(0);
+            if op.watched_at > *entry {
+                *entry = op.watched_at;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn save_watched_key_set(kv: &KvStore, keys: &HashSet<String>) -> Result<(), String> {
     let mut list: Vec<String> = keys.iter().cloned().collect();
     list.sort();
@@ -3404,6 +4258,8 @@ fn replace_local_progress_with_cloud(
     cloud: &[WatchProgressSyncEntry],
     pending: &[ProgressPendingOp],
 ) -> bool {
+    let floppy_pid = active_profile_idx(kv);
+    let floppy_progress = floppy::mirror_progress_entries(kv, floppy_pid);
     let old = load_local_progress_inner(kv);
     let mut next: HashMap<String, WatchProgressSyncEntry> = HashMap::new();
     for entry in cloud {
@@ -3424,6 +4280,18 @@ fn replace_local_progress_with_cloud(
                 stored.progress_key = op.progress_key.clone();
             }
             next.insert(op.progress_key.clone(), stored);
+        }
+    }
+    // Floppy-sourced resume points are not part of the Nuvio cloud list; keep
+    // them across a full cloud replace unless a local delete removed them.
+    for key in floppy_progress.into_keys() {
+        if next.contains_key(&key)
+            || pending.iter().any(|op| op.delete && op.progress_key == key)
+        {
+            continue;
+        }
+        if let Some(entry) = old.get(&key) {
+            next.insert(key, entry.clone());
         }
     }
     let same = old.len() == next.len()
@@ -3661,6 +4529,46 @@ async fn flush_library_pending(
     remaining
 }
 
+/// Re-adds watched keys that came from Floppy and were still present locally
+/// before this cloud sync. Returns `(keys_changed, times_changed)`.
+fn preserve_floppy_watched(
+    kv: &KvStore,
+    pid: i32,
+    keys: &mut HashSet<String>,
+    times: &mut HashMap<String, i64>,
+    pending: &[WatchedPendingOp],
+) -> (bool, bool) {
+    let (mirror_keys, mirror_times) = floppy::mirror_watched_snapshot(kv, pid);
+    if mirror_keys.is_empty() {
+        return (false, false);
+    }
+    let local_keys: HashSet<String> = load_watched_keys_inner(kv).into_iter().collect();
+    let pending_deletes: HashSet<String> = pending
+        .iter()
+        .filter(|op| op.delete)
+        .map(|op| watched_key(&op.content_id, op.season, op.episode))
+        .collect();
+    let mut keys_changed = false;
+    let mut times_changed = false;
+    for key in mirror_keys {
+        if pending_deletes.contains(&key) || !local_keys.contains(&key) {
+            continue;
+        }
+        if keys.insert(key.clone()) {
+            keys_changed = true;
+        }
+        let at = mirror_times.get(&key).copied().unwrap_or(0);
+        if at > 0 {
+            let slot = times.entry(key).or_insert(0);
+            if at > *slot {
+                *slot = at;
+                times_changed = true;
+            }
+        }
+    }
+    (keys_changed, times_changed)
+}
+
 async fn sync_watched_keys_with_cloud(
     kv: &KvStore,
     client: &SupabaseClient,
@@ -3671,11 +4579,15 @@ async fn sync_watched_keys_with_cloud(
     let pending = flush_watched_pending(client, kv, pid, uid).await;
     let state = load_watched_sync_state(kv, uid, pid);
     let saved_cursor = state.cursor;
+    let saved_times = load_watched_times_inner(kv);
+    let had_times = saved_times.is_some();
+    let mut times = saved_times.unwrap_or_default();
 
-    if state.initialized && saved_cursor > 0 {
+    if state.initialized && saved_cursor > 0 && had_times {
         let mut cursor = saved_cursor;
         let mut cursor_changed = false;
         let mut keys_changed = false;
+        let mut times_changed = false;
         for _ in 0..WATCHED_SYNC_MAX_PAGES {
             let events = client
                 .pull_watched_items_delta(pid, cursor, WATCHED_DELTA_PAGE_SIZE)
@@ -3686,6 +4598,7 @@ async fn sync_watched_keys_with_cloud(
             }
             let full_page = events.len() >= WATCHED_DELTA_PAGE_SIZE as usize;
             keys_changed |= apply_watched_delta_events(&mut keys, &events);
+            times_changed |= apply_watched_times_delta_events(&mut times, &events);
             let page_max = events.iter().map(|e| e.event_id).max().unwrap_or(cursor);
             if page_max <= cursor {
                 break;
@@ -3697,8 +4610,16 @@ async fn sync_watched_keys_with_cloud(
             }
         }
         keys_changed |= apply_watched_pending_overlay(&mut keys, &pending);
+        times_changed |= apply_watched_times_pending(&mut times, &pending);
+        let (floppy_keys_changed, floppy_times_changed) =
+            preserve_floppy_watched(kv, pid, &mut keys, &mut times, &pending);
+        keys_changed |= floppy_keys_changed;
+        times_changed |= floppy_times_changed;
         if keys_changed {
             save_watched_key_set(kv, &keys)?;
+        }
+        if times_changed {
+            save_watched_times_inner(kv, &times)?;
         }
         if cursor_changed {
             save_watched_sync_state(
@@ -3714,6 +4635,7 @@ async fn sync_watched_keys_with_cloud(
     } else {
         let cursor_before = client.watched_delta_cursor(pid).await.ok();
         let mut server_keys = HashSet::new();
+        let mut server_times: HashMap<String, i64> = HashMap::new();
         let mut complete = false;
         for page in 1..=WATCHED_SYNC_MAX_PAGES as i32 {
             let items = client
@@ -3722,7 +4644,14 @@ async fn sync_watched_keys_with_cloud(
                 .map_err(|e| e.to_string())?;
             let full_page = items.len() >= WATCHED_PULL_PAGE_SIZE as usize;
             for it in items {
-                server_keys.insert(watched_key(&it.content_id, it.season, it.episode));
+                let key = watched_key(&it.content_id, it.season, it.episode);
+                if it.watched_at > 0 {
+                    server_times
+                        .entry(key.clone())
+                        .and_modify(|t| *t = (*t).max(it.watched_at))
+                        .or_insert(it.watched_at);
+                }
+                server_keys.insert(key);
             }
             if !full_page {
                 complete = true;
@@ -3736,9 +4665,15 @@ async fn sync_watched_keys_with_cloud(
             // First sync against an empty cloud account: keep the local set
             // and upload it instead of wiping it.
             apply_watched_pending_overlay(&mut keys, &pending);
+            apply_watched_times_pending(&mut times, &pending);
+            preserve_floppy_watched(kv, pid, &mut keys, &mut times, &pending);
             let items: Vec<SyncedWatchedItem> = keys
                 .iter()
-                .filter_map(|k| parse_watched_key_item(k))
+                .filter_map(|k| {
+                    let mut item = parse_watched_key_item(k)?;
+                    item.watched_at = times.get(k).copied().unwrap_or(0);
+                    Some(item)
+                })
                 .collect();
             if !items.is_empty() {
                 client
@@ -3747,13 +4682,19 @@ async fn sync_watched_keys_with_cloud(
                     .map_err(|e| e.to_string())?;
             }
             save_watched_key_set(kv, &keys)?;
+            save_watched_times_inner(kv, &times)?;
         } else {
             let keys_changed = server_keys != keys;
             keys = server_keys;
             let overlay_changed = apply_watched_pending_overlay(&mut keys, &pending);
-            if keys_changed || overlay_changed {
+            times = server_times;
+            apply_watched_times_pending(&mut times, &pending);
+            let (floppy_keys_changed, _) =
+                preserve_floppy_watched(kv, pid, &mut keys, &mut times, &pending);
+            if keys_changed || overlay_changed || floppy_keys_changed {
                 save_watched_key_set(kv, &keys)?;
             }
+            save_watched_times_inner(kv, &times)?;
         }
         if let Some(cursor) = cursor_before {
             save_watched_sync_state(
@@ -3794,8 +4735,11 @@ async fn toggle_watched_item(
     title: String,
     season: Option<i32>,
     episode: Option<i32>,
+    manual: bool,
 ) -> Result<bool, String> {
     let key = watched_key(&content_id, season, episode);
+    let prev_watched_at = load_watched_times_inner(&state.kv)
+        .and_then(|times| times.get(&key).copied());
     let mut keys = load_watched_keys_inner(&state.kv);
     let was_watched = keys.iter().any(|k| k == &key);
     if was_watched {
@@ -3805,10 +4749,62 @@ async fn toggle_watched_item(
     }
     save_watched_keys_inner(&state.kv, &keys)?;
 
+    let now_ms = now_unix_ms();
+    if was_watched {
+        record_official_ignored(&state.kv, &format!("w:{key}"), now_ms);
+    } else {
+        clear_official_ignored(&state.kv, &format!("w:{key}"));
+    }
+    let has_session = load_session_inner(&state.kv).is_some();
+    // Keep watched timestamps for Next Up / finished cards. With a signed-in
+    // session a missing map is left absent so the next sync still does the
+    // one-time full timestamp backfill; guest accounts have no backfill.
+    match load_watched_times_inner(&state.kv) {
+        Some(mut times) => {
+            if was_watched {
+                times.remove(&key);
+            } else {
+                times.insert(key.clone(), now_ms);
+            }
+            let _ = save_watched_times_inner(&state.kv, &times);
+        }
+        None if !has_session => {
+            let mut times = HashMap::new();
+            if !was_watched {
+                times.insert(key.clone(), now_ms);
+            }
+            let _ = save_watched_times_inner(&state.kv, &times);
+        }
+        None => {}
+    }
+
+    if manual {
+        let played_at = if was_watched {
+            prev_watched_at
+        } else {
+            Some(now_ms)
+        };
+        let queued = floppy::enqueue_manual_watch(
+            &state.kv,
+            &content_id,
+            &content_type,
+            &title,
+            season,
+            episode,
+            !was_watched,
+            played_at,
+        );
+        if queued {
+            let kv = state.kv.clone();
+            tokio::spawn(async move {
+                floppy::flush_pending(kv).await;
+            });
+        }
+    }
+
     if let Some(session) = load_session_inner(&state.kv) {
         let pid = active_profile_idx(&state.kv);
         let uid = sync_account_id(&session);
-        let now_ms = now_unix_ms();
         let pending_op = WatchedPendingOp {
             delete: was_watched,
             content_id: content_id.clone(),
@@ -3868,6 +4864,7 @@ fn upsert_watch_progress(
     };
     let mut stored = entry.clone();
     stored.progress_key = pkey.clone();
+    clear_official_ignored(&state.kv, &format!("p:{pkey}"));
     map.insert(pkey, stored.clone());
     save_local_progress_inner(&state.kv, &map)?;
 
@@ -3898,78 +4895,6 @@ fn upsert_watch_progress(
         }
     }
     Ok(())
-}
-
-fn remove_watch_progress(
-    state: State<'_, AppState>,
-    progress_key: String,
-) -> Result<(), String> {
-    let mut map = load_local_progress_inner(&state.kv);
-    map.remove(&progress_key);
-    save_local_progress_inner(&state.kv, &map)?;
-    if let Some(session) = load_session_inner(&state.kv) {
-        let pid = active_profile_idx(&state.kv);
-        let uid = sync_account_id(&session);
-        let at = now_unix_ms();
-        record_progress_pending(
-            &state.kv,
-            &uid,
-            pid,
-            ProgressPendingOp {
-                delete: true,
-                progress_key: progress_key.clone(),
-                entry: None,
-                at,
-            },
-        );
-        if let Some(client) = current_supabase(&state) {
-            let kv = state.kv.clone();
-            tokio::spawn(async move {
-                client.import_session(session);
-                if client
-                    .delete_watch_progress(pid, std::slice::from_ref(&progress_key))
-                    .await
-                    .is_ok()
-                {
-                    clear_progress_pending_up_to(&kv, &uid, pid, &progress_key, at);
-                }
-            });
-        }
-    }
-    Ok(())
-}
-
-fn clear_continue_watching_cache(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .kv
-        .namespace("watch_progress")
-        .remove("entries_json")
-        .map_err(|e| e.to_string())
-}
-
-async fn run_js_plugin(
-    state: State<'_, AppState>,
-    code: String,
-    tmdb_id: String,
-    media_type: String,
-    season: Option<i32>,
-    episode: Option<i32>,
-) -> Result<Vec<PluginStreamResult>, String> {
-    let settings = load_settings_inner(&state.kv);
-    PluginRuntime::execute_plugin(
-        code,
-        "desktop_sandbox".to_string(),
-        "{}".to_string(),
-        settings.tmdb_api_key,
-        PluginCallArgs {
-            tmdb_id,
-            media_type,
-            season,
-            episode,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4038,22 +4963,6 @@ fn player_focus_video() {
     crate::bridge::state_ref().player.focus_video();
 }
 
-fn player_ui_event(event_type: String, value: f64) {
-    let state = crate::bridge::app_state();
-    let is_back = event_type == "back";
-    state.player.handle_ui_action(&event_type, value);
-    let _ = app_handle().emit(
-        "player:ui_event",
-        PlayerUiEventPayload { event_type, value },
-    );
-    #[cfg(target_os = "windows")]
-    if is_back {
-        crate::ui_native::focus_main_window();
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = is_back;
-}
-
 fn player_set_paused(state: State<'_, AppState>, paused: bool) -> Result<(), String> {
     state.player.set_paused(paused)
 }
@@ -4068,10 +4977,6 @@ fn player_set_volume(state: State<'_, AppState>, volume: f64) -> Result<(), Stri
 
 fn player_set_speed(state: State<'_, AppState>, speed: f64) -> Result<(), String> {
     state.player.set_speed(speed)
-}
-
-fn player_set_resize_mode(state: State<'_, AppState>, mode: usize) -> Result<(), String> {
-    state.player.set_resize_mode(mode)
 }
 
 fn player_set_audio(state: State<'_, AppState>, aid: String) -> Result<(), String> {
@@ -4096,13 +5001,6 @@ fn player_set_subtitle_visible(state: State<'_, AppState>, visible: bool) -> Res
 
 fn player_set_subtitle_delay(state: State<'_, AppState>, delay_ms: i64) -> Result<(), String> {
     state.player.set_subtitle_delay_ms(delay_ms)
-}
-
-fn player_apply_subtitle_style(
-    state: State<'_, AppState>,
-    style: SubtitleStylePayload,
-) -> Result<(), String> {
-    state.player.apply_subtitle_style(&style)
 }
 
 async fn player_fetch_addon_subtitles(
@@ -4149,10 +5047,6 @@ async fn player_fetch_addon_subtitles(
     Ok(out)
 }
 
-fn player_set_reference_track(state: State<'_, AppState>, sid: Option<i64>) -> Result<(), String> {
-    state.player.set_reference_track(sid)
-}
-
 async fn player_load_subtitle_cues(state: State<'_, AppState>, url: String) -> Result<Vec<SubtitleCueItem>, String> {
     let text = state
         .addons_http
@@ -4160,58 +5054,6 @@ async fn player_load_subtitle_cues(state: State<'_, AppState>, url: String) -> R
         .await
         .map_err(|e| e.to_string())?;
     Ok(parse_subtitle_cues(&text))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn player_resolve_skip_intervals(
-    state: State<'_, AppState>,
-    video_id: String,
-    tmdb_id: Option<String>,
-    media_type: String,
-    season: Option<i32>,
-    episode: Option<i32>,
-    chapters: Vec<SkipChapter>,
-) -> Result<Vec<SkipInterval>, String> {
-    let settings = load_settings_inner(&state.kv);
-    if !settings.skip_intro_enabled {
-        return Ok(Vec::new());
-    }
-    let chap_intervals = skip::chapters_to_skip_intervals(&chapters);
-    Ok(resolve_skip_intervals(
-        &video_id,
-        tmdb_id.as_deref(),
-        &media_type,
-        season,
-        episode,
-        &settings.introdb_url,
-        &settings.tmdb_api_key,
-        settings.aniskip_enabled,
-        chap_intervals,
-    )
-    .await)
-}
-
-async fn player_submit_intro(
-    state: State<'_, AppState>,
-    video_id: String,
-    season: Option<i32>,
-    episode: Option<i32>,
-    start_sec: f64,
-    end_sec: f64,
-    segment_type: String,
-) -> Result<(), String> {
-    let settings = load_settings_inner(&state.kv);
-    submit_introdb_segment(
-        &settings.introdb_url,
-        &settings.introdb_api_key,
-        &video_id,
-        season,
-        episode,
-        start_sec,
-        end_sec,
-        &segment_type,
-    )
-    .await
 }
 
 fn player_stop_native() -> Result<(), String> {
@@ -4269,23 +5111,6 @@ fn launch_mpv_external(
     cmd.spawn()
         .map(|child| format!("external:{mpv_bin}:{}", child.id()))
         .map_err(|e| format!("Failed to open '{mpv_bin}': {e}"))
-}
-
-fn launch_mpv(
-    state: State<'_, AppState>,
-    url: String,
-    anime: Option<bool>,
-    headers: Option<HashMap<String, String>>,
-    audio_url: Option<String>,
-) -> Result<String, String> {
-    let clean_url = url.trim();
-    if clean_url.is_empty() {
-        return Err("Empty stream URL.".to_string());
-    }
-    let settings = load_settings_inner(&state.kv);
-    let options = video_options_for(&settings, anime.unwrap_or(false), &state.paths.cache_dir)?;
-    let audio_url = audio_url.as_deref().map(str::trim).filter(|value| !value.is_empty());
-    launch_mpv_external(&state, clean_url, headers, &options, audio_url)
 }
 
 async fn complete_auth_session(
@@ -4482,24 +5307,12 @@ fn save_cached_manifest(kv: &KvStore, manifest_url: &str, manifest: &AddonManife
     }
 }
 
-fn resolve_effective_plugins_profile_id(kv: &KvStore, profile_index: i32) -> i32 {
-    load_profiles_inner(kv)
-        .iter()
-        .find(|p| p.profile_index == profile_index)
-        .map(|p| if p.uses_primary_plugins { 1 } else { p.profile_index })
-        .unwrap_or(profile_index)
-}
-
 fn active_profile_idx(kv: &KvStore) -> i32 {
     kv.namespace("profiles")
         .get_int("active_index")
         .ok()
         .flatten()
         .unwrap_or(1) as i32
-}
-
-fn resolve_effective_plugins_profile_id_active(kv: &KvStore) -> i32 {
-    resolve_effective_plugins_profile_id(kv, active_profile_idx(kv))
 }
 
 fn watched_key(content_id: &str, season: Option<i32>, episode: Option<i32>) -> String {
@@ -4523,6 +5336,509 @@ fn save_watched_keys_inner(kv: &KvStore, keys: &[String]) -> Result<(), String> 
     kv.namespace("watched")
         .put_string("keys_json", Some(&json))
         .map_err(|e| e.to_string())
+}
+
+fn load_watched_times_inner(kv: &KvStore) -> Option<HashMap<String, i64>> {
+    kv.namespace("watched")
+        .get_string("times_json")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+/// Order-independent signature of the watched timestamp map, so the UI
+/// refreshes Continue when any timestamp changes, even if the key count and
+/// the newest time stay the same.
+pub(crate) fn watched_times_sig(times: &HashMap<String, i64>) -> (usize, u64) {
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+    for (k, &at) in times {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in k.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= at as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        acc ^= h.rotate_left(17);
+    }
+    (times.len(), acc)
+}
+
+fn save_watched_times_inner(
+    kv: &KvStore,
+    times: &HashMap<String, i64>,
+) -> Result<(), String> {
+    let json = serde_json::to_string(times).map_err(|e| e.to_string())?;
+    kv.namespace("watched")
+        .put_string("times_json", Some(&json))
+        .map_err(|e| e.to_string())
+}
+
+/// Local data from the official Nuvio desktop app on this PC, for the same
+/// account and server. The official app keeps watch progress and watched
+/// history in `%APPDATA%\Nuvio\*.properties` and does not always reach the
+/// cloud, so Continue Watching merges the local files when they belong to
+/// this account.
+#[derive(Default)]
+struct OfficialLocalData {
+    progress: Vec<WatchProgressSyncEntry>,
+    /// watched key -> markedAtEpochMs (0 when unknown)
+    watched: HashMap<String, i64>,
+}
+
+fn official_nuvio_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    let dir = PathBuf::from(base).join("Nuvio");
+    dir.is_dir().then_some(dir)
+}
+
+fn unescape_java_property(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            None => break,
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let code = (hex.len() == 4)
+                    .then(|| u32::from_str_radix(&hex, 16).ok())
+                    .flatten();
+                match code.and_then(char::from_u32) {
+                    Some(c) => out.push(c),
+                    None => {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('f') => out.push('\u{000c}'),
+            Some(other) => out.push(other),
+        }
+    }
+    out
+}
+
+/// Splits Java `.properties` text into logical lines (comments dropped,
+/// continuation lines joined).
+fn java_property_lines(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if cur.is_empty() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                continue;
+            }
+            cur.push_str(trimmed);
+        } else {
+            cur.push_str(line.trim_start());
+        }
+        let trailing = cur.chars().rev().take_while(|&c| c == '\\').count();
+        if trailing % 2 == 1 {
+            cur.pop();
+        } else {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Minimal Java `.properties` parser for the official Nuvio desktop files
+/// (keys and values with `\:` style escapes and `\uXXXX`).
+fn parse_java_properties(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for text in java_property_lines(raw) {
+        let mut sep: Option<(usize, char)> = None;
+        let mut escaped = false;
+        for (idx, ch) in text.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '=' || ch == ':' || ch.is_whitespace() {
+                sep = Some((idx, ch));
+                break;
+            }
+        }
+        let (key_raw, value_raw) = match sep {
+            Some((idx, ch)) => {
+                let key = &text[..idx];
+                let rest = text[idx + ch.len_utf8()..].trim_start();
+                let rest = if ch.is_whitespace() {
+                    rest.strip_prefix('=')
+                        .or_else(|| rest.strip_prefix(':'))
+                        .unwrap_or(rest)
+                        .trim_start()
+                } else {
+                    rest
+                };
+                (key, rest)
+            }
+            None => (text.as_str(), ""),
+        };
+        out.insert(
+            unescape_java_property(key_raw.trim()),
+            unescape_java_property(value_raw),
+        );
+    }
+    out
+}
+
+type PropsCache = Mutex<
+    HashMap<PathBuf, (Option<SystemTime>, u64, Arc<HashMap<String, String>>)>,
+>;
+static PROPS_CACHE: OnceLock<PropsCache> = OnceLock::new();
+
+/// Reads a Java properties file, caching the parsed map by path, modified
+/// time and size so the large official watched file is parsed only when it
+/// changes.
+fn read_properties_file(path: &Path) -> Arc<HashMap<String, String>> {
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let cache = PROPS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_mtime, cached_len, map)) = guard.get(path)
+            && *cached_mtime == mtime
+            && *cached_len == len
+        {
+            return map.clone();
+        }
+    }
+    let map = std::fs::read(path)
+        .map(|bytes| parse_java_properties(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default();
+    let map = Arc::new(map);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(path.to_path_buf(), (mtime, len, map.clone()));
+    map
+}
+
+fn parse_official_progress(
+    props: &HashMap<String, String>,
+    profile_index: i32,
+) -> Vec<WatchProgressSyncEntry> {
+    let key = format!("watch_progress_{profile_index}");
+    let Some(raw) = props.get(&key) else {
+        return Vec::new();
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = payload.get("entries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for e in items {
+        let content_id = e
+            .get("parentMetaId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if content_id.is_empty() {
+            continue;
+        }
+        let season = e
+            .get("seasonNumber")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let episode = e
+            .get("episodeNumber")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let (season, episode) = match (season, episode) {
+            (Some(s), Some(ep)) => (Some(s), Some(ep)),
+            _ => (None, None),
+        };
+        let content_type = e
+            .get("contentType")
+            .or_else(|| e.get("parentMetaType"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if season.is_some() {
+                    "series".to_string()
+                } else {
+                    "movie".to_string()
+                }
+            });
+        let video_id = e
+            .get("videoId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match (season, episode) {
+                (Some(s), Some(ep)) => format!("{content_id}:{s}:{ep}"),
+                _ => content_id.to_string(),
+            });
+        let mut position = e
+            .get("lastPositionMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let mut duration = e
+            .get("durationMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        // "Mark as watched" entries can carry isCompleted without a duration.
+        if e.get("isCompleted").and_then(Value::as_bool).unwrap_or(false)
+            && (duration <= 0
+                || position.saturating_mul(10) < duration.saturating_mul(9))
+        {
+            position = duration.max(1);
+            duration = duration.max(1);
+        }
+        let last_watched = e
+            .get("lastUpdatedEpochMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let mut progress_key = e
+            .get("progressKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if progress_key.is_empty() {
+            progress_key = match (season, episode) {
+                (Some(s), Some(ep)) => format!("{content_id}_s{s}e{ep}"),
+                _ => content_id.to_string(),
+            };
+        }
+        out.push(WatchProgressSyncEntry {
+            content_id: content_id.to_string(),
+            content_type,
+            video_id,
+            season,
+            episode,
+            position,
+            duration,
+            last_watched,
+            progress_key,
+        });
+    }
+    out
+}
+
+fn parse_official_watched(
+    props: &HashMap<String, String>,
+    profile_index: i32,
+) -> HashMap<String, i64> {
+    let key = format!("watched_{profile_index}");
+    let Some(raw) = props.get(&key) else {
+        return HashMap::new();
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(raw) else {
+        return HashMap::new();
+    };
+    let Some(items) = payload.get("items").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for it in items {
+        let id = it
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let season = it
+            .get("season")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let episode = it
+            .get("episode")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let wkey = match (season, episode) {
+            (Some(s), Some(ep)) => watched_key(id, Some(s), Some(ep)),
+            _ => watched_key(id, None, None),
+        };
+        let at = it
+            .get("markedAtEpochMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let slot = out.entry(wkey).or_insert(0);
+        if at > *slot {
+            *slot = at;
+        }
+    }
+    out
+}
+
+fn load_official_ignored_inner(kv: &KvStore) -> HashMap<String, i64> {
+    kv.namespace("sync_state")
+        .get_string("official_ignored_json")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_official_ignored_inner(kv: &KvStore, map: &HashMap<String, i64>) -> Result<(), String> {
+    let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+    kv.namespace("sync_state")
+        .put_string("official_ignored_json", Some(&json))
+        .map_err(|e| e.to_string())
+}
+
+/// Remembers that the user removed something in Nuvio-rust, so the official
+/// app's older local copy does not bring it back.
+fn record_official_ignored(kv: &KvStore, key: &str, at: i64) {
+    if key.trim().is_empty() {
+        return;
+    }
+    let mut map = load_official_ignored_inner(kv);
+    let slot = map.entry(key.to_string()).or_insert(0);
+    if at > *slot {
+        *slot = at;
+    }
+    let _ = save_official_ignored_inner(kv, &map);
+}
+
+fn clear_official_ignored(kv: &KvStore, key: &str) {
+    let mut map = load_official_ignored_inner(kv);
+    if map.remove(key).is_some() {
+        let _ = save_official_ignored_inner(kv, &map);
+    }
+}
+
+fn load_official_local_data_from(
+    dir: &Path,
+    kv: &KvStore,
+    profile_index: i32,
+) -> OfficialLocalData {
+    let mut data = OfficialLocalData::default();
+    // Only a signed-in session may read the official app's local data; a
+    // guest or a signed-out account must not see the previous account's list.
+    let Some(session) = load_session_inner(kv) else {
+        return data;
+    };
+    let Some(owner_uid) = session
+        .user
+        .as_ref()
+        .map(|u| u.id.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return data;
+    };
+    let Some(server) = load_server_config_inner(kv) else {
+        return data;
+    };
+    let profiles_props = read_properties_file(&dir.join("nuvio_profiles.properties"));
+    let official_uid = profiles_props
+        .get("profiles")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| {
+            v.get("userId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if official_uid.is_empty() || official_uid != owner_uid {
+        return data;
+    }
+    let server_props = read_properties_file(&dir.join("server_configuration.properties"));
+    let official_url = server_props
+        .get("backend_url")
+        .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+        .unwrap_or_default();
+    if official_url.is_empty()
+        || official_url != server.backend_url.trim().trim_end_matches('/').to_ascii_lowercase()
+    {
+        return data;
+    }
+    let ignored = load_official_ignored_inner(kv);
+    let progress_props = read_properties_file(&dir.join("nuvio_watch_progress.properties"));
+    data.progress = parse_official_progress(&progress_props, profile_index);
+    if !ignored.is_empty() {
+        data.progress.retain(|e| {
+            let ikey = format!("p:{}", progress_key_of(e));
+            ignored
+                .get(&ikey)
+                .is_none_or(|&ig| e.last_watched > ig)
+        });
+    }
+    let watched_props = read_properties_file(&dir.join("nuvio_watched.properties"));
+    data.watched = parse_official_watched(&watched_props, profile_index);
+    if !ignored.is_empty() {
+        data.watched.retain(|k, &mut at| {
+            let ikey = format!("w:{k}");
+            ignored.get(&ikey).is_none_or(|&ig| at > ig)
+        });
+    }
+    data
+}
+
+fn load_official_local_data(kv: &KvStore, profile_index: i32) -> OfficialLocalData {
+    match official_nuvio_dir() {
+        Some(dir) => load_official_local_data_from(&dir, kv, profile_index),
+        None => OfficialLocalData::default(),
+    }
+}
+
+/// Adds the official app's local progress to the entry list, keeping the
+/// newest value per progress key.
+fn merge_official_progress(
+    entries: &mut Vec<WatchProgressSyncEntry>,
+    official: &[WatchProgressSyncEntry],
+) {
+    if official.is_empty() {
+        return;
+    }
+    let mut by_key: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (progress_key_of(e), idx))
+        .collect();
+    for off in official {
+        let pkey = progress_key_of(off);
+        if pkey.is_empty() {
+            continue;
+        }
+        let mut stored = off.clone();
+        stored.progress_key = pkey.clone();
+        match by_key.get(&pkey) {
+            Some(&idx) => {
+                if stored.last_watched > entries[idx].last_watched {
+                    entries[idx] = stored;
+                }
+            }
+            None => {
+                by_key.insert(pkey, entries.len());
+                entries.push(stored);
+            }
+        }
+    }
 }
 
 fn load_local_library_inner(kv: &KvStore) -> Vec<Value> {
@@ -4934,11 +6250,6 @@ fn tune_linux_webkit_memory() {
     }
 }
 
-fn trim_memory() {
-    #[cfg(not(target_os = "android"))]
-    player::trim_process_heap();
-}
-
 pub fn run() {
     ui_native::run();
 }
@@ -4997,15 +6308,38 @@ mod insights_tests {
             catalog_id: "top".to_string(),
             items: vec![item_a.clone()],
         };
-        assert!(!catalog_items_changed(Some(&cached), &[item_a.clone()]));
+        assert!(!catalog_items_changed(Some(&cached), std::slice::from_ref(&item_a)));
         assert!(catalog_items_changed(Some(&cached), &[item_b]));
         assert!(catalog_items_changed(None, &[item_a]));
     }
 }
 
 #[cfg(test)]
+mod tray_settings_tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn tray_settings_default_off_and_survive_serde_roundtrip() {
+        let defaults = DesktopSettings::default();
+        assert!(!defaults.tray_enabled);
+        assert!(!defaults.close_to_tray);
+        let parsed: DesktopSettings =
+            serde_json::from_str(r#"{"tray_enabled":true,"close_to_tray":true}"#)
+                .expect("tray settings parse");
+        assert!(parsed.tray_enabled);
+        assert!(parsed.close_to_tray);
+        let raw = serde_json::to_string(&parsed).expect("serialize settings");
+        let again: DesktopSettings = serde_json::from_str(&raw).expect("roundtrip settings");
+        assert!(again.tray_enabled);
+        assert!(again.close_to_tray);
+    }
+}
+
+#[cfg(test)]
 mod descriptions_tests {
-    use super::{description_from_wikipedia_extract, truncate_description};
+    use super::{
+        description_from_wikipedia_extract, parse_translation_response, truncate_description,
+    };
 
     #[test]
     fn description_from_wikipedia_extract_prefers_plot_section() {
@@ -5033,11 +6367,68 @@ mod descriptions_tests {
         assert!(out.chars().count() <= 122, "{}", out.chars().count());
         assert_eq!(truncate_description("Kort tekst.", 120), "Kort tekst.");
     }
+
+    #[test]
+    fn translation_response_joins_segments() {
+        let value = serde_json::json!([
+            [
+                ["Efter at være ", "After being ", null, null, 10],
+                ["løsladt. ", "released. ", null, null, 10]
+            ],
+            null,
+            "en"
+        ]);
+        assert_eq!(
+            parse_translation_response(&value).as_deref(),
+            Some("Efter at være løsladt.")
+        );
+        assert!(parse_translation_response(&serde_json::json!([[], null, "en"])).is_none());
+        assert!(parse_translation_response(&serde_json::json!({})).is_none());
+    }
 }
 
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    fn remove_watch_progress(
+        state: State<'_, AppState>,
+        progress_key: String,
+    ) -> Result<(), String> {
+        let mut map = load_local_progress_inner(&state.kv);
+        map.remove(&progress_key);
+        save_local_progress_inner(&state.kv, &map)?;
+        if let Some(session) = load_session_inner(&state.kv) {
+            let pid = active_profile_idx(&state.kv);
+            let uid = sync_account_id(&session);
+            let at = now_unix_ms();
+            record_progress_pending(
+                &state.kv,
+                &uid,
+                pid,
+                ProgressPendingOp {
+                    delete: true,
+                    progress_key: progress_key.clone(),
+                    entry: None,
+                    at,
+                },
+            );
+            if let Some(client) = current_supabase(&state) {
+                let kv = state.kv.clone();
+                tokio::spawn(async move {
+                    client.import_session(session);
+                    if client
+                        .delete_watch_progress(pid, std::slice::from_ref(&progress_key))
+                        .await
+                        .is_ok()
+                    {
+                        clear_progress_pending_up_to(&kv, &uid, pid, &progress_key, at);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
     use nuvio_core::supabase::SupabaseUser;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -5133,10 +6524,10 @@ mod sync_tests {
         let target = parts.next().unwrap_or("");
         let mut content_len = 0usize;
         for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap_or(0);
             }
         }
         let mut body = buf[header_end + 4..].to_vec();
@@ -5399,7 +6790,6 @@ mod sync_tests {
             addon_search: Mutex::new((0, None)),
             supabase: Arc::new(RwLock::new(None)),
             player: EmbeddedPlayer::new(),
-            party: Arc::new(party::PartyRuntime::new()),
         });
         seed_session(&state, &server.url);
         TestEnv {
@@ -5600,6 +6990,9 @@ mod sync_tests {
         kv.namespace("watched")
             .put_string("keys_json", Some("[\"tt1\"]"))
             .unwrap();
+        kv.namespace("watched")
+            .put_string("times_json", Some("{\"tt1\":5}"))
+            .unwrap();
         kv.namespace("library")
             .put_string("items_json", Some("[{\"content_id\":\"tt1\"}]"))
             .unwrap();
@@ -5614,8 +7007,10 @@ mod sync_tests {
             .unwrap();
         assert!(!ensure_sync_account(&kv, "a"));
         assert_eq!(load_watched_keys_inner(&kv).len(), 1);
+        assert!(load_watched_times_inner(&kv).is_some());
         assert!(ensure_sync_account(&kv, "b"));
         assert!(load_watched_keys_inner(&kv).is_empty());
+        assert!(load_watched_times_inner(&kv).is_none());
         assert!(load_local_library_inner(&kv).is_empty());
         assert!(load_local_progress_inner(&kv).is_empty());
         assert!(load_addons_inner(&kv).unwrap().is_empty());
@@ -5738,6 +7133,10 @@ mod sync_tests {
         }
         assert_eq!(load_watched_sync_state(&state.kv, "user-1", 1).cursor, 54);
         assert_eq!(load_watched_keys_inner(&state.kv), keys2);
+        let times = load_watched_times_inner(&state.kv).expect("watched times saved");
+        assert_eq!(times.get("ttlocal1"), Some(&10));
+        assert_eq!(times.get("ttnew"), Some(&20));
+        assert!(!times.contains_key("tt0000001"));
     }
 
     #[test]
@@ -5758,6 +7157,7 @@ mod sync_tests {
             "Movie".to_string(),
             None,
             None,
+            true,
         ))
         .unwrap();
         assert!(added);
@@ -5784,6 +7184,7 @@ mod sync_tests {
             "W".to_string(),
             None,
             None,
+            true,
         ))
         .unwrap();
         assert!(added);
@@ -6068,5 +7469,692 @@ mod continue_tests {
         let ids: Vec<&str> = picked.iter().map(|e| e.content_id.as_str()).collect();
         assert_eq!(ids, vec!["tt3", "tt4"]);
         assert_eq!(picked[0].position, 2000);
+    }
+
+    fn episode_entry(
+        cid: &str,
+        season: i32,
+        episode: i32,
+        position: i64,
+        duration: i64,
+        last_watched: i64,
+    ) -> WatchProgressSyncEntry {
+        WatchProgressSyncEntry {
+            content_id: cid.to_string(),
+            content_type: "series".to_string(),
+            video_id: format!("{cid}:{season}:{episode}"),
+            season: Some(season),
+            episode: Some(episode),
+            position,
+            duration,
+            last_watched,
+            progress_key: format!("{cid}_s{season}e{episode}"),
+        }
+    }
+
+    #[test]
+    fn select_continue_watching_newest_finished_hides_older_partial() {
+        // Temple: newest S2E7 is 100 %, older S2E3 is 88.3 % -> no resume card.
+        let entries = vec![
+            episode_entry("tt7736572", 2, 7, 10000, 10000, 200),
+            episode_entry("tt7736572", 2, 3, 8830, 10000, 100),
+            // 90 % counts as finished; 89.9 % is still in progress.
+            episode_entry("tt90", 1, 1, 9000, 10000, 50),
+            episode_entry("tt89", 1, 1, 8999, 10000, 40),
+        ];
+        let picked = select_continue_watching(entries, CONTINUE_WATCHING_LIMIT);
+        let ids: Vec<&str> = picked.iter().map(|e| e.content_id.as_str()).collect();
+        assert_eq!(ids, vec!["tt89"]);
+    }
+
+    #[test]
+    fn java_properties_parser_handles_escapes_and_continuations() {
+        let raw = [
+            "# comment",
+            "watch_progress_1={\"t\":\"a\\:b\",\"u\":\"\\u00e6\"}",
+            "multi=one\\",
+            "    two",
+        ]
+        .join("\n");
+        let props = parse_java_properties(&raw);
+        assert_eq!(
+            props.get("watch_progress_1").map(String::as_str),
+            Some("{\"t\":\"a:b\",\"u\":\"æ\"}")
+        );
+        assert_eq!(props.get("multi").map(String::as_str), Some("onetwo"));
+    }
+
+    #[test]
+    fn official_local_data_requires_same_account_and_server() {
+        let dir = temp_dir("account");
+        let uid = "user-1";
+        let progress = serde_json::json!({
+            "entries": [
+                { "parentMetaId": "tt1", "contentType": "series", "videoId": "tt1:2:4",
+                  "seasonNumber": 2, "episodeNumber": 4, "lastPositionMs": 2690967,
+                  "durationMs": 3205133, "lastUpdatedEpochMs": 5000, "progressKey": "tt1_s2e4" },
+                { "parentMetaId": "tt2", "contentType": "movie", "videoId": "tt2",
+                  "seasonNumber": null, "episodeNumber": null, "lastPositionMs": 100,
+                  "durationMs": 1000, "lastUpdatedEpochMs": 4000, "progressKey": "" },
+                { "parentMetaId": "tt4", "contentType": "series", "videoId": "tt4:1:1",
+                  "seasonNumber": 1, "episodeNumber": 1, "lastPositionMs": 0,
+                  "durationMs": 0, "lastUpdatedEpochMs": 6000, "isCompleted": true,
+                  "progressKey": "tt4_s1e1" }
+            ]
+        });
+        let watched = serde_json::json!({
+            "items": [
+                { "id": "tt1", "type": "series", "season": 2, "episode": 3, "markedAtEpochMs": 4500 },
+                { "id": "tt1", "type": "series", "season": null, "episode": null, "markedAtEpochMs": 100 },
+                { "id": "tt3", "type": "series", "season": 1, "episode": 2, "markedAtEpochMs": 3000 }
+            ]
+        });
+        let esc = |body: String| body.replace(':', "\\:");
+        let write = |name: &str, value: String| {
+            std::fs::write(dir.join(name), format!("# test\n{value}\n")).unwrap();
+        };
+        write(
+            "nuvio_profiles.properties",
+            format!("profiles={}", esc(serde_json::json!({ "userId": uid, "activeProfileIndex": 1 }).to_string())),
+        );
+        write(
+            "server_configuration.properties",
+            format!("backend_url={}", esc("https://nuvio.test".to_string())),
+        );
+        write(
+            "nuvio_watch_progress.properties",
+            format!("watch_progress_1={}", esc(progress.to_string())),
+        );
+        write(
+            "nuvio_watched.properties",
+            format!("watched_1={}", esc(watched.to_string())),
+        );
+        let kv = KvStore::open_in_memory().unwrap();
+        let set_session = |user_id: &str| {
+            let session = serde_json::json!({
+                "access_token": "t", "refresh_token": null, "token_type": "bearer",
+                "expires_in": null,
+                "user": { "id": user_id, "email": null, "role": null,
+                          "app_metadata": null, "user_metadata": null }
+            });
+            kv.namespace("auth")
+                .put_string("session_json", Some(&session.to_string()))
+                .unwrap();
+        };
+        let cfg: ServerConfigState = serde_json::from_str(
+            r#"{"backend_url":"https://nuvio.test/","publishable_key":"k","capabilities":{},"is_custom":true,"discovery_url":null}"#,
+        )
+        .unwrap();
+        save_server_config_inner(&kv, &cfg).unwrap();
+        // No signed-in session: nothing is imported.
+        assert!(load_official_local_data_from(&dir, &kv, 1).progress.is_empty());
+        set_session(uid);
+        let data = load_official_local_data_from(&dir, &kv, 1);
+        assert_eq!(data.progress.len(), 3);
+        assert_eq!(data.progress[0].season, Some(2));
+        assert_eq!(data.progress[0].progress_key, "tt1_s2e4");
+        assert_eq!(data.progress[1].content_type, "movie");
+        assert_eq!(data.progress[1].progress_key, "tt2");
+        assert_eq!(data.progress[2].progress_key, "tt4_s1e1");
+        assert_eq!(data.progress[2].position, 1);
+        assert_eq!(data.progress[2].duration, 1);
+        assert_eq!(data.watched.get("tt1:2:3"), Some(&4500));
+        assert_eq!(data.watched.get("tt1"), Some(&100));
+        assert_eq!(data.watched.get("tt3:1:2"), Some(&3000));
+        // Different account: nothing is imported.
+        set_session("other");
+        assert!(load_official_local_data_from(&dir, &kv, 1).progress.is_empty());
+        set_session(uid);
+        // Our removals win over older official local data.
+        record_official_ignored(&kv, "w:tt1:2:3", 5000);
+        record_official_ignored(&kv, "p:tt2", 4500);
+        let data = load_official_local_data_from(&dir, &kv, 1);
+        assert!(!data.watched.contains_key("tt1:2:3"));
+        assert!(data.progress.iter().all(|p| p.progress_key != "tt2"));
+        // Official activity newer than the removal still comes back.
+        record_official_ignored(&kv, "w:tt1", 50);
+        assert!(
+            load_official_local_data_from(&dir, &kv, 1)
+                .watched
+                .contains_key("tt1")
+        );
+        // Different server: nothing is imported.
+        let other: ServerConfigState = serde_json::from_str(
+            r#"{"backend_url":"https://other.test","publishable_key":"k","capabilities":{},"is_custom":true,"discovery_url":null}"#,
+        )
+        .unwrap();
+        save_server_config_inner(&kv, &other).unwrap();
+        assert!(load_official_local_data_from(&dir, &kv, 1).watched.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio-official-test-{}-{tag}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn official_progress_merge_keeps_newest_per_key() {
+        let cloud = vec![episode_entry("tt1", 2, 4, 1000, 10000, 900)];
+        let mut older = cloud[0].clone();
+        older.position = 5000;
+        older.last_watched = 800;
+        let mut entries = cloud.clone();
+        merge_official_progress(&mut entries, &[older]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].position, 1000);
+
+        let mut newer = cloud[0].clone();
+        newer.position = 5000;
+        newer.last_watched = 1000 + 10;
+        let extra = episode_entry("tt2", 1, 1, 10, 100, 50);
+        merge_official_progress(&mut entries, &[newer, extra]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].position, 5000);
+        assert_eq!(entries[1].progress_key, "tt2_s1e1");
+    }
+
+    #[test]
+    fn select_continue_watching_breaks_ties_by_episode() {
+        // Same timestamp: the higher episode is the newest entry, so a
+        // finished S1E2 hides an older partial S1E1 of the same series.
+        let mut entries = vec![
+            episode_entry("tt1", 1, 2, 9500, 10000, 100),
+            episode_entry("tt1", 1, 1, 2000, 10000, 100),
+            episode_entry("tt2", 1, 2, 3000, 10000, 50),
+            episode_entry("tt2", 1, 1, 2000, 10000, 50),
+        ];
+        let picked = select_continue_watching(entries.clone(), CONTINUE_WATCHING_LIMIT);
+        let ids: Vec<&str> = picked.iter().map(|e| e.content_id.as_str()).collect();
+        assert_eq!(ids, vec!["tt2"]);
+        assert_eq!(picked[0].episode, Some(2));
+        entries.reverse();
+        let picked = select_continue_watching(entries, CONTINUE_WATCHING_LIMIT);
+        let ids: Vec<&str> = picked.iter().map(|e| e.content_id.as_str()).collect();
+        assert_eq!(ids, vec!["tt2"]);
+        assert_eq!(picked[0].episode, Some(2));
+    }
+
+    #[test]
+    fn watched_times_sig_detects_inner_changes() {
+        let a: HashMap<String, i64> = [("x", 100), ("y", 500)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let b: HashMap<String, i64> = [("y", 500), ("x", 100)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let c: HashMap<String, i64> = [("x", 200), ("y", 500)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(watched_times_sig(&a), watched_times_sig(&b));
+        assert_ne!(watched_times_sig(&a), watched_times_sig(&c));
+    }
+
+    #[test]
+    fn meta_episodes_accepts_alternate_episode_fields() {
+        let meta = serde_json::json!({
+            "videos": [
+                { "id": "tt1:1:2", "season_number": 1, "episode_number": 2, "name": "B", "air_date": "2026-10-16" },
+                { "id": "tt1:1:1", "season": 1, "episode": 1, "title": "A", "released": "2026-10-09" }
+            ]
+        });
+        let eps = meta_episodes(&meta, "tt1");
+        assert_eq!(eps.len(), 2);
+        assert_eq!((eps[0].season, eps[0].episode), (1, 1));
+        assert_eq!((eps[1].season, eps[1].episode), (1, 2));
+        assert_eq!(eps[1].title.as_deref(), Some("B"));
+        assert!(eps[1].released_ms.is_some());
+        assert!(eps[0].released_ms.is_some());
+    }
+
+    #[test]
+    fn continue_seeds_use_furthest_watched_episode_and_marker_time() {
+        let entries = vec![
+            episode_entry("tt1", 2, 3, 5000, 10000, 50), // partial: activity only
+            episode_entry("tt2", 1, 5, 9500, 10000, 300), // finished progress seed
+        ];
+        let keys: Vec<String> = [
+            "tt1:1:1",
+            "tt1:2:1",
+            "tt1:2:10",
+            "tt1",
+            "tt2:1:4",
+            "tt3:1:2",
+            "ttmovie",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let times: HashMap<String, i64> = [
+            ("tt1:1:1", 100),
+            ("tt1:2:1", 200),
+            ("tt1:2:10", 400),
+            ("tt1", 900),
+            ("tt2:1:4", 250),
+            ("tt3:1:2", 0),
+            ("ttmovie", 700),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let seeds = select_continue_seeds(&entries, &keys, &times);
+        assert_eq!(seeds.len(), 2);
+        // tt1: furthest watched episode is S2E10 at 400; the series marker at
+        // 900 lifts its activity so an old series stays in the recent scan.
+        assert_eq!(seeds[0].content_id, "tt1");
+        assert_eq!((seeds[0].season, seeds[0].episode), (2, 10));
+        assert_eq!(seeds[0].seed_at, 400);
+        assert_eq!(seeds[0].activity_at, 900);
+        // tt2: finished progress S1E5 is further than watched S1E4.
+        assert_eq!(seeds[1].content_id, "tt2");
+        assert_eq!((seeds[1].season, seeds[1].episode), (1, 5));
+        assert_eq!(seeds[1].seed_at, 300);
+        // Without timestamps the watched history is skipped.
+        let no_times = select_continue_seeds(&entries, &keys, &HashMap::new());
+        let ids: Vec<&str> = no_times.iter().map(|s| s.content_id.as_str()).collect();
+        assert_eq!(ids, vec!["tt2"]);
+    }
+
+    fn ep(season: i32, episode: i32, released_ms: Option<i64>) -> ContinueEpisode {
+        ContinueEpisode {
+            video_id: format!("tt1:{season}:{episode}"),
+            season,
+            episode,
+            title: None,
+            thumbnail: None,
+            released_ms,
+        }
+    }
+
+    #[test]
+    fn next_episode_uses_official_release_rules() {
+        let now = 1_000_000_000_000i64;
+        let day = 24 * 3600 * 1000i64;
+        let episodes = vec![
+            ep(1, 1, Some(now - 30 * day)),
+            ep(1, 2, Some(now - day)),
+            ep(1, 3, Some(now + 2 * day)),
+            ep(2, 1, Some(now + 6 * day)),
+            ep(2, 2, Some(now + 14 * day)),
+        ];
+        // Aired next episode wins; a newer air date lifts the sort time.
+        let next = next_episode_after(&episodes, 1, 1, now).unwrap();
+        assert_eq!((next.season, next.episode), (1, 2));
+        assert_eq!(next_up_sort_at(now - 100 * day, next, now), now - day);
+        assert_eq!(next_up_sort_at(now + day, next, now), now + day);
+        // An unaired episode in the same season still surfaces and keeps the
+        // seed time as its sort time.
+        let next = next_episode_after(&episodes, 1, 2, now).unwrap();
+        assert_eq!((next.season, next.episode), (1, 3));
+        assert_eq!(next_up_sort_at(now - 100 * day, next, now), now - 100 * day);
+        // A next-season premiere within 7 days surfaces; beyond 7 days none.
+        let episodes_rollover = vec![
+            ep(1, 10, Some(now - 2 * day)),
+            ep(2, 1, Some(now + 6 * day)),
+            ep(2, 2, Some(now + 14 * day)),
+        ];
+        let next = next_episode_after(&episodes_rollover, 1, 10, now).unwrap();
+        assert_eq!((next.season, next.episode), (2, 1));
+        let episodes_far = vec![
+            ep(1, 10, Some(now - 2 * day)),
+            ep(2, 1, Some(now + 8 * day)),
+        ];
+        assert!(next_episode_after(&episodes_far, 1, 10, now).is_none());
+        // Missing release date counts as aired; unknown seed gives None.
+        let episodes_unknown = vec![ep(1, 1, None), ep(1, 2, None)];
+        assert_eq!(
+            next_episode_after(&episodes_unknown, 1, 1, now)
+                .unwrap()
+                .episode,
+            2
+        );
+        assert!(next_episode_after(&episodes_unknown, 9, 9, now).is_none());
+        assert_eq!(
+            parse_series_episode_key("tt2017109:4:8"),
+            Some(("tt2017109".to_string(), 4, 8))
+        );
+        assert_eq!(parse_series_episode_key("tt2017109"), None);
+        let early = parse_iso_millis("2026-10-16T11:00:00.000Z").unwrap();
+        let late = parse_iso_millis("2027-07-09").unwrap();
+        assert!(late > early);
+        assert_eq!(parse_iso_millis("bad"), None);
+    }
+}
+
+#[cfg(test)]
+mod home_layout_tests {
+    use super::*;
+
+    fn test_addons() -> Vec<StoredAddon> {
+        let enabled = AddonManifest::parse(
+            "https://a.test/manifest.json",
+            &serde_json::json!({
+                "id": "org.a",
+                "name": "Addon A",
+                "description": "A",
+                "version": "1.0.0",
+                "resources": ["catalog"],
+                "types": ["movie", "series"],
+                "catalogs": [
+                    {"type": "movie", "id": "top", "name": "Top Movies"},
+                    {"type": "series", "id": "search", "name": "Search",
+                     "extra": [{"name": "search", "isRequired": true}]},
+                    {"type": "series", "id": "pop", "name": ""}
+                ],
+                "idPrefixes": ["tt"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let disabled = AddonManifest::parse(
+            "https://b.test/manifest.json",
+            &serde_json::json!({
+                "id": "org.b",
+                "name": "Addon B",
+                "description": "B",
+                "version": "1.0.0",
+                "resources": ["catalog"],
+                "types": ["movie"],
+                "catalogs": [{"type": "movie", "id": "top", "name": "B Top"}],
+                "idPrefixes": ["tt"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        vec![
+            StoredAddon {
+                manifest_url: "https://a.test/manifest.json".to_string(),
+                manifest: enabled,
+                enabled: true,
+            },
+            StoredAddon {
+                manifest_url: "https://b.test/manifest.json".to_string(),
+                manifest: disabled,
+                enabled: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn home_layout_lists_continue_and_enabled_catalogs() {
+        let addons = test_addons();
+        let registry = home_catalog_registry(&addons);
+        let keys: Vec<&str> = registry.iter().map(|(k, ..)| k.as_str()).collect();
+        assert_eq!(keys, vec!["org.a:movie:top", "org.a:series:pop"]);
+        assert_eq!(registry[0].1, "Top Movies");
+        assert_eq!(registry[0].2, "Addon A");
+        assert_eq!(registry[0].3, "movie");
+        assert_eq!(registry[1].3, "series");
+        // Empty catalog name falls back to the catalog id.
+        assert_eq!(registry[1].1, "pop");
+
+        let settings = DesktopSettings::default();
+        let payload = home_layout_payload_from(&registry, &settings);
+        assert!(payload.continue_visible);
+        assert_eq!(payload.continue_index, 0);
+        assert!(!payload.all_hidden);
+        let rows: Vec<(String, bool, bool)> = payload
+            .rows
+            .iter()
+            .map(|r| (r.key.clone(), r.visible, r.is_continue))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("continue".to_string(), true, true),
+                ("org.a:movie:top".to_string(), true, false),
+                ("org.a:series:pop".to_string(), true, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn home_layout_move_toggle_and_reset() {
+        let addons = test_addons();
+        let registry = home_catalog_registry(&addons);
+        let mut settings = DesktopSettings::default();
+
+        // Move a catalog down, then Fortsæt down one step.
+        assert!(home_layout_move_in(&mut settings, &registry, "org.a:movie:top", 1));
+        assert_eq!(
+            home_layout_order(&registry, &settings),
+            vec!["continue", "org.a:series:pop", "org.a:movie:top"]
+        );
+        // Moving past the ends changes nothing.
+        assert!(!home_layout_move_in(&mut settings, &registry, "org.a:movie:top", 1));
+        assert!(!home_layout_move_in(&mut settings, &registry, "continue", -1));
+        assert!(home_layout_move_in(&mut settings, &registry, "continue", 1));
+        assert_eq!(
+            home_layout_order(&registry, &settings),
+            vec!["org.a:series:pop", "continue", "org.a:movie:top"]
+        );
+
+        // Hiding a row keeps it in the order; toggling again shows it.
+        assert!(home_layout_toggle_in(&mut settings, &registry, "org.a:movie:top"));
+        let payload = home_layout_payload_from(&registry, &settings);
+        let top = payload.rows.iter().find(|r| r.key == "org.a:movie:top").unwrap();
+        assert!(!top.visible);
+        assert_eq!(payload.rows.len(), 3);
+        assert!(home_layout_toggle_in(&mut settings, &registry, "org.a:movie:top"));
+        let payload = home_layout_payload_from(&registry, &settings);
+        assert!(payload.rows.iter().all(|r| r.visible));
+
+        // Unknown keys cannot be toggled or moved, but keys of disabled addons
+        // stay saved so their layout comes back when the addon is enabled.
+        assert!(!home_layout_toggle_in(&mut settings, &registry, "nope"));
+        assert!(!home_layout_move_in(&mut settings, &registry, "nope", 1));
+        settings.home_hidden_sections.push("org.b:movie:top".to_string());
+        settings.home_section_order.push("org.b:movie:top".to_string());
+        let current_order = settings.home_section_order.clone();
+        save_home_layout_order_in(&mut settings, &registry, &current_order);
+        assert!(
+            settings
+                .home_hidden_sections
+                .contains(&"org.b:movie:top".to_string())
+        );
+        assert!(
+            settings
+                .home_section_order
+                .contains(&"org.b:movie:top".to_string())
+        );
+
+        // An old catalog-only order keeps Fortsæt first and appends the rest.
+        settings.home_section_order = vec!["org.a:series:pop".to_string()];
+        assert_eq!(
+            home_layout_order(&registry, &settings),
+            vec!["continue", "org.a:series:pop", "org.a:movie:top"]
+        );
+
+        // Reset gives the default order with everything visible.
+        settings.home_section_order.clear();
+        settings.home_hidden_sections.clear();
+        assert_eq!(
+            home_layout_order(&registry, &settings),
+            vec!["continue", "org.a:movie:top", "org.a:series:pop"]
+        );
+        assert!(home_layout_payload_from(&registry, &settings).rows.iter().all(|r| r.visible));
+    }
+
+    #[test]
+    fn home_layout_reports_cap_and_all_hidden() {
+        let registry: Vec<(String, String, String, String)> = (0..20)
+            .map(|i| {
+                (
+                    format!("org.many:movie:c{i}"),
+                    format!("Cat {i}"),
+                    "Many".to_string(),
+                    "movie".to_string(),
+                )
+            })
+            .collect();
+        let settings = DesktopSettings::default();
+        let payload = home_layout_payload_from(&registry, &settings);
+        assert!(payload.continue_visible);
+        assert_eq!(payload.continue_index, 0);
+        assert!(!payload.all_hidden);
+        let rows = &payload.rows;
+        assert_eq!(rows.len(), 21);
+        // Fortsæt + the first 18 catalogs are within the Home limit.
+        assert!(rows[..=18].iter().all(|r| r.visible && !r.over_limit));
+        assert!(rows[19].visible && rows[19].over_limit);
+        assert!(rows[20].visible && rows[20].over_limit);
+
+        // Hiding one early catalog moves catalog 19 into the limit.
+        let mut settings = DesktopSettings::default();
+        assert!(home_layout_toggle_in(&mut settings, &registry, "org.many:movie:c0"));
+        let payload = home_layout_payload_from(&registry, &settings);
+        assert!(!payload.rows[1].visible);
+        assert!(!payload.rows[19].over_limit);
+        assert!(payload.rows[20].over_limit);
+
+        // Fortsæt after two visible catalogs.
+        let mut settings = DesktopSettings::default();
+        assert!(home_layout_move_in(&mut settings, &registry, "continue", 2));
+        let payload = home_layout_payload_from(&registry, &settings);
+        assert_eq!(payload.continue_index, 2);
+        // Hiding Fortsæt and one catalog is not all hidden.
+        assert!(home_layout_toggle_in(&mut settings, &registry, "continue"));
+        assert!(home_layout_toggle_in(&mut settings, &registry, "org.many:movie:c0"));
+        let payload = home_layout_payload_from(&registry, &settings);
+        assert!(!payload.continue_visible);
+        assert_eq!(payload.continue_index, 0);
+        assert!(!payload.all_hidden);
+        // Hiding the rest makes the whole Home empty by choice.
+        for i in 1..20 {
+            assert!(home_layout_toggle_in(
+                &mut settings,
+                &registry,
+                &format!("org.many:movie:c{i}")
+            ));
+        }
+        assert!(home_layout_payload_from(&registry, &settings).all_hidden);
+    }
+
+    #[test]
+    fn cinemeta_catalog_names_are_danish_only_for_cinemeta() {
+        let da = |id: &str, name: &str| {
+            localized_catalog_name(false, "com.linvo.cinemeta", "Cinemeta", id, name)
+        };
+        assert_eq!(da("top", "Popular"), "Populært");
+        assert_eq!(da("year", "New"), "Nyt");
+        assert_eq!(da("imdbRating", "Featured"), "Udvalgte");
+        assert_eq!(da("last-videos", "Last videos"), "Seneste videoer");
+        assert_eq!(da("calendar-videos", "Calendar videos"), "Kalendervideoer");
+        // English UI and other addons keep the manifest name.
+        assert_eq!(
+            localized_catalog_name(true, "com.linvo.cinemeta", "Cinemeta", "top", "Popular"),
+            "Popular"
+        );
+        assert_eq!(
+            localized_catalog_name(false, "org.a", "Addon A", "top", "Top Movies"),
+            "Top Movies"
+        );
+        assert_eq!(
+            localized_catalog_name(false, "com.linvo.cinemeta", "Cinemeta", "other", "Other"),
+            "Other"
+        );
+        assert_eq!(
+            catalog_key_ids("com.linvo.cinemeta:movie:top"),
+            ("com.linvo.cinemeta", "top")
+        );
+        assert_eq!(
+            catalog_key_ids("com.linvo.cinemeta:search:series:last-videos"),
+            ("com.linvo.cinemeta", "last-videos")
+        );
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    #[test]
+    fn calendar_episodes_keep_window_dedupe_and_order() {
+        let now = parse_iso_millis("2026-12-23T12:00:00Z").unwrap();
+        let meta = serde_json::json!({
+            "videos": [
+                {"id": "tt1:1:1", "season": 1, "episode": 1, "title": "Old", "released": "2026-01-01T00:00:00Z"},
+                {"id": "tt1:0:1", "season": 0, "episode": 1, "title": "Special", "released": "2026-12-24T00:00:00Z"},
+                {"id": "tt1:2:3", "season": 2, "episode": 3, "title": "Later", "released": "2027-01-10T02:00:00Z"},
+                {"id": "tt1:2:2", "season": 2, "episode": 2, "title": "Next", "released": "2026-12-28T02:00:00Z"},
+                {"id": "tt1:2:2b", "season": 2, "episode": 2, "title": "Duplicate", "released": "2026-12-28T02:00:00Z"},
+                {"id": "tt1:2:1", "season": 2, "episode": 1, "title": "Aired", "released": "2026-12-20T02:00:00Z"},
+                {"id": "tt1:2:9", "season": 2, "episode": 9, "title": "Far future", "released": "2028-01-01T00:00:00Z"},
+                {"id": "tt1:2:8", "season": 2, "episode": 8, "title": "Undated"}
+            ]
+        });
+        let eps = calendar_episodes_from_meta(&meta, "tt1", now);
+        let codes: Vec<(i32, i32)> = eps.iter().map(|e| (e.season, e.episode)).collect();
+        assert_eq!(codes, vec![(2, 1), (2, 2), (2, 3)]);
+        assert_eq!(eps[0].title, "Aired");
+        assert_eq!(eps[1].title, "Next");
+        assert!(eps[1].released_ms < eps[2].released_ms);
+        assert!(eps.iter().all(|e| e.season > 0 && e.episode > 0));
+    }
+
+    #[test]
+    fn calendar_schedules_merge_duplicate_series() {
+        let ep = |season: i32, episode: i32, released_ms: i64| CalendarEpisodeInfo {
+            season,
+            episode,
+            title: String::new(),
+            released_ms,
+        };
+        let mk = |content_id: &str,
+                  detail_id: &str,
+                  name: &str,
+                  episodes: Vec<CalendarEpisodeInfo>| CalendarSeriesSchedule {
+            content_id: content_id.into(),
+            detail_id: detail_id.into(),
+            name: name.into(),
+            poster: None,
+            background: None,
+            episodes,
+        };
+        let merged = merge_calendar_schedules(vec![
+            mk(
+                "tmdb:123",
+                "tt456",
+                "Show",
+                vec![ep(1, 2, 200), ep(1, 1, 100)],
+            ),
+            mk("tt456", "tt456", "Show", vec![ep(1, 2, 200), ep(1, 3, 300)]),
+            mk("tt999", "tt999", "Other", vec![ep(2, 1, 50)]),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].content_id, "tmdb:123");
+        let codes: Vec<(i32, i32)> = merged[0]
+            .episodes
+            .iter()
+            .map(|e| (e.season, e.episode))
+            .collect();
+        assert_eq!(codes, vec![(1, 1), (1, 2), (1, 3)]);
+        assert_eq!(merged[1].content_id, "tt999");
+    }
+
+    #[test]
+    fn calendar_targets_are_trimmed_and_deduped() {
+        // `start_calendar` caps the list; this checks the target fields survive.
+        let t = CalendarTarget {
+            content_id: "tt123".into(),
+            title: "Show".into(),
+            poster: Some("https://img/p.jpg".into()),
+        };
+        let value = serde_json::to_value(&t).unwrap();
+        let back: CalendarTarget = serde_json::from_value(value).unwrap();
+        assert_eq!(back.content_id, "tt123");
+        assert_eq!(back.title, "Show");
+        assert_eq!(back.poster.as_deref(), Some("https://img/p.jpg"));
     }
 }

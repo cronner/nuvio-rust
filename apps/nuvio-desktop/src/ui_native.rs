@@ -5,7 +5,7 @@
 //! stays glued to the bottom of the main window.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,9 @@ use slint::{
 slint::include_modules!();
 
 use crate::bridge;
+use nuvio_core::integrations::floppy::{
+    FloppyAction, FloppyConnectionSummary, FloppyTarget,
+};
 
 #[cfg(target_os = "windows")]
 #[path = "ui_native_win.rs"]
@@ -41,18 +44,24 @@ mod win {
     pub fn hwnd_from_window(_w: &slint::Window) -> isize {
         0
     }
-    pub fn install_subclass(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
-    pub fn install_shell_hook(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
-    pub fn hook_bar_window(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
+    pub fn install_subclass(_hwnd: Hwnd, _tx: super::UiSender) {}
+    pub fn install_shell_hook(_hwnd: Hwnd, _tx: super::UiSender) {}
+    pub fn hook_bar_window(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn set_bar_height(_h: u32) {}
     pub fn release_bar() {}
-    pub fn hook_banner_window(_hwnd: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
+    pub fn hook_banner_window(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn set_banner_region(_w: u32, _h: u32, _radius: u32) {}
     pub fn set_banner_rect(_x: i32, _y: i32, _w: u32, _h: u32) {}
     pub fn release_banner() {}
-    pub fn hook_child_windows(_parent: Hwnd, _tx: std::sync::mpsc::Sender<super::Msg>) {}
+    pub fn hook_child_windows(_parent: Hwnd, _tx: super::UiSender) {}
     pub fn set_player_active(_on: bool) {}
     pub fn set_bar_menu_open(_on: bool) {}
+    pub fn set_tray_enabled(_hwnd: Hwnd, on: bool) -> bool { !on }
+    pub fn set_close_to_tray(_on: bool) {}
+    pub fn set_tray_lang(_en: bool) {}
+    pub fn tray_remove(_hwnd: Hwnd) {}
+    pub fn hide_main(_hwnd: Hwnd) {}
+    pub fn show_and_focus(_hwnd: Hwnd) {}
     pub fn release_subclass() {}
     pub fn client_geometry(_hwnd: Hwnd) -> Option<(i32, i32, u32, u32)> {
         None
@@ -69,6 +78,11 @@ mod win {
     pub fn local_date() -> Option<(i32, i32, i32)> {
         None
     }
+    pub fn local_date_at(ms: i64) -> Option<(i32, i32, i32)> {
+        Some(super::civil_from_days(
+            ms.div_euclid(super::CALENDAR_DAY_MS),
+        ))
+    }
     pub fn focus(_hwnd: Hwnd) {}
     pub fn focus_raw(_hwnd: Hwnd) {}
 }
@@ -82,6 +96,16 @@ const PAGE_STREAMS: i32 = 5;
 const PAGE_SETTINGS: i32 = 6;
 const PAGE_ADDONS: i32 = 7;
 const PAGE_CONTINUE: i32 = 8;
+const PAGE_CALENDAR: i32 = 9;
+
+/// Kalender page: days shown on each side of today, and the refresh interval
+/// before entering the page asks the addons again (the meta cache keeps the
+/// requests cheap in between).
+const CALENDAR_PAST_DAYS: i64 = 7;
+const CALENDAR_FUTURE_DAYS: i64 = 120;
+const CALENDAR_DAY_MS: i64 = 24 * 3600 * 1000;
+const CALENDAR_GRID_WEEKS: usize = 6;
+const CALENDAR_REFRESH_TTL: Duration = Duration::from_secs(300);
 
 const HISTORY_MAX: usize = 8;
 // All recent searches go into one row; the view wraps it like the poster grids.
@@ -129,6 +153,13 @@ pub(crate) enum NavAction {
     Forward,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TrayAction {
+    Show,
+    Hide,
+    Exit,
+}
+
 #[derive(Clone, Debug)]
 enum BarAct {
     PlayPause,
@@ -157,8 +188,17 @@ enum Msg {
     SignOut(Result<(), String>),
     ServerSaved(Result<(), String>),
     HomeAck(Result<crate::HomeCatalogStartAck, String>),
+    Calendar {
+        run_id: u64,
+        result: Result<crate::CalendarPayload, String>,
+    },
     SearchAck { seq: u64, result: Result<usize, String> },
     Detail(String, String, Result<Value, String>),
+    EpisodeOverviews {
+        content_id: String,
+        season: i32,
+        texts: Vec<String>,
+    },
     StreamAck { search_gen: u64, result: Result<usize, String> },
     NextStreamAck { search_gen: u64, result: Result<usize, String> },
     NextEp {
@@ -169,19 +209,22 @@ enum Msg {
     },
     WatchedKeys(Result<Vec<String>, String>),
     WatchedToggled(Result<bool, String>),
+    FloppyConnected(Result<FloppyConnectionSummary, String>),
+    FloppySynced(Result<crate::floppy::FloppySyncSummary, String>),
+    FloppyDiag(u64, Result<FloppyConnectionSummary, String>),
     LibraryPulled(Result<Vec<Value>, String>),
     LibraryToggled(Result<bool, String>),
     Addons(Result<Vec<crate::StoredAddon>, String>),
     AddonAdded(Result<Vec<crate::StoredAddon>, String>),
     AddonSubs(Result<Vec<AddonSubDto>, String>),
     SubtitleCues { generation: u64, result: Result<Vec<crate::player_assets::SubtitleCueItem>, String> },
-    SettingsSaved(Result<(), String>),
     UpdateChecked(Result<crate::updater::AppUpdateInfo, String>),
     UpdateInstalled(Result<(), String>),
     Image { url: String, result: Result<ImgPayload, String> },
     Video(VideoAction),
     Bar(BarAct),
     Nav(NavAction),
+    Tray(TrayAction),
 }
 
 /// Login page error. Stored so it can be shown again in the selected language.
@@ -231,8 +274,6 @@ struct MetaDto {
     description: Option<String>,
     #[serde(default)]
     genres: Vec<String>,
-    #[serde(default)]
-    runtime: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -265,7 +306,15 @@ struct CwCardDto {
     background: Option<String>,
     progress_percent: u8,
     position_ms: i64,
-    duration_ms: i64,
+    /// Unix ms of the last activity; used to order calendar series.
+    #[serde(default)]
+    last_watched: i64,
+    /// Meta id for the detail page (resolved IMDb id for `tmdb:` ids).
+    #[serde(default)]
+    detail_id: String,
+    /// "progress" (default), "next" (Next Up) or "done" (finished/caught up).
+    #[serde(default)]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +430,37 @@ struct PlayInfo {
 }
 
 #[derive(Clone)]
+struct FloppyPlaySession {
+    target: FloppyTarget,
+    started: bool,
+    paused: bool,
+}
+
+#[derive(Clone)]
+enum FloppyStatus {
+    Source,
+    Syncing,
+    Connected,
+    Synced {
+        watched: usize,
+        resume: usize,
+    },
+    Disconnected,
+    Error(String),
+}
+
+/// True when the Floppy diagnostics show nothing wrong (green status line).
+fn floppy_diag_is_clean(
+    failed_deliveries: u64,
+    behind_by: u64,
+    last_error: Option<&str>,
+) -> bool {
+    failed_deliveries == 0
+        && behind_by == 0
+        && last_error.map(str::trim).unwrap_or("").is_empty()
+}
+
+#[derive(Clone)]
 struct StreamChoice {
     provider: String,
     name: String,
@@ -419,8 +499,6 @@ struct DetailData {
     is_series: bool,
     title: String,
     backdrop_url: Option<String>,
-    meta_line: String,
-    overview: String,
     seasons: Vec<SeasonGroup>,
 }
 
@@ -436,9 +514,14 @@ struct GridSection {
     row_models: Vec<Rc<VecModel<CardItem>>>,
 }
 
+type SectionSpec = (String, String, Vec<CardItem>, Vec<Option<String>>);
+
 struct CardGrid {
     model: Rc<VecModel<Section>>,
     sections: Vec<GridSection>,
+    /// Image URL -> (section index, card index), so an arrived poster updates
+    /// only the cards that use it instead of scanning every section.
+    index: HashMap<String, Vec<(usize, usize)>>,
 }
 
 impl CardGrid {
@@ -446,12 +529,25 @@ impl CardGrid {
         Self {
             model: Rc::new(VecModel::from(Vec::<Section>::new())),
             sections: Vec::new(),
+            index: HashMap::new(),
         }
     }
 
     fn clear(&mut self) {
         self.sections.clear();
+        self.index.clear();
         self.model.set_vec(Vec::<Section>::new());
+    }
+
+    fn index_section(&mut self, sec_idx: usize) {
+        let Some(sec) = self.sections.get(sec_idx) else {
+            return;
+        };
+        for (i, url) in sec.urls.iter().enumerate() {
+            if let Some(u) = url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                self.index.entry(u.to_string()).or_default().push((sec_idx, i));
+            }
+        }
     }
 
     /// One row per section. The Slint FlexboxLayout wraps the cards to the
@@ -494,10 +590,12 @@ impl CardGrid {
         let (section, grid) = Self::build_section(title, subtitle, items, urls);
         self.model.push(section);
         self.sections.push(grid);
+        self.index_section(self.sections.len() - 1);
     }
 
-    fn set_sections(&mut self, list: Vec<(String, String, Vec<CardItem>, Vec<Option<String>>)>) {
+    fn set_sections(&mut self, list: Vec<SectionSpec>) {
         self.sections.clear();
+        self.index.clear();
         let mut out = Vec::new();
         for (title, subtitle, items, urls) in list {
             if items.is_empty() {
@@ -506,21 +604,28 @@ impl CardGrid {
             let (section, grid) = Self::build_section(title, subtitle, items, urls);
             out.push(section);
             self.sections.push(grid);
+            self.index_section(self.sections.len() - 1);
         }
         self.model.set_vec(out);
     }
 
     fn apply_image(&mut self, url: &str, image: &Image) {
-        for sec in &mut self.sections {
-            for (i, u) in sec.urls.iter().enumerate() {
-                if u.as_deref() == Some(url) {
-                    if let Some(item) = sec.items.get_mut(i) {
-                        item.image = image.clone();
-                        if let Some(m) = sec.row_models.first() {
-                            m.set_row_data(i, item.clone());
-                        }
-                    }
-                }
+        let Some(locs) = self.index.get(url).cloned() else {
+            return;
+        };
+        for (si, ii) in locs {
+            let Some(sec) = self.sections.get_mut(si) else {
+                continue;
+            };
+            if sec.urls.get(ii).and_then(|u| u.as_deref()).map(str::trim) != Some(url) {
+                continue;
+            }
+            let Some(item) = sec.items.get_mut(ii) else {
+                continue;
+            };
+            item.image = image.clone();
+            if let Some(m) = sec.row_models.first() {
+                m.set_row_data(ii, item.clone());
             }
         }
     }
@@ -556,6 +661,378 @@ fn unix_ms() -> i64 {
 
 fn shared(s: &str) -> SharedString {
     SharedString::from(s.to_string())
+}
+
+// ----- calendar dates -----
+// Dates use days since 1970-01-01 in local time, so episodes group under the
+// day they air where the user lives.
+
+const MONTHS_DA: [&str; 12] = [
+    "januar", "februar", "marts", "april", "maj", "juni", "juli", "august",
+    "september", "oktober", "november", "december",
+];
+const MONTHS_EN: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December",
+];
+const WEEKDAYS_SHORT_DA: [&str; 7] = ["Man", "Tir", "Ons", "Tor", "Fre", "Lør", "Søn"];
+const WEEKDAYS_SHORT_EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKDAYS_LONG_DA: [&str; 7] = [
+    "Mandag", "Tirsdag", "Onsdag", "Torsdag", "Fredag", "Lørdag", "Søndag",
+];
+const WEEKDAYS_LONG_EN: [&str; 7] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+];
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Civil date (year, month, day) for days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i32, i32, i32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    (y as i32, m as i32, d as i32)
+}
+
+/// Weekday index with Monday = 0 (1970-01-01 was a Thursday).
+fn weekday_index(epoch_day: i64) -> usize {
+    (epoch_day + 3).rem_euclid(7) as usize
+}
+
+fn calendar_month_index(year: i32, month: i32) -> i32 {
+    year * 12 + month - 1
+}
+
+fn calendar_month_from_index(idx: i32) -> (i32, i32) {
+    (idx.div_euclid(12), idx.rem_euclid(12) + 1)
+}
+
+fn calendar_month_of_day(day: i64) -> i32 {
+    let (y, m, _) = civil_from_days(day);
+    calendar_month_index(y, m)
+}
+
+fn days_in_month(year: i32, month: i32) -> i64 {
+    let next = if month >= 12 {
+        days_from_civil(year as i64 + 1, 1, 1)
+    } else {
+        days_from_civil(year as i64, month as i64 + 1, 1)
+    };
+    next - days_from_civil(year as i64, month as i64, 1)
+}
+
+/// Today as a local epoch day.
+fn calendar_today() -> i64 {
+    match win::local_date() {
+        Some((y, m, d)) if y > 0 && (1..=12).contains(&m) && (1..=31).contains(&d) => {
+            days_from_civil(y as i64, m as i64, d as i64)
+        }
+        _ => unix_ms().div_euclid(CALENDAR_DAY_MS),
+    }
+}
+
+/// Local epoch day for a UTC Unix timestamp in milliseconds.
+fn local_day_of(ms: i64) -> i64 {
+    match win::local_date_at(ms) {
+        Some((y, m, d)) if y > 0 && (1..=12).contains(&m) && (1..=31).contains(&d) => {
+            days_from_civil(y as i64, m as i64, d as i64)
+        }
+        _ => ms.div_euclid(CALENDAR_DAY_MS),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn lower_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// "December 2026" in the selected language.
+fn format_month(en: bool, year: i32, month: i32) -> String {
+    let idx = (month - 1).clamp(0, 11) as usize;
+    let name = if en { MONTHS_EN[idx] } else { MONTHS_DA[idx] };
+    format!("{} {year}", capitalize(name))
+}
+
+/// "Tirsdag 23. december" / "Tuesday, December 23". Includes the year when it
+/// differs from today's year.
+fn format_full_date(en: bool, epoch_day: i64, today: i64) -> String {
+    let (y, m, d) = civil_from_days(epoch_day);
+    let (ty, _, _) = civil_from_days(today);
+    let wd = weekday_index(epoch_day);
+    let mi = (m - 1).clamp(0, 11) as usize;
+    if en {
+        if y == ty {
+            format!("{}, {} {d}", WEEKDAYS_LONG_EN[wd], MONTHS_EN[mi])
+        } else {
+            format!("{}, {} {d}, {y}", WEEKDAYS_LONG_EN[wd], MONTHS_EN[mi])
+        }
+    } else if y == ty {
+        format!("{} {d}. {}", WEEKDAYS_LONG_DA[wd], MONTHS_DA[mi])
+    } else {
+        format!("{} {d}. {} {y}", WEEKDAYS_LONG_DA[wd], MONTHS_DA[mi])
+    }
+}
+
+/// Like `format_full_date`, with a lowercase weekday in Danish sentences.
+fn format_day_sentence(en: bool, epoch_day: i64, today: i64) -> String {
+    let s = format_full_date(en, epoch_day, today);
+    if en { s } else { lower_first(&s) }
+}
+
+fn relative_day(en: bool, day: i64, today: i64) -> Option<&'static str> {
+    match day - today {
+        0 => Some(if en { "Today" } else { "I dag" }),
+        1 => Some(if en { "Tomorrow" } else { "I morgen" }),
+        -1 => Some(if en { "Yesterday" } else { "I går" }),
+        _ => None,
+    }
+}
+
+fn calendar_day_title(en: bool, day: i64, today: i64) -> String {
+    let date = format_full_date(en, day, today);
+    match relative_day(en, day, today) {
+        Some(rel) if en => format!("{rel} · {date}"),
+        Some(rel) => format!("{rel} · {}", lower_first(&date)),
+        None => date,
+    }
+}
+
+/// One scheduled episode of a series the user is watching.
+#[derive(Clone)]
+struct CalendarEntry {
+    content_id: String,
+    detail_id: String,
+    series: String,
+    poster: Option<String>,
+    season: i32,
+    episode: i32,
+    episode_title: String,
+    released_ms: i64,
+    day: i64,
+}
+
+fn merge_calendar_target(
+    map: &mut HashMap<String, (i64, crate::CalendarTarget)>,
+    target: crate::CalendarTarget,
+    sort_at: i64,
+) {
+    let id = target.content_id.trim().to_string();
+    if id.is_empty() {
+        return;
+    }
+    let entry = map.entry(id.clone()).or_insert_with(|| {
+        (
+            0,
+            crate::CalendarTarget {
+                content_id: id,
+                title: String::new(),
+                poster: None,
+            },
+        )
+    });
+    if !target.title.trim().is_empty() {
+        entry.1.title = target.title;
+    }
+    if entry.1.poster.is_none() {
+        entry.1.poster = target.poster;
+    }
+    entry.0 = entry.0.max(sort_at);
+}
+
+/// Series from the local library JSON (movies are skipped). `added_at`
+/// orders library-only series after watched ones.
+fn calendar_library_series(items: &[Value]) -> Vec<(i64, crate::CalendarTarget)> {
+    let mut out = Vec::new();
+    for item in items {
+        let Some(id) = item
+            .get("content_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ctype = item
+            .get("content_type")
+            .or_else(|| item.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("movie");
+        if !(ctype.eq_ignore_ascii_case("series") || ctype.eq_ignore_ascii_case("tv")) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let poster = item
+            .get("poster")
+            .or_else(|| item.get("poster_url"))
+            .or_else(|| item.get("image"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let added_at = item.get("added_at").and_then(Value::as_i64).unwrap_or(0);
+        out.push((
+            added_at,
+            crate::CalendarTarget {
+                content_id: id.to_string(),
+                title,
+                poster,
+            },
+        ));
+    }
+    out
+}
+
+/// Merges the selected calendar sources, newest first, capped at
+/// `CALENDAR_MAX_SERIES`. Watching and Library entries with the same
+/// content id become one series.
+fn build_calendar_targets(
+    watching: Vec<(i64, crate::CalendarTarget)>,
+    library_items: &[Value],
+    include_watching: bool,
+    include_library: bool,
+) -> Vec<crate::CalendarTarget> {
+    let mut map: HashMap<String, (i64, crate::CalendarTarget)> = HashMap::new();
+    if include_watching {
+        for (sort_at, target) in watching {
+            merge_calendar_target(&mut map, target, sort_at);
+        }
+    }
+    if include_library {
+        for (sort_at, target) in calendar_library_series(library_items) {
+            merge_calendar_target(&mut map, target, sort_at);
+        }
+    }
+    let mut list: Vec<(i64, crate::CalendarTarget)> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.content_id.cmp(&b.1.content_id))
+    });
+    list.truncate(crate::CALENDAR_MAX_SERIES);
+    list.into_iter().map(|(_, target)| target).collect()
+}
+
+/// Flattens the backend schedules into dated entries inside the display
+/// window (7 days back, 120 days ahead), one per series/season/episode.
+fn build_calendar_entries(
+    series: &[crate::CalendarSeriesSchedule],
+    today: i64,
+) -> Vec<CalendarEntry> {
+    let min_day = today - CALENDAR_PAST_DAYS;
+    let max_day = today + CALENDAR_FUTURE_DAYS;
+    let mut seen: HashSet<(String, i32, i32)> = HashSet::new();
+    let mut out = Vec::new();
+    for s in series {
+        let detail_id = if s.detail_id.trim().is_empty() {
+            s.content_id.clone()
+        } else {
+            s.detail_id.clone()
+        };
+        let name = if s.name.trim().is_empty() {
+            s.content_id.clone()
+        } else {
+            s.name.clone()
+        };
+        for ep in &s.episodes {
+            if ep.released_ms <= 0 || ep.season <= 0 || ep.episode <= 0 {
+                continue;
+            }
+            let day = local_day_of(ep.released_ms);
+            if day < min_day || day > max_day {
+                continue;
+            }
+            if !seen.insert((s.content_id.clone(), ep.season, ep.episode)) {
+                continue;
+            }
+            out.push(CalendarEntry {
+                content_id: s.content_id.clone(),
+                detail_id: detail_id.clone(),
+                series: name.clone(),
+                poster: s.poster.clone().or_else(|| s.background.clone()),
+                season: ep.season,
+                episode: ep.episode,
+                episode_title: ep.title.trim().to_string(),
+                released_ms: ep.released_ms,
+                day,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.day
+            .cmp(&b.day)
+            .then_with(|| a.released_ms.cmp(&b.released_ms))
+            .then_with(|| a.series.to_lowercase().cmp(&b.series.to_lowercase()))
+            .then_with(|| (a.season, a.episode).cmp(&(b.season, b.episode)))
+    });
+    out
+}
+
+/// 42 cells (6 weeks, Monday first) for the displayed month.
+fn build_calendar_cells(
+    year: i32,
+    month: i32,
+    today: i64,
+    selected: i64,
+    entries: &[CalendarEntry],
+) -> Vec<CalendarCell> {
+    let first = days_from_civil(year as i64, month as i64, 1);
+    let start = first - weekday_index(first) as i64;
+    let mut cells = Vec::with_capacity(CALENDAR_GRID_WEEKS * 7);
+    for i in 0..(CALENDAR_GRID_WEEKS * 7) {
+        let day = start + i as i64;
+        let (cy, cm, cd) = civil_from_days(day);
+        let count = entries.iter().filter(|e| e.day == day).count();
+        cells.push(CalendarCell {
+            day: shared(&cd.to_string()),
+            epoch_day: day as i32,
+            in_month: cy == year && cm == month,
+            today: day == today,
+            selected: day == selected,
+            has_episodes: count > 0,
+            count_text: shared(&count.to_string()),
+        });
+    }
+    cells
+}
+
+fn next_calendar_day(entries: &[CalendarEntry], after: i64) -> Option<i64> {
+    entries
+        .iter()
+        .map(|e| e.day)
+        .filter(|d| *d > after)
+        .min()
 }
 
 /// Network errors come from the HTTP library in English.
@@ -634,6 +1111,21 @@ fn translate_error_da(msg: &str) -> String {
         "Missing content_id" => Some("Mangler indhold-id."),
         "Empty stream URL." => Some("Tom stream-URL."),
         "Manifest root must be an object" => Some("Manifestet skal være et JSON-objekt."),
+        "Invalid Floppy server URL." => Some("Ugyldig Floppy-server-URL."),
+        "Floppy token is invalid or revoked." => Some("Floppy-token er ugyldig eller tilbagekaldt."),
+        "Floppy token lacks the required permission." => {
+            Some("Floppy-token mangler den nødvendige tilladelse.")
+        }
+        "Floppy sync is initializing. Try again shortly." => {
+            Some("Floppy-synkroniseringen starter. Prøv igen om lidt.")
+        }
+        "Floppy sync state expired. The sync was restarted." => {
+            Some("Floppy-synkroniseringen er udløbet. Prøv igen.")
+        }
+        "Floppy could not find the title." => Some("Floppy kunne ikke finde titlen."),
+        "Floppy rejected the request." => Some("Floppy afviste forespørgslen."),
+        "Floppy is not configured." => Some("Floppy er ikke forbundet."),
+        "Missing Floppy server URL or token." => Some("Skriv Floppy-server og token."),
         _ => None,
     };
     if let Some(da) = exact {
@@ -642,13 +1134,22 @@ fn translate_error_da(msg: &str) -> String {
     if m.to_lowercase().starts_with("password is known to be weak") {
         return "Adgangskoden er for svag. Vælg en stærkere adgangskode.".to_string();
     }
-    if let Some(rest) = m.strip_prefix("Failed to open '") {
-        if let Some((bin, err)) = rest.split_once("': ") {
-            return format!(
-                "Kunne ikke starte ekstern afspiller ({bin}): {}",
-                translate_error_da(err)
-            );
-        }
+    if let Some(rest) = m.strip_prefix("Failed to open '")
+        && let Some((bin, err)) = rest.split_once("': ")
+    {
+        return format!(
+            "Kunne ikke starte ekstern afspiller ({bin}): {}",
+            translate_error_da(err)
+        );
+    }
+    if let Some(rest) = m.strip_prefix("Floppy server error (") {
+        return format!("Floppy-serverfejl ({rest}");
+    }
+    if let Some(rest) = m.strip_prefix("Could not reach Floppy: ") {
+        return format!("Kunne ikke få forbindelse til Floppy: {}", translate_network_da(rest));
+    }
+    if let Some(rest) = m.strip_prefix("Invalid response from Floppy: ") {
+        return format!("Ugyldigt svar fra Floppy: {rest}");
     }
     if let Some(rest) = m.strip_prefix("Invalid server discovery document: ") {
         return format!("Ugyldigt svar fra serveropslaget: {rest}");
@@ -695,12 +1196,12 @@ fn translate_error_da(msg: &str) -> String {
     if let Some(rest) = m.strip_prefix("HTTP error: ") {
         return translate_network_da(rest);
     }
-    if let Some(rest) = m.strip_prefix("HTTP ") {
-        if let Some((code, body)) = rest.split_once(": ") {
-            if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) {
-                return format!("HTTP-fejl {code}: {body}");
-            }
-        }
+    if let Some(rest) = m.strip_prefix("HTTP ")
+        && let Some((code, body)) = rest.split_once(": ")
+        && !code.is_empty()
+        && code.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("HTTP-fejl {code}: {body}");
     }
     if let Some(rest) = m.strip_prefix("For security purposes, you can only request this after ") {
         if let Some(secs) = rest.strip_suffix(" seconds") {
@@ -750,6 +1251,9 @@ fn load_icons(ico: Ico) {
     ico.set_search(svg(include_bytes!("../ui-native/icons/search.svg")));
     ico.set_library(svg(include_bytes!("../ui-native/icons/library.svg")));
     ico.set_continue_watching(svg(include_bytes!("../ui-native/icons/continue.svg")));
+    ico.set_calendar(svg(include_bytes!("../ui-native/icons/calendar.svg")));
+    ico.set_chevron_left(svg(include_bytes!("../ui-native/icons/chevron-left.svg")));
+    ico.set_chevron_right(svg(include_bytes!("../ui-native/icons/chevron-right.svg")));
     ico.set_settings(svg(include_bytes!("../ui-native/icons/settings.svg")));
     ico.set_logout(svg(include_bytes!("../ui-native/icons/logout.svg")));
     ico.set_login(svg(include_bytes!("../ui-native/icons/login.svg")));
@@ -1086,10 +1590,8 @@ fn vstr(v: &Value, keys: &[&str]) -> Option<String> {
                 }
             } else if let Some(n) = val.as_i64() {
                 return Some(n.to_string());
-            } else if let Some(f) = val.as_f64() {
-                if f > 0.0 {
-                    return Some(format!("{}", f as i64));
-                }
+            } else if let Some(f) = val.as_f64() && f > 0.0 {
+                return Some(format!("{}", f as i64));
             }
         }
     }
@@ -1136,7 +1638,7 @@ fn is_svg_data(bytes: &[u8]) -> bool {
 fn prune_image_cache() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static WRITES: AtomicU64 = AtomicU64::new(0);
-    if WRITES.fetch_add(1, Ordering::Relaxed) % 40 != 0 {
+    if !WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(40) {
         return;
     }
     let dir = crate::bridge::state_ref().paths.cache_dir.join("img_cache");
@@ -1145,14 +1647,12 @@ fn prune_image_cache() {
     };
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf, u64)> = Vec::new();
     for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                files.push((
-                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-                    entry.path(),
-                    meta.len(),
-                ));
-            }
+        if let Ok(meta) = entry.metadata() && meta.is_file() {
+            files.push((
+                meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                entry.path(),
+                meta.len(),
+            ));
         }
     }
     const MAX_FILES: usize = 4000;
@@ -1198,10 +1698,10 @@ async fn fetch_image(
     // backdrops and addon logos are decoded once and then load from disk on
     // later runs.
     let svg_file = image_cache_file(url, max_w, "svg");
-    if let Ok(bytes) = tokio::fs::read(&svg_file).await {
-        if is_svg_data(&bytes) {
-            return Ok(ImgPayload::Svg(bytes));
-        }
+    if let Ok(bytes) = tokio::fs::read(&svg_file).await
+        && is_svg_data(&bytes)
+    {
+        return Ok(ImgPayload::Svg(bytes));
     }
     let cache_file = image_cache_file(url, max_w, "jpg");
     if let Ok(bytes) = tokio::fs::read(&cache_file).await {
@@ -1270,11 +1770,10 @@ fn apply_labels(app: &AppWindow, en: bool) {
     ));
     l.set_btn_save_server(t("Gem", "Save"));
     l.set_btn_reset_server(t("Nulstil", "Reset"));
-    l.set_device_link(t("Tilknyt enhed", "Link device"));
-    l.set_device_open(t("Åbn side", "Open page"));
     l.set_lang_switch(t("English", "Dansk"));
     l.set_nav_home(t("Hjem", "Home"));
     l.set_nav_continue(t("Fortsæt", "Continue"));
+    l.set_nav_calendar(t("Kalender", "Calendar"));
     l.set_nav_search(t("Søg", "Search"));
     l.set_nav_library(t("Bibliotek", "Library"));
     l.set_nav_settings(t("Indstillinger", "Settings"));
@@ -1286,6 +1785,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Du er ikke i gang med noget endnu.",
         "You are not watching anything right now.",
     ));
+    l.set_calendar_today(t("I dag", "Today"));
+    l.set_calendar_day_empty(t("Ingen afsnit denne dag.", "No episodes on this day."));
     l.set_home_loading(t("Indlæser…", "Loading…"));
     l.set_home_empty_title(t("Intet indhold endnu", "No content yet"));
     l.set_home_empty_body(t(
@@ -1298,49 +1799,22 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Search for movies and series…",
     ));
     l.set_btn_search(t("Søg", "Search"));
-    l.set_search_hint(t(
-        "Skriv mindst 2 tegn og tryk Enter.",
-        "Type at least 2 characters and press Enter.",
-    ));
-    l.set_search_searching(t("Søger…", "Searching…"));
-    l.set_search_nothing(t("Ingen resultater.", "No results."));
-    l.set_search_no_addons(t(
-        "Ingen addons understøtter søgning.",
-        "No addons support search.",
-    ));
     l.set_search_recent(t("Seneste søgninger", "Recent searches"));
     l.set_search_clear(t("Ryd", "Clear"));
     l.set_library_empty(t("Dit bibliotek er tomt.", "Your library is empty."));
-    l.set_library_movies(t("Film", "Movies"));
-    l.set_library_series(t("Serier", "Series"));
     l.set_back(t("Tilbage", "Back"));
     l.set_loading(t("Indlæser…", "Loading…"));
-    l.set_play(t("Afspil", "Play"));
-    l.set_resume(t("Fortsæt", "Resume"));
-    l.set_add_library(t("Tilføj til bibliotek", "Add to library"));
-    l.set_in_library(t("I bibliotek", "In library"));
-    l.set_mark_watched(t("Markér set", "Mark watched"));
-    l.set_mark_unwatched(t("Markér uset", "Mark unwatched"));
-    l.set_watched_chip(t("Set", "Watched"));
     l.set_episodes(t("Afsnit", "Episodes"));
-    l.set_season(t("Sæson", "Season"));
-    l.set_specials(t("Ekstra", "Specials"));
     l.set_no_episodes(t("Ingen afsnit fundet.", "No episodes found."));
-    l.set_overview(t("Handling", "Overview"));
-    l.set_streams_title(t("Streams", "Streams"));
     l.set_streams_loading(t("Søger efter streams…", "Searching for streams…"));
     l.set_streams_none(t("Ingen streams fundet.", "No streams found."));
-    l.set_streams_scrapers(t("Scrapere", "Scrapers"));
     l.set_streams_not_playable(t("Kan ikke afspilles", "Not playable"));
-    l.set_streams_play(t("Afspil", "Play"));
-    l.set_streams_resume(t("Fortsæt", "Resume"));
     l.set_settings_language(t("Sprog", "Language"));
     l.set_settings_descriptions(t("Beskrivelser", "Descriptions"));
     l.set_descriptions_note(t(
-        "Dansk bruger danske beskrivelser fra dansk Wikipedia, når der findes en artikel; ellers vises den engelske tekst. Afsnitsbeskrivelser er stadig engelske.",
-        "Danish uses descriptions from Danish Wikipedia when an article exists; otherwise the English text is shown. Episode descriptions stay in English.",
+        "Dansk bruger først den danske beskrivelse fra dansk Wikipedia, når der findes en artikel. Ellers bliver den engelske beskrivelse oversat automatisk til dansk. Det gælder også afsnitsbeskrivelser, når en sæson vises.",
+        "Danish first uses the Danish description from Danish Wikipedia when an article exists. Otherwise the English description is translated to Danish automatically. This also applies to episode descriptions when a season is shown.",
     ));
-    l.set_settings_playback(t("Afspilning", "Playback"));
     l.set_settings_gpu(t("GPU til video", "Video GPU"));
     l.set_gpu_auto(t("Automatisk", "Automatic"));
     l.set_settings_buffer(t("Buffer", "Buffer"));
@@ -1350,15 +1824,60 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Hvor meget video afspilleren henter på forhånd. En større buffer giver mere ro på ustabilt netværk, men bruger mere hukommelse. Til 4K med høj datatakt (remux) anbefales 384 MB eller 768 MB. Gælder næste afspilning.",
         "How much video the player fetches ahead. A larger buffer is steadier on unstable networks but uses more memory. For high-bitrate 4K (remux), 384 MB or 768 MB is recommended. Applies to the next playback.",
     ));
+    l.set_settings_tray(t("Systembakke", "System tray"));
+    l.set_settings_tray_note(t(
+        "Hold appen kørende i systembakken ved proceslinjen.",
+        "Keep the app running in the system tray by the taskbar.",
+    ));
+    l.set_tray_icon_label(t("Ikon i systembakken", "Tray icon"));
+    l.set_tray_icon_note(t(
+        "Minimér lægger appen i systembakken i stedet for på proceslinjen.",
+        "Minimize hides the app in the system tray instead of the taskbar.",
+    ));
+    l.set_tray_close_label(t("Luk til systembakken", "Close to tray"));
+    l.set_tray_close_note(t(
+        "Luk skjuler vinduet, så appen kører videre. Højreklik på ikonet for at åbne eller afslutte.",
+        "Close hides the window and keeps the app running. Right-click the icon to open or exit.",
+    ));
     l.set_settings_server(t("Server", "Server"));
     l.set_settings_server_note(t(
         "Skift server og log ind igen. Nulstil bruger den officielle server.",
         "Change server and sign in again. Reset uses the official server.",
     ));
     l.set_settings_account(t("Konto", "Account"));
+    l.set_account_connected(t("Forbundet", "Connected"));
+    l.set_account_not_connected(t("Ikke forbundet", "Not connected"));
     l.set_settings_about(t("Om", "About"));
     l.set_settings_addons(t("Addons", "Addons"));
     l.set_settings_addons_open(t("Administrer addons", "Manage addons"));
+    l.set_settings_home(t("Hjem", "Home"));
+    l.set_settings_home_note(t(
+        "Vælg hvilke sektioner der skal vises på Hjem, og i hvilken rækkefølge. Slå en sektion fra for at skjule den.",
+        "Choose which sections to show on Home, and in what order. Turn a section off to hide it.",
+    ));
+    l.set_settings_home_empty(t(
+        "Ingen kataloger fundet. Tilføj eller slå en addon til.",
+        "No catalogs found. Add or enable an addon.",
+    ));
+    l.set_settings_home_reset(t("Nulstil", "Reset"));
+    l.set_settings_calendar(t("Kalender", "Calendar"));
+    l.set_settings_calendar_note(t(
+        "Vælg hvilke serier kalenderen skal vise. Ændringer slår igennem næste gang, du åbner Kalender.",
+        "Choose which series the calendar shows. Changes apply next time you open Calendar.",
+    ));
+    l.set_calendar_include_watching_label(t("Igangværende serier", "In-progress series"));
+    l.set_calendar_include_watching_note(t(
+        "Serier, du er i gang med eller følger med i. Samme som Fortsæt.",
+        "Series you are watching or following. Same as Continue.",
+    ));
+    l.set_calendar_include_library_label(t("Bibliotek", "Library"));
+    l.set_calendar_include_library_note(t(
+        "Vis også kommende afsnit for serier i dit bibliotek.",
+        "Also show upcoming episodes for series in your library.",
+    ));
+    l.set_home_layout_on(t("Vist", "Shown"));
+    l.set_home_layout_off(t("Skjult", "Hidden"));
+    l.set_home_layout_limit(t("Vises ikke (maks. 18)", "Not shown (max 18)"));
     l.set_update_now(t("Opdater", "Update"));
     l.set_update_later(t("Senere", "Later"));
     l.set_update_check(t("Tjek for opdatering", "Check for updates"));
@@ -1369,8 +1888,6 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_addons_remove(t("Fjern", "Remove"));
     l.set_addons_active(t("Aktiv", "Active"));
     l.set_addons_disabled(t("Slået fra", "Disabled"));
-    l.set_addons_move_up(t("Op", "Up"));
-    l.set_addons_move_down(t("Ned", "Down"));
     l.set_addons_refresh(t("Opdater", "Refresh"));
     l.set_addons_stat_total(t("Addons", "Addons"));
     l.set_addons_stat_active(t("Aktive", "Active"));
@@ -1378,6 +1895,25 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_addons_add_title(t("Tilføj addon", "Add addon"));
     l.set_addons_installed(t("Installerede", "Installed"));
     l.set_addons_configurable(t("Kan konfigureres", "Configurable"));
+    l.set_settings_floppy(t("Floppy", "Floppy"));
+    l.set_settings_floppy_note(t(
+        "Synkroniser set-status og fortsæt-positioner med din Floppy-server. Brug et app-token fra Floppy under Indstillinger → Integrationer.",
+        "Sync watched state and resume positions with your Floppy server. Use an app token from Floppy under Settings → Integrations.",
+    ));
+    l.set_floppy_url_placeholder(t("https://floppy.eksempel.dk", "https://floppy.example.com"));
+    l.set_floppy_token_placeholder(t("App-token (flp_…)", "App token (flp_…)"));
+    l.set_floppy_connect(t("Forbind", "Connect"));
+    l.set_floppy_sync(t("Synkroniser nu", "Sync now"));
+    l.set_floppy_disconnect(t("Afbryd", "Disconnect"));
+    l.set_floppy_connected(t("Forbundet", "Connected"));
+    l.set_floppy_not_connected(t("Ikke forbundet", "Not connected"));
+    l.set_floppy_connecting(t("Forbinder…", "Connecting…"));
+    l.set_floppy_connection_error(t("Forbindelsesfejl", "Connection error"));
+    l.set_floppy_server(t("Server", "Server"));
+    l.set_floppy_token_saved(t(
+        "Token er gemt og skjult",
+        "Token is saved and hidden",
+    ));
 }
 
 /// Window title of the player bar (shown in Alt+Tab and the taskbar).
@@ -1396,22 +1932,14 @@ fn player_labels(en: bool) -> PlayerLabels {
     PlayerLabels {
         audio: t("Lyd", "Audio"),
         subtitles: t("Undertekster", "Subtitles"),
-        speed: t("Hastighed", "Speed"),
         audio_title: t("Lydspor", "Audio tracks"),
         subtitles_title: t("Undertekster", "Subtitles"),
         speed_title: t("Afspilningshastighed", "Playback speed"),
-        loading: t("Indlæser…", "Loading…"),
-        buffering: t("Bufferer…", "Buffering…"),
         fullscreen: t("Fuldskærm", "Fullscreen"),
         exit_fullscreen: t("Forlad fuldskærm", "Exit fullscreen"),
         next_episode: t("Næste afsnit", "Next episode"),
         watch: t("Se", "Watch"),
-        close: t("Luk", "Close"),
-        play: t("Afspil", "Play"),
-        pause: t("Pause", "Pause"),
-        volume: t("Lyd", "Volume"),
         no_tracks: t("Ingen spor fundet.", "No tracks found."),
-        close_menu: t("Luk", "Close"),
         delay: t("Forsinkelse", "Delay"),
         reset: t("Nulstil", "Reset"),
         auto_sync: t("Auto-synk", "Auto Sync"),
@@ -1429,7 +1957,7 @@ struct Ctl {
     bar: Rc<PlayerBar>,
     banner: Rc<NextBanner>,
     rt: tokio::runtime::Handle,
-    tx: Sender<Msg>,
+    tx: UiSender,
     rx_msg: Receiver<Msg>,
     rx_ui: Receiver<bridge::UiEvent>,
     img_client: reqwest::Client,
@@ -1441,6 +1969,9 @@ struct Ctl {
     /// True while the backend session is a guest session
     /// (`AuthStatusResponse::is_guest`), not derived from the email.
     account_is_guest: bool,
+    /// True while signed in to a Nuvio account on the configured server
+    /// (`AuthStatusResponse::signed_in`), not for guests.
+    account_connected: bool,
     account_profile: String,
     account_label: String,
     account_text: String,
@@ -1452,6 +1983,10 @@ struct Ctl {
     home_loading: bool,
     home_loaded: bool,
     home_status: String,
+    /// Resolved Home layout (Settings → Home), from the backend payload.
+    home_continue_visible: bool,
+    home_continue_index: i32,
+    home_all_hidden: bool,
     home_grid: CardGrid,
     has_enabled_addons: bool,
     previews: HashMap<String, MetaDto>,
@@ -1464,6 +1999,34 @@ struct Ctl {
     cw_gen: u64,
     /// True while the newest refresh has not delivered a card yet.
     cw_pending: bool,
+    /// First HOME_CONTINUE_LIMIT tiles, shown in the Home Continue section
+    /// (the Continue page uses the full cw_model).
+    home_cw_model: Rc<VecModel<ContinueItem>>,
+    home_cw_items: Vec<ContinueItem>,
+    home_cw_urls: Vec<Option<String>>,
+    // calendar
+    calendar_series: Vec<crate::CalendarSeriesSchedule>,
+    calendar_entries: Vec<CalendarEntry>,
+    calendar_loading: bool,
+    calendar_loaded: bool,
+    calendar_gen: u64,
+    calendar_sig: Option<u64>,
+    calendar_month: (i32, i32),
+    calendar_selected_day: i64,
+    calendar_fetched_at: Instant,
+    calendar_error: String,
+    calendar_target_count: usize,
+    calendar_unresolved: usize,
+    calendar_episode_model: Rc<VecModel<CalendarEpisodeItem>>,
+    calendar_items: Vec<CalendarEpisodeItem>,
+    calendar_urls: Vec<Option<String>>,
+    /// Indstillinger → Kalender: include in-progress/Continue series and
+    /// Library series. Saved in `DesktopSettings`.
+    calendar_include_watching: bool,
+    calendar_include_library: bool,
+    /// Watched timestamp map signature to refresh Continue after the
+    /// one-time timestamp backfill or any timestamp change.
+    watched_times_sig: (usize, u64),
     // search
     search_seq: u64,
     search_status: String,
@@ -1490,6 +2053,13 @@ struct Ctl {
     watched: HashSet<String>,
     library_ids: HashSet<String>,
     progress: HashMap<String, crate::WatchProgressSyncEntry>,
+    // Floppy tracker
+    floppy_play: Option<FloppyPlaySession>,
+    floppy_syncing: bool,
+    floppy_last_auto_ms: u64,
+    floppy_status_src: Option<FloppyStatus>,
+    floppy_conn_diag: Option<FloppyConnectionSummary>,
+    floppy_diag_gen: u64,
     // app update (GitHub releases)
     update_info: Option<crate::updater::AppUpdateInfo>,
     update_checking: bool,
@@ -1516,6 +2086,7 @@ struct Ctl {
     streams_gen: u64,
     streams_loading: bool,
     streams_status: String,
+    streams_dirty: bool,
     // player
     play: Option<PlayInfo>,
     player_active: bool,
@@ -1589,9 +2160,63 @@ struct Ctl {
     addons_sig: Option<Vec<String>>,
     // images
     images: HashMap<String, ImgEntry>,
-    pending_images: Vec<(String, u32)>,
+    pending_images: VecDeque<(String, u32)>,
     loading_images: usize,
     frame: u64,
+}
+
+/// Minimum interval between UI ticks while nothing is animating or loading.
+const TICK_FAST_MS: u64 = 33;
+const TICK_IDLE_MS: u64 = 200;
+
+thread_local! {
+    static UI_TIMER: RefCell<Option<Rc<Timer>>> = const { RefCell::new(None) };
+}
+
+fn set_fast_tick_interval() {
+    UI_TIMER.with(|slot| {
+        let Some(timer) = slot.borrow().as_ref().cloned() else {
+            return;
+        };
+        let fast = Duration::from_millis(TICK_FAST_MS);
+        if timer.interval() != fast {
+            timer.set_interval(fast);
+        }
+    });
+}
+
+/// Switches the UI timer back to the fast interval. Safe to call from any
+/// thread; background-to-UI messages call it so an idle UI wakes immediately.
+pub(crate) fn wake_ui_from_any_thread() {
+    let on_ui_thread = UI_TIMER
+        .try_with(|slot| slot.try_borrow().map(|s| s.is_some()).unwrap_or(false))
+        .unwrap_or(false);
+    if on_ui_thread {
+        set_fast_tick_interval();
+    } else {
+        let _ = slint::invoke_from_event_loop(set_fast_tick_interval);
+    }
+}
+
+/// Channel sender that also wakes the UI timer when a message is queued.
+#[derive(Clone)]
+struct UiSender {
+    inner: Sender<Msg>,
+}
+
+impl UiSender {
+    fn channel() -> (Self, Receiver<Msg>) {
+        let (inner, rx) = mpsc::channel();
+        (Self { inner }, rx)
+    }
+
+    fn send(&self, msg: Msg) -> Result<(), std::sync::mpsc::SendError<Msg>> {
+        let result = self.inner.send(msg);
+        if result.is_ok() {
+            wake_ui_from_any_thread();
+        }
+        result
+    }
 }
 
 fn url_opt(url: &Option<String>) -> Option<String> {
@@ -1655,11 +2280,23 @@ impl Ctl {
         }
     }
 
+    /// Server address shown on the Account card: drops the discovery path so
+    /// the user sees the server base URL.
+    fn server_display_url(raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches('/');
+        trimmed
+            .strip_suffix("/.well-known/nuvio")
+            .unwrap_or(trimmed)
+            .trim_end_matches('/')
+            .to_string()
+    }
+
     /// Sidebar and settings account card. The guest name follows the language
     /// and `is-guest` comes from the backend auth status, not from the email.
     /// Safe to call at any time.
     fn update_account_label(&mut self) {
         self.app.set_is_guest(self.account_is_guest);
+        self.app.set_account_connected(self.account_connected);
         let who = if self.account_is_guest {
             self.t("Gæst", "Guest")
         } else if let Some(email) = &self.account_email {
@@ -1684,6 +2321,7 @@ impl Ctl {
 
     fn apply_all_labels(&mut self) {
         apply_labels(&self.app, self.lang_en);
+        win::set_tray_lang(self.lang_en);
         self.bar.set_labels(player_labels(self.lang_en));
         self.banner.set_labels(player_labels(self.lang_en));
         self.bar.set_win_title(player_window_title(self.lang_en));
@@ -1699,6 +2337,7 @@ impl Ctl {
             };
             self.app.global::<L>().set_home_empty_body(shared(&body));
         }
+        self.render_floppy_status();
         self.refresh_update_ui();
     }
 
@@ -1721,13 +2360,13 @@ impl Ctl {
                 last_used: frame,
             },
         );
-        self.pending_images.push((u.to_string(), max_w));
+        self.pending_images.push_back((u.to_string(), max_w));
         Image::default()
     }
 
     fn pump_images(&mut self) {
         while self.loading_images < 6 && !self.pending_images.is_empty() {
-            let (url, max_w) = self.pending_images.remove(0);
+            let (url, max_w) = self.pending_images.pop_front().expect("pending image");
             let already = self
                 .images
                 .get(&url)
@@ -1776,26 +2415,43 @@ impl Ctl {
                 self.library_grid.apply_image(url, &image);
                 // continue watching row
                 for (i, u) in self.cw_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url) {
-                        if let Some(item) = self.cw_items.get_mut(i) {
-                            item.image = image.clone();
-                            self.cw_model.set_row_data(i, item.clone());
-                        }
+                    if u.as_deref() == Some(url)
+                        && let Some(item) = self.cw_items.get_mut(i)
+                    {
+                        item.image = image.clone();
+                        self.cw_model.set_row_data(i, item.clone());
+                    }
+                }
+                for (i, u) in self.home_cw_urls.iter().enumerate() {
+                    if u.as_deref() == Some(url)
+                        && let Some(item) = self.home_cw_items.get_mut(i)
+                    {
+                        item.image = image.clone();
+                        self.home_cw_model.set_row_data(i, item.clone());
+                    }
+                }
+                // calendar episode posters
+                for (i, u) in self.calendar_urls.iter().enumerate() {
+                    if u.as_deref() == Some(url)
+                        && let Some(item) = self.calendar_items.get_mut(i)
+                    {
+                        item.image = image.clone();
+                        item.has_image = true;
+                        self.calendar_episode_model.set_row_data(i, item.clone());
                     }
                 }
                 // recent search cards
                 for (i, u) in self.history_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url) {
-                        if let Some(card) = self.history_cards.get_mut(i) {
-                            if !card.has_image {
-                                card.image = image.clone();
-                                card.has_image = true;
-                                let row = i / HISTORY_COLS.max(1);
-                                let col = i % HISTORY_COLS.max(1);
-                                if let Some(m) = self.history_rows.get(row) {
-                                    m.set_row_data(col, card.clone());
-                                }
-                            }
+                    if u.as_deref() == Some(url)
+                        && let Some(card) = self.history_cards.get_mut(i)
+                        && !card.has_image
+                    {
+                        card.image = image.clone();
+                        card.has_image = true;
+                        let row = i / HISTORY_COLS.max(1);
+                        let col = i % HISTORY_COLS.max(1);
+                        if let Some(m) = self.history_rows.get(row) {
+                            m.set_row_data(col, card.clone());
                         }
                     }
                 }
@@ -1809,11 +2465,11 @@ impl Ctl {
                 }
                 // episode thumbnails
                 for (i, ep) in self.detail_episodes.iter().enumerate() {
-                    if ep.thumb.as_deref() == Some(url) {
-                        if let Some(item) = self.episodes_items.get_mut(i) {
-                            item.image = image.clone();
-                            self.episodes_model.set_row_data(i, item.clone());
-                        }
+                    if ep.thumb.as_deref() == Some(url)
+                        && let Some(item) = self.episodes_items.get_mut(i)
+                    {
+                        item.image = image.clone();
+                        self.episodes_model.set_row_data(i, item.clone());
                     }
                 }
                 // addon logos: rebuild the row once the logo image is ready
@@ -1857,6 +2513,33 @@ impl Ctl {
         }
     }
 
+    /// Catalog name in the selected UI language. Cinemeta ships English names
+    /// only, so its headings are Danish in the Danish UI; other addons keep
+    /// the names from their manifest.
+    fn catalog_name_text(&self, key: &str, addon_name: &str, raw_name: &str) -> String {
+        let (addon_id, catalog_id) = crate::catalog_key_ids(key);
+        crate::localized_catalog_name(self.lang_en, addon_id, addon_name, catalog_id, raw_name)
+    }
+
+    /// Home section heading. Translated Cinemeta catalogs get the media type
+    /// appended ("Populært · Film") so the movie and series rows differ.
+    fn home_section_title(&self, sec: &SectionDto) -> String {
+        let base = self.catalog_name_text(&sec.key, &sec.addon_name, &sec.title);
+        if self.lang_en || base == sec.title.trim() {
+            return sec.title.clone();
+        }
+        let type_label = match sec.media_type.as_str() {
+            "movie" => self.t("Film", "Movie"),
+            "series" => self.t("Serie", "Series"),
+            _ => String::new(),
+        };
+        if type_label.is_empty() {
+            base
+        } else {
+            format!("{base} · {type_label}")
+        }
+    }
+
     fn rebuild_home(&mut self) {
         let mut sections: Vec<SectionDto> = self.home_sections.values().cloned().collect();
         sections.sort_by_key(|s| s.order);
@@ -1897,9 +2580,10 @@ impl Ctl {
                 });
                 urls.push(poster);
             }
-            list.push((sec.title.clone(), sec.addon_name.clone(), items, urls));
+            list.push((self.home_section_title(sec), sec.addon_name.clone(), items, urls));
         }
         self.home_grid.set_sections(list);
+        self.refresh_home_order();
     }
 
     fn rebuild_cw(&mut self) {
@@ -1921,21 +2605,34 @@ impl Ctl {
                 _ => String::new(),
             };
             let episode = card.episode_title.as_deref().map(str::trim).unwrap_or("");
-            let pct = card.progress_percent as f32 / 100.0;
+            let (progress, badge) = match card.kind.as_str() {
+                "next" => (0.0, self.t("Næste", "Next")),
+                "done" => (0.0, self.t("Set", "Watched")),
+                _ => (
+                    card.progress_percent as f32 / 100.0,
+                    format!("{}%", card.progress_percent),
+                ),
+            };
             items.push(ContinueItem {
                 key: shared(&key),
                 code: shared(&code),
                 title: shared(&card.title),
                 episode: shared(episode),
                 image,
-                progress: pct,
-                badge: shared(&format!("{}%", card.progress_percent)),
+                progress,
+                badge: shared(&badge),
             });
             urls.push(img_url);
         }
+        let home_count = items.len().min(crate::HOME_CONTINUE_LIMIT);
+        let home_items: Vec<ContinueItem> = items[..home_count].to_vec();
+        let home_urls: Vec<Option<String>> = urls[..home_count].to_vec();
         self.cw_items = items.clone();
         self.cw_urls = urls;
+        self.home_cw_items = home_items.clone();
+        self.home_cw_urls = home_urls;
         self.cw_model.set_vec(items);
+        self.home_cw_model.set_vec(home_items);
         self.update_continue_flags();
     }
 
@@ -1972,21 +2669,34 @@ impl Ctl {
     }
 
     fn update_home_flags(&mut self) {
+        let cw_shown = self.home_continue_visible && !self.cw_cards.is_empty();
         let empty = self.home_loaded
             && !self.home_loading
             && self.home_sections.is_empty()
-            && self.cw_cards.is_empty();
+            && !cw_shown;
         self.app.set_home_loading(self.home_loading);
         self.app.set_home_empty(empty);
         self.app.set_home_status(shared(&self.home_status));
         if empty {
-            let body = if self.has_enabled_addons {
+            let body = if self.home_all_hidden {
+                self.t(
+                    "Alt på Hjem er skjult. Slå sektioner til under Indstillinger → Hjem.",
+                    "Everything on Home is hidden. Turn sections on in Settings → Home.",
+                )
+            } else if self.has_enabled_addons {
                 self.t("Ingen indhold fundet. Tjek dine addons.", "No content found. Check your addons.")
             } else {
                 self.t("Tilføj en addon for at få kataloger.", "Add an addon to get catalogs.")
             };
             self.app.global::<L>().set_home_empty_body(shared(&body));
         }
+    }
+
+    /// Pushes the resolved Home layout to HomeView (the backend payload
+    /// owns the order, visibility and Fortsæt position).
+    fn refresh_home_order(&mut self) {
+        self.app.set_home_continue_visible(self.home_continue_visible);
+        self.app.set_home_continue_index(self.home_continue_index);
     }
 
     fn load_home(&mut self, force: bool) {
@@ -2001,6 +2711,8 @@ impl Ctl {
             self.home_sections.clear();
             self.home_grid.clear();
         }
+        self.refresh_home_layout_settings();
+        self.refresh_home_order();
         self.update_home_flags();
         self.refresh_cw();
         {
@@ -2020,13 +2732,12 @@ impl Ctl {
             Ok(ack) => {
                 let mut changed = false;
                 for sec in &ack.cached_sections {
-                    if let Ok(v) = serde_json::to_value(sec) {
-                        if let Ok(dto) = serde_json::from_value::<SectionDto>(v) {
-                            if !self.home_sections.contains_key(&dto.key) {
-                                self.home_sections.insert(dto.key.clone(), dto);
-                                changed = true;
-                            }
-                        }
+                    if let Ok(v) = serde_json::to_value(sec)
+                        && let Ok(dto) = serde_json::from_value::<SectionDto>(v)
+                        && !self.home_sections.contains_key(&dto.key)
+                    {
+                        self.home_sections.insert(dto.key.clone(), dto);
+                        changed = true;
                     }
                 }
                 if changed {
@@ -2087,12 +2798,496 @@ impl Ctl {
         self.cw_cards.clear();
         self.rebuild_cw();
         self.update_home_flags();
+        if self.page == PAGE_CALENDAR {
+            self.refresh_calendar(false);
+        }
     }
 
     fn on_home_done(&mut self) {
         self.home_loading = false;
         self.home_loaded = true;
         self.update_home_flags();
+    }
+
+    // ----- calendar -----
+
+    /// Series the user is watching: in-progress playback plus Continue cards
+    /// (Next Up and caught-up series from watched history), newest first.
+    fn calendar_targets(&self) -> Vec<crate::CalendarTarget> {
+        fn is_series(ct: &str, season: Option<i32>, episode: Option<i32>) -> bool {
+            ct.eq_ignore_ascii_case("series")
+                || ct.eq_ignore_ascii_case("tv")
+                || (season.is_some() && episode.is_some())
+        }
+        let mut watching: Vec<(i64, crate::CalendarTarget)> = Vec::new();
+        for card in self.cw_cards.values() {
+            if !is_series(&card.content_type, card.season, card.episode) {
+                continue;
+            }
+            let id = card.content_id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            watching.push((
+                card.last_watched,
+                crate::CalendarTarget {
+                    content_id: id.to_string(),
+                    title: card.title.clone(),
+                    poster: card.poster.clone().or_else(|| card.background.clone()),
+                },
+            ));
+        }
+        for p in self.progress.values() {
+            if p.position <= 0 || !is_series(&p.content_type, p.season, p.episode) {
+                continue;
+            }
+            let id = p.content_id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            watching.push((
+                p.last_watched,
+                crate::CalendarTarget {
+                    content_id: id.to_string(),
+                    title: String::new(),
+                    poster: None,
+                },
+            ));
+        }
+        let library = if self.calendar_include_library {
+            let state = crate::bridge::state_ref();
+            crate::load_local_library_inner(&state.kv)
+        } else {
+            Vec::new()
+        };
+        build_calendar_targets(
+            watching,
+            &library,
+            self.calendar_include_watching,
+            self.calendar_include_library,
+        )
+    }
+
+    /// Fetches episode schedules for the calendar. Entering the page refreshes
+    /// when the series list changed or the data is older than 5 minutes; the
+    /// refresh button forces a fetch. Old entries stay visible meanwhile.
+    fn refresh_calendar(&mut self, force: bool) {
+        let targets = self.calendar_targets();
+        self.calendar_target_count = targets.len();
+        let mut sig = 0xcbf2_9ce4_8422_2325u64;
+        for t in &targets {
+            fnv1a(&mut sig, t.content_id.as_bytes());
+            fnv1a(&mut sig, &[0]);
+        }
+        let same_sig = self.calendar_sig == Some(sig);
+        if !force {
+            if self.calendar_loading && same_sig {
+                return;
+            }
+            if self.calendar_loaded
+                && same_sig
+                && self.calendar_fetched_at.elapsed() < CALENDAR_REFRESH_TTL
+            {
+                self.rebuild_calendar();
+                return;
+            }
+        }
+        self.calendar_sig = Some(sig);
+        self.calendar_gen = self.calendar_gen.wrapping_add(1);
+        let run_id = self.calendar_gen;
+        self.calendar_error.clear();
+        if targets.is_empty() {
+            self.calendar_series.clear();
+            self.calendar_entries.clear();
+            self.calendar_unresolved = 0;
+            self.calendar_loading = false;
+            self.calendar_loaded = true;
+            self.calendar_fetched_at = Instant::now();
+            self.rebuild_calendar();
+            return;
+        }
+        self.calendar_loading = true;
+        self.rebuild_calendar();
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = crate::start_calendar(state, targets, force).await;
+            let _ = tx.send(Msg::Calendar { run_id, result });
+        });
+    }
+
+    fn on_calendar(
+        &mut self,
+        run_id: u64,
+        result: Result<crate::CalendarPayload, String>,
+    ) {
+        if run_id != self.calendar_gen {
+            return;
+        }
+        self.calendar_loading = false;
+        self.calendar_loaded = true;
+        self.calendar_fetched_at = Instant::now();
+        match result {
+            Ok(payload) => {
+                self.calendar_series = payload.series;
+                self.calendar_unresolved = payload.unresolved;
+                self.calendar_error.clear();
+            }
+            Err(e) => {
+                self.calendar_series.clear();
+                self.calendar_unresolved = 0;
+                self.calendar_error = self.err(&e);
+            }
+        }
+        self.rebuild_calendar();
+    }
+
+    fn clear_calendar(&mut self) {
+        self.calendar_gen = self.calendar_gen.wrapping_add(1);
+        self.calendar_series.clear();
+        self.calendar_entries.clear();
+        self.calendar_loading = false;
+        self.calendar_loaded = false;
+        self.calendar_sig = None;
+        self.calendar_target_count = 0;
+        self.calendar_unresolved = 0;
+        self.calendar_selected_day = 0;
+        self.calendar_month = (0, 0);
+        self.calendar_error.clear();
+        self.calendar_items.clear();
+        self.calendar_urls.clear();
+        self.calendar_episode_model.set_vec(Vec::new());
+        self.app
+            .set_calendar_weeks(model_rc(Vec::<CalendarWeek>::new()));
+        self.app.set_calendar_empty(true);
+        self.app.set_calendar_loading(false);
+        self.app.set_calendar_empty_text(shared(""));
+        self.app.set_calendar_summary(shared(""));
+        self.app.set_calendar_day_title(shared(""));
+        self.app.set_calendar_day_count(shared(""));
+        self.app.set_calendar_next_label(shared(""));
+        self.app.set_calendar_month_label(shared(""));
+    }
+
+    fn calendar_month_bounds(&self, today: i64) -> (i32, i32) {
+        let today_idx = calendar_month_of_day(today);
+        let last = self
+            .calendar_entries
+            .iter()
+            .map(|e| e.day)
+            .max()
+            .unwrap_or(today);
+        let max_idx = (today_idx + 1).max(calendar_month_of_day(last));
+        (today_idx - 1, max_idx)
+    }
+
+    fn calendar_summary(&self, today: i64) -> String {
+        if self.calendar_entries.is_empty() {
+            return String::new();
+        }
+        let series = self
+            .calendar_entries
+            .iter()
+            .map(|e| e.content_id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let upcoming = self.calendar_entries.iter().filter(|e| e.day >= today).count();
+        if self.lang_en {
+            let s = if series == 1 {
+                "1 series".to_string()
+            } else {
+                format!("{series} series")
+            };
+            let e = if upcoming == 1 {
+                "1 upcoming episode".to_string()
+            } else {
+                format!("{upcoming} upcoming episodes")
+            };
+            format!("{s} · {e}")
+        } else {
+            let s = if series == 1 {
+                "1 serie".to_string()
+            } else {
+                format!("{series} serier")
+            };
+            let e = if upcoming == 1 {
+                "1 kommende afsnit".to_string()
+            } else {
+                format!("{upcoming} kommende afsnit")
+            };
+            format!("{s} · {e}")
+        }
+    }
+
+    fn rebuild_calendar(&mut self) {
+        let today = calendar_today();
+        let entries = build_calendar_entries(&self.calendar_series, today);
+        self.calendar_entries = entries;
+        if self.calendar_selected_day == 0
+            || self.calendar_selected_day < today - CALENDAR_PAST_DAYS
+            || self.calendar_selected_day > today + CALENDAR_FUTURE_DAYS
+        {
+            self.calendar_selected_day = today;
+        }
+        let (min_idx, max_idx) = self.calendar_month_bounds(today);
+        let mut idx = calendar_month_index(self.calendar_month.0, self.calendar_month.1);
+        if self.calendar_month.0 == 0 || idx < min_idx || idx > max_idx {
+            idx = calendar_month_of_day(self.calendar_selected_day);
+        }
+        idx = idx.clamp(min_idx, max_idx);
+        let (year, month) = calendar_month_from_index(idx);
+        self.calendar_month = (year, month);
+        let selected = self.calendar_selected_day;
+
+        let cells = build_calendar_cells(year, month, today, selected, &self.calendar_entries);
+        let weeks: Vec<CalendarWeek> = cells
+            .chunks(7)
+            .map(|chunk| CalendarWeek {
+                cells: model_rc(chunk.to_vec()),
+            })
+            .collect();
+        self.app.set_calendar_weeks(model_rc(weeks));
+        let weekday_names: &[&str; 7] = if self.lang_en {
+            &WEEKDAYS_SHORT_EN
+        } else {
+            &WEEKDAYS_SHORT_DA
+        };
+        let weekdays: Vec<SharedString> = weekday_names.iter().map(|s| shared(s)).collect();
+        self.app.set_calendar_weekdays(model_rc(weekdays));
+        self.app
+            .set_calendar_month_label(shared(&format_month(self.lang_en, year, month)));
+        self.app.set_calendar_can_prev(idx > min_idx);
+        self.app.set_calendar_can_next(idx < max_idx);
+
+        // Episodes on the selected day.
+        let day_entries: Vec<CalendarEntry> = self
+            .calendar_entries
+            .iter()
+            .filter(|e| e.day == selected)
+            .cloned()
+            .collect();
+        let mut items = Vec::new();
+        let mut urls = Vec::new();
+        for e in &day_entries {
+            let image = self.image_for(e.poster.as_deref(), 160);
+            items.push(CalendarEpisodeItem {
+                id: shared(&e.detail_id),
+                series: shared(&e.series),
+                code: shared(&format!("S{}E{}", e.season, e.episode)),
+                episode: shared(&e.episode_title),
+                image,
+                has_image: e.poster.is_some(),
+            });
+            urls.push(e.poster.clone());
+        }
+        self.calendar_items = items.clone();
+        self.calendar_urls = urls;
+        self.calendar_episode_model.set_vec(items);
+
+        let count = day_entries.len();
+        self.app
+            .set_calendar_day_title(shared(&calendar_day_title(self.lang_en, selected, today)));
+        let count_text = if count > 0 {
+            if self.lang_en {
+                if count == 1 {
+                    "1 episode".to_string()
+                } else {
+                    format!("{count} episodes")
+                }
+            } else {
+                format!("{count} afsnit")
+            }
+        } else {
+            String::new()
+        };
+        self.app.set_calendar_day_count(shared(&count_text));
+        let next_label = if count == 0 {
+            next_calendar_day(&self.calendar_entries, selected)
+                .map(|d| {
+                    let date = format_day_sentence(self.lang_en, d, today);
+                    if self.lang_en {
+                        format!("Next episode: {date}")
+                    } else {
+                        format!("Næste afsnit: {date}")
+                    }
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.app.set_calendar_next_label(shared(&next_label));
+
+        let empty = self.calendar_entries.is_empty();
+        let empty_text = if !self.calendar_error.is_empty() {
+            self.calendar_error.clone()
+        } else if !self.calendar_include_watching && !self.calendar_include_library {
+            self.t(
+                "Både Igangværende og Bibliotek er slået fra. Slå mindst én til under Indstillinger → Kalender.",
+                "Both In progress and Library are turned off. Turn at least one on in Settings → Calendar.",
+            )
+        } else if self.calendar_target_count == 0 {
+            match (self.calendar_include_watching, self.calendar_include_library) {
+                (true, true) => self.t(
+                    "Der er ingen serier at vise endnu. Afspil et afsnit, eller tilføj serier til dit bibliotek.",
+                    "There are no series to show yet. Play an episode or add series to your library.",
+                ),
+                (true, false) => self.t(
+                    "Du er ikke i gang med nogen serier endnu. Afspil et afsnit, så vises serien her.",
+                    "You are not watching any series yet. Play an episode and the series will appear here.",
+                ),
+                _ => self.t(
+                    "Dit bibliotek har ingen serier endnu. Tilføj en serie til biblioteket.",
+                    "Your library has no series yet. Add a series to your library.",
+                ),
+            }
+        } else if self.calendar_loading {
+            String::new()
+        } else if self.calendar_series.is_empty() && self.calendar_unresolved > 0 {
+            self.t(
+                "Kunne ikke hente udsendelsesdatoer for dine serier. Tjek internetforbindelsen og dine addons, og prøv igen.",
+                "Could not load air dates for your series. Check your internet connection and addons, then try again.",
+            )
+        } else {
+            self.t(
+                "Ingen kommende afsnit fundet for dine serier.",
+                "No upcoming episodes found for your series.",
+            )
+        };
+        self.app.set_calendar_empty(empty);
+        self.app.set_calendar_loading(self.calendar_loading);
+        self.app.set_calendar_empty_text(shared(&empty_text));
+        let mut summary_text = self.calendar_summary(today);
+        if self.calendar_unresolved > 0 && !self.calendar_loading {
+            let note = if self.lang_en {
+                if self.calendar_unresolved == 1 {
+                    "1 series unavailable".to_string()
+                } else {
+                    format!("{} series unavailable", self.calendar_unresolved)
+                }
+            } else if self.calendar_unresolved == 1 {
+                "1 serie kunne ikke hentes".to_string()
+            } else {
+                format!("{} serier kunne ikke hentes", self.calendar_unresolved)
+            };
+            summary_text = if summary_text.is_empty() {
+                note
+            } else {
+                format!("{summary_text} · {note}")
+            };
+        }
+        self.app.set_calendar_summary(shared(&summary_text));
+    }
+
+    fn calendar_step_month(&mut self, delta: i32) {
+        if self.calendar_month.0 == 0 {
+            return;
+        }
+        let today = calendar_today();
+        let (min_idx, max_idx) = self.calendar_month_bounds(today);
+        let current = calendar_month_index(self.calendar_month.0, self.calendar_month.1);
+        let next = (current + delta).clamp(min_idx, max_idx);
+        if next == current {
+            return;
+        }
+        let (year, month) = calendar_month_from_index(next);
+        self.calendar_month = (year, month);
+        let today_idx = calendar_month_of_day(today);
+        let first = days_from_civil(year as i64, month as i64, 1);
+        self.calendar_selected_day = if next == today_idx {
+            today
+        } else {
+            let end = first + days_in_month(year, month);
+            (first..end)
+                .find(|d| self.calendar_entries.iter().any(|e| e.day == *d))
+                .unwrap_or(first)
+        };
+        self.rebuild_calendar();
+    }
+
+    fn calendar_go_today(&mut self) {
+        let today = calendar_today();
+        let (y, m, _) = civil_from_days(today);
+        self.calendar_selected_day = today;
+        self.calendar_month = (y, m);
+        self.rebuild_calendar();
+    }
+
+    fn calendar_pick_day(&mut self, epoch_day: i32) {
+        let today = calendar_today();
+        let day = epoch_day as i64;
+        if day < today - CALENDAR_PAST_DAYS || day > today + CALENDAR_FUTURE_DAYS {
+            return;
+        }
+        let idx = calendar_month_of_day(day);
+        let (min_idx, max_idx) = self.calendar_month_bounds(today);
+        if idx < min_idx || idx > max_idx {
+            return;
+        }
+        let (y, m, _) = civil_from_days(day);
+        self.calendar_selected_day = day;
+        self.calendar_month = (y, m);
+        self.rebuild_calendar();
+    }
+
+    fn calendar_next_airing(&mut self) {
+        let Some(day) = next_calendar_day(&self.calendar_entries, self.calendar_selected_day)
+        else {
+            return;
+        };
+        let (y, m, _) = civil_from_days(day);
+        self.calendar_selected_day = day;
+        self.calendar_month = (y, m);
+        self.rebuild_calendar();
+    }
+
+    fn calendar_open(&mut self, id: &str) {
+        let id = id.trim();
+        if !id.is_empty() {
+            self.open_detail("series", id);
+        }
+    }
+
+    /// Saves one of the two Kalender source switches. The next visit to the
+    /// Kalender page sees a new target signature and refetches automatically.
+    fn toggle_calendar_setting(&mut self, library: bool) {
+        let state = crate::bridge::app_state();
+        let mut settings = crate::load_settings_inner(&state.kv);
+        if library {
+            settings.calendar_include_library = !settings.calendar_include_library;
+        } else {
+            settings.calendar_include_watching = !settings.calendar_include_watching;
+        }
+        let watching = settings.calendar_include_watching;
+        let include_library = settings.calendar_include_library;
+        let status = match crate::save_settings(state, settings, None) {
+            Ok(()) => {
+                self.calendar_include_watching = watching;
+                self.calendar_include_library = include_library;
+                self.app.set_calendar_include_watching(watching);
+                self.app.set_calendar_include_library(include_library);
+                self.t("Gemt.", "Saved.")
+            }
+            Err(e) => self.err(&e),
+        };
+        self.app.set_settings_status(shared(&status));
+    }
+
+    fn toggle_calendar_include_watching(&mut self) {
+        self.toggle_calendar_setting(false);
+    }
+
+    fn toggle_calendar_include_library(&mut self) {
+        self.toggle_calendar_setting(true);
+    }
+
+    /// Mirrors the active profile's Kalender source switches into `Ctl` and
+    /// Slint. Called from `fill_settings`, on auth/profile changes and on
+    /// sign-out so a different profile's settings never stay stale.
+    fn apply_calendar_settings(&mut self, settings: &crate::DesktopSettings) {
+        self.calendar_include_watching = settings.calendar_include_watching;
+        self.calendar_include_library = settings.calendar_include_library;
+        self.app.set_calendar_include_watching(self.calendar_include_watching);
+        self.app.set_calendar_include_library(self.calendar_include_library);
     }
 
     // ----- app update (GitHub releases) -----
@@ -2297,6 +3492,9 @@ impl Ctl {
         self.home_status.clear();
         self.home_grid.clear();
         self.clear_cw();
+        self.clear_calendar();
+        let cal_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
+        self.apply_calendar_settings(&cal_settings);
         self.search_grid.clear();
         self.search_live.clear();
         self.library_items.clear();
@@ -2307,23 +3505,36 @@ impl Ctl {
         self.previews.clear();
         self.detail = None;
         self.detail_req = None;
+        self.cancel_active_streams_search();
         self.streams.clear();
         self.streams_model.set_vec(Vec::new());
         self.streams_cats_model.set_vec(Vec::new());
         self.streams_filter = "";
         self.streams_ctx = None;
+        self.streams_dirty = false;
         self.nav_hist.clear();
         self.nav_idx = 0;
         self.nav_silent = false;
         // Signed out (or no valid session): drop the account card state.
         self.account_email = None;
         self.account_is_guest = false;
+        self.account_connected = false;
         self.account_profile.clear();
         self.account_label.clear();
         self.account_text.clear();
         self.app.set_is_guest(false);
+        self.app.set_account_connected(false);
+        self.app.set_account_server(shared(""));
         self.app.set_account_label(shared(""));
         self.app.set_account_text(shared(""));
+        self.floppy_play = None;
+        self.floppy_syncing = false;
+        self.floppy_status_src = None;
+        self.floppy_conn_diag = None;
+        self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
+        self.app.set_floppy_busy(false);
+        self.app.set_floppy_connected(false);
+        self.render_floppy_status();
     }
 
     fn on_auth(&mut self, res: Result<crate::AuthStatusResponse, String>) {
@@ -2341,16 +3552,33 @@ impl Ctl {
                         .unwrap_or_default();
                     self.account_email = st.email.clone();
                     self.account_is_guest = st.is_guest;
+                    self.account_connected = st.signed_in;
                     self.account_profile = profile_name;
                     self.update_account_label();
                     self.app.set_account_lang(shared(if self.lang_en { "en" } else { "da" }));
+                    // The active profile may have its own Floppy settings.
+                    self.floppy_last_auto_ms = 0;
+                    self.floppy_syncing = false;
+                    self.app.set_floppy_busy(false);
+                    let floppy_ok =
+                        crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv);
+                    self.app.set_floppy_connected(floppy_ok);
+                    self.floppy_status_src = None;
+                    self.floppy_conn_diag = None;
+                    self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
+                    self.render_floppy_status();
                     if st.signed_in
                         && let Some(uid) = st.user_id.as_deref()
                     {
                         let state = crate::bridge::state_ref();
                         crate::ensure_sync_account(&state.kv, uid);
                     }
+                    // The active profile may have its own Kalender sources.
+                    let cal_settings =
+                        crate::load_settings_inner(&crate::bridge::state_ref().kv);
+                    self.apply_calendar_settings(&cal_settings);
                     self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
+                    self.clear_calendar();
                     self.enter_page(PAGE_HOME);
                     if !self.home_loading {
                         self.load_home(false);
@@ -2373,6 +3601,9 @@ impl Ctl {
                 }
             }
             Err(e) => {
+                self.account_connected = false;
+                self.app.set_account_connected(false);
+                self.app.set_account_server(shared(""));
                 self.login_status_src = None;
                 self.login_error_src = Some(LoginErr::Backend(e));
                 self.render_login_status();
@@ -2389,7 +3620,16 @@ impl Ctl {
         self.apply_page(page);
     }
 
+    fn cancel_active_streams_search(&mut self) {
+        let old_gen = self.streams_gen;
+        self.streams_gen = self.streams_gen.wrapping_add(1);
+        crate::cancel_stream_search(old_gen);
+    }
+
     fn apply_page(&mut self, page: i32) {
+        if self.page == PAGE_STREAMS && page != PAGE_STREAMS {
+            self.cancel_active_streams_search();
+        }
         self.page = page;
         self.app.set_page(page);
         match page {
@@ -2401,6 +3641,7 @@ impl Ctl {
                 }
             }
             PAGE_CONTINUE => self.refresh_cw(),
+            PAGE_CALENDAR => self.refresh_calendar(false),
             PAGE_SEARCH => self.start_history_backfill(),
             PAGE_LIBRARY => self.load_library(),
             PAGE_SETTINGS => self.fill_settings(),
@@ -2437,6 +3678,9 @@ impl Ctl {
     fn nav_show(&mut self, page: i32) {
         match page {
             PAGE_DETAIL => {
+                if self.page == PAGE_STREAMS {
+                    self.cancel_active_streams_search();
+                }
                 self.page = PAGE_DETAIL;
                 self.app.set_page(PAGE_DETAIL);
                 self.apply_detail_season();
@@ -2526,6 +3770,11 @@ impl Ctl {
             let next: HashSet<String> = keys.into_iter().collect();
             let changed = next != self.watched;
             self.watched = next;
+            let times =
+                crate::load_watched_times_inner(&crate::bridge::state_ref().kv).unwrap_or_default();
+            let times_sig = crate::watched_times_sig(&times);
+            let times_changed = times_sig != self.watched_times_sig;
+            self.watched_times_sig = times_sig;
             self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
             self.refresh_detail_flags();
             if self.detail.is_some() {
@@ -2533,6 +3782,11 @@ impl Ctl {
             }
             if changed {
                 self.refresh_watched_cards();
+            }
+            // Watched history feeds Next Up / finished cards: rebuild Continue
+            // when the keys or their timestamps changed.
+            if changed || times_changed {
+                self.refresh_cw();
             }
         }
     }
@@ -2834,15 +4088,20 @@ impl Ctl {
         }
         let subtitle = sec.addon_name.clone();
         let raw_title = sec.title.clone();
-        let title = if let Some(base) = raw_title
+        let (base_raw, type_label) = if let Some(base) = raw_title
             .strip_suffix(" - Filmes")
             .or_else(|| raw_title.strip_suffix(" - Movies"))
         {
-            format!("{} - {}", base, self.t("Film", "Movies"))
+            (base, Some(self.t("Film", "Movies")))
         } else if let Some(base) = raw_title.strip_suffix(" - Series") {
-            format!("{} - {}", base, self.t("Serier", "Series"))
+            (base, Some(self.t("Serier", "Series")))
         } else {
-            raw_title
+            (raw_title.as_str(), None)
+        };
+        let base = self.catalog_name_text(&sec.key, &sec.addon_name, base_raw);
+        let title = match type_label {
+            Some(label) => format!("{base} - {label}"),
+            None => base,
         };
         self.search_grid.push_section(title, subtitle, items, urls);
     }
@@ -2863,30 +4122,30 @@ impl Ctl {
         let Ok(ev) = serde_json::from_value::<SearchSectionDto>(payload) else {
             return;
         };
-        if let Some((bseq, bquery)) = self.backfill_active.clone() {
-            if ev.seq == bseq {
-                if let Some(poster) = section_poster(&ev.section) {
-                    let order = ev.section.order;
-                    if self
-                        .backfill_poster
-                        .as_ref()
-                        .is_none_or(|(best, _)| order < *best)
-                    {
-                        self.backfill_poster = Some((order, poster));
-                    }
-                    if order == 0 {
-                        // First catalog of the first addon answered.
-                        let poster = self.backfill_poster.take().map(|(_, u)| u);
-                        self.finish_history_backfill();
-                        self.backfill_tried.insert(bquery.to_lowercase());
-                        if let Some(poster) = poster {
-                            self.set_history_image(&bquery, &poster);
-                        }
-                        self.next_history_backfill();
-                    }
+        if let Some((bseq, bquery)) = self.backfill_active.clone()
+            && ev.seq == bseq
+        {
+            if let Some(poster) = section_poster(&ev.section) {
+                let order = ev.section.order;
+                if self
+                    .backfill_poster
+                    .as_ref()
+                    .is_none_or(|(best, _)| order < *best)
+                {
+                    self.backfill_poster = Some((order, poster));
                 }
-                return;
+                if order == 0 {
+                    // First catalog of the first addon answered.
+                    let poster = self.backfill_poster.take().map(|(_, u)| u);
+                    self.finish_history_backfill();
+                    self.backfill_tried.insert(bquery.to_lowercase());
+                    if let Some(poster) = poster {
+                        self.set_history_image(&bquery, &poster);
+                    }
+                    self.next_history_backfill();
+                }
             }
+            return;
         }
         if ev.seq != self.search_seq {
             return;
@@ -2915,17 +4174,17 @@ impl Ctl {
         let Ok(ev) = serde_json::from_value::<SearchDoneDto>(payload) else {
             return;
         };
-        if let Some((bseq, bquery)) = self.backfill_active.clone() {
-            if ev.seq == bseq {
-                let poster = self.backfill_poster.take().map(|(_, u)| u);
-                self.finish_history_backfill();
-                self.backfill_tried.insert(bquery.to_lowercase());
-                if let Some(poster) = poster {
-                    self.set_history_image(&bquery, &poster);
-                }
-                self.next_history_backfill();
-                return;
+        if let Some((bseq, bquery)) = self.backfill_active.clone()
+            && ev.seq == bseq
+        {
+            let poster = self.backfill_poster.take().map(|(_, u)| u);
+            self.finish_history_backfill();
+            self.backfill_tried.insert(bquery.to_lowercase());
+            if let Some(poster) = poster {
+                self.set_history_image(&bquery, &poster);
             }
+            self.next_history_backfill();
+            return;
         }
         if ev.seq != self.search_seq {
             return;
@@ -2986,6 +4245,14 @@ impl Ctl {
                 }
                 self.rebuild_library();
                 self.refresh_detail_flags();
+                // New library series may change the Kalender targets.
+                if self.calendar_include_library {
+                    if self.page == PAGE_CALENDAR {
+                        self.refresh_calendar(false);
+                    } else {
+                        self.calendar_sig = None;
+                    }
+                }
             }
             Err(e) => {
                 self.library_status = self.err(&e);
@@ -3073,7 +4340,7 @@ impl Ctl {
             return None;
         }
         let ratio = entry.position as f64 / entry.duration as f64;
-        if ratio >= 0.95 {
+        if ratio >= crate::CONTINUE_COMPLETE_FRACTION {
             return None;
         }
         Some(entry.position as f64 / 1000.0)
@@ -3084,14 +4351,15 @@ impl Ctl {
         for season in &d.seasons {
             for ep in &season.episodes {
                 let key = progress_key_for(&d.content_id, Some(ep.season), Some(ep.episode));
-                if let Some(entry) = self.progress.get(&key) {
-                    if entry.position > 5000 && entry.duration > 0 {
-                        let ratio = entry.position as f64 / entry.duration as f64;
-                        if ratio < 0.95 {
-                            let secs = entry.position as f64 / 1000.0;
-                            if best.map(|(t, _)| entry.last_watched > t).unwrap_or(true) {
-                                best = Some((entry.last_watched, secs));
-                            }
+                if let Some(entry) = self.progress.get(&key)
+                    && entry.position > 5000
+                    && entry.duration > 0
+                {
+                    let ratio = entry.position as f64 / entry.duration as f64;
+                    if ratio < crate::CONTINUE_COMPLETE_FRACTION {
+                        let secs = entry.position as f64 / 1000.0;
+                        if best.map(|(t, _)| entry.last_watched > t).unwrap_or(true) {
+                            best = Some((entry.last_watched, secs));
                         }
                     }
                 }
@@ -3148,7 +4416,7 @@ impl Ctl {
         self.detail_busy = true;
         self.detail_status.clear();
         self.detail_return_page = match self.page {
-            PAGE_HOME | PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE => self.page,
+            PAGE_HOME | PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE | PAGE_CALENDAR => self.page,
             _ => PAGE_HOME,
         };
         self.app.set_detail_busy(true);
@@ -3194,6 +4462,9 @@ impl Ctl {
             self.app.set_detail_is_series(false);
         }
         self.refresh_detail_flags();
+        if self.page == PAGE_STREAMS {
+            self.cancel_active_streams_search();
+        }
         self.nav_push(PAGE_DETAIL);
         self.page = PAGE_DETAIL;
         self.app.set_page(PAGE_DETAIL);
@@ -3304,8 +4575,6 @@ impl Ctl {
             is_series,
             title,
             backdrop_url: self.detail_backdrop_url.clone(),
-            meta_line,
-            overview,
             seasons,
         };
         let labels: Vec<SharedString> = data
@@ -3331,6 +4600,12 @@ impl Ctl {
     }
 
     fn apply_detail_season(&mut self) {
+        self.render_detail_season();
+        self.spawn_season_overview_translations();
+    }
+
+    /// Builds the episode list for the selected season.
+    fn render_detail_season(&mut self) {
         let Some(d) = self.detail.clone() else {
             return;
         };
@@ -3361,6 +4636,77 @@ impl Ctl {
         self.episodes_items = items.clone();
         self.episodes_model.set_vec(items);
         self.app.set_detail_episodes_loading(false);
+    }
+
+    /// When descriptions are Danish, translates the shown season's episode
+    /// overviews in the background. Cached texts return at once; the rows
+    /// update in place through `on_episode_overviews`.
+    fn spawn_season_overview_translations(&mut self) {
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        let Some(season) = d.seasons.get(self.detail_season) else {
+            return;
+        };
+        let episodes: Vec<(i32, String)> = season
+            .episodes
+            .iter()
+            .filter(|ep| !ep.overview.trim().is_empty())
+            .map(|ep| (ep.episode, ep.overview.clone()))
+            .collect();
+        if episodes.is_empty() {
+            return;
+        }
+        let content_id = d.content_id.clone();
+        let season_number = season.number;
+        let state = crate::bridge::app_state();
+        let settings = crate::load_settings_inner(&state.kv);
+        if crate::effective_description_lang(&settings) != "da" {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let texts =
+                crate::translate_episode_overviews(state, &content_id, season_number, episodes)
+                    .await;
+            let _ = tx.send(Msg::EpisodeOverviews {
+                content_id,
+                season: season_number,
+                texts,
+            });
+        });
+    }
+
+    fn on_episode_overviews(&mut self, content_id: String, season_number: i32, texts: Vec<String>) {
+        let state = crate::bridge::app_state();
+        let settings = crate::load_settings_inner(&state.kv);
+        if crate::effective_description_lang(&settings) != "da" {
+            return;
+        }
+        let Some(d) = self.detail.as_mut() else {
+            return;
+        };
+        if d.content_id != content_id {
+            return;
+        }
+        let Some(season) = d.seasons.iter_mut().find(|s| s.number == season_number) else {
+            return;
+        };
+        let mut changed = false;
+        for (ep, text) in season.episodes.iter_mut().zip(texts) {
+            if !text.trim().is_empty() && ep.overview != text {
+                ep.overview = text;
+                changed = true;
+            }
+        }
+        let shown = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.seasons.get(self.detail_season))
+            .is_some_and(|s| s.number == season_number);
+        if changed && shown {
+            self.render_detail_season();
+        }
     }
 
     fn pick_season(&mut self, index: i32) {
@@ -3523,7 +4869,7 @@ impl Ctl {
         let tx = self.tx.clone();
         let (cid, ctype, title) = (d.content_id.clone(), d.media_type.clone(), d.title.clone());
         self.rt.spawn(async move {
-            let res = crate::toggle_watched_item(state, cid, ctype, title, None, None).await;
+            let res = crate::toggle_watched_item(state, cid, ctype, title, None, None, true).await;
             let _ = tx.send(Msg::WatchedToggled(res));
         });
     }
@@ -3554,13 +4900,19 @@ impl Ctl {
 
     // ----- streams -----
 
-    fn open_streams(&mut self, target: PlayTarget) {
-        self.streams_gen = self.streams_gen.wrapping_add(1);
-        let search_gen = self.streams_gen;
-        self.streams.clear();
+    fn enter_streams_page(
+        &mut self,
+        target: &PlayTarget,
+        search_gen: u64,
+        streams: Vec<StreamChoice>,
+        loading: bool,
+    ) {
+        self.streams_gen = search_gen;
+        self.streams = streams;
         self.streams_filter = "";
         self.rebuild_streams_model();
-        self.streams_loading = true;
+        self.streams_dirty = false;
+        self.streams_loading = loading;
         self.streams_status.clear();
         self.streams_ctx = Some(target.clone());
         self.streams_from_detail = self.page == PAGE_DETAIL;
@@ -3580,7 +4932,14 @@ impl Ctl {
             .join(" · ");
         self.app.set_streams_sub(shared(&sub));
         self.app.set_streams_status(shared(""));
-        self.app.set_streams_loading(true);
+        self.app.set_streams_loading(loading);
+    }
+
+    fn open_streams(&mut self, target: PlayTarget) {
+        self.streams_gen = self.streams_gen.wrapping_add(1);
+        let search_gen = self.streams_gen;
+        crate::begin_stream_search(search_gen);
+        self.enter_streams_page(&target, search_gen, Vec::new(), true);
         let app = crate::bridge::app_handle();
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
@@ -3588,12 +4947,14 @@ impl Ctl {
             let res = crate::start_stream_search(
                 app,
                 state,
-                target.media_type.clone(),
-                target.play_id.clone(),
-                target.tmdb_id.clone(),
-                target.season,
-                target.episode,
-                search_gen,
+                crate::StreamSearchRequest {
+                    media_type: target.media_type.clone(),
+                    id: target.play_id.clone(),
+                    tmdb_id: target.tmdb_id.clone(),
+                    season: target.season,
+                    episode: target.episode,
+                    search_gen,
+                },
             )
             .await
             .map(|a| a.total);
@@ -3700,13 +5061,16 @@ impl Ctl {
         // Next-episode search: collect candidates for the card flow.
         if group.search_gen == self.next_search_gen && self.next_searching {
             self.next_candidates.extend(stream_choices(&group));
+            if self.pick_next_stream().is_some() {
+                self.decide_next_episode(false);
+            }
             return;
         }
         if group.search_gen != self.streams_gen || self.page != PAGE_STREAMS {
             return;
         }
         self.streams.extend(stream_choices(&group));
-        self.rebuild_streams_model();
+        self.streams_dirty = true;
     }
 
     fn on_active_scrapers(&mut self, payload: Value) {
@@ -3890,13 +5254,15 @@ impl Ctl {
 
     fn start_play(&mut self, target: PlayTarget, choice: StreamChoice) {
         let switching = self.player_active;
-        // Switching episodes while the player is open: drop the old mpv child
-        // hooks before `player_play_native` destroys that child window.
+        // Switching episodes while the player is open: finish the old Floppy
+        // playback session and drop the old mpv child hooks before
+        // `player_play_native` destroys that child window.
         if switching {
+            self.floppy_finish_playback();
             win::release_subclass();
         }
         if self.main_hwnd == 0 {
-            self.main_hwnd = win::hwnd_from_window(&self.app.window());
+            self.main_hwnd = win::hwnd_from_window(self.app.window());
             if self.main_hwnd != 0 {
                 MAIN_HWND.store(self.main_hwnd, std::sync::atomic::Ordering::SeqCst);
                 win::install_shell_hook(self.main_hwnd, self.tx.clone());
@@ -3935,6 +5301,24 @@ impl Ctl {
                     title: target.title.clone(),
                     progress_key,
                 });
+                self.floppy_play = crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv)
+                    .then(|| {
+                        crate::floppy::target_for_play(
+                            &target.content_id,
+                            &target.media_type,
+                            &target.title,
+                            &target.episode_title,
+                            target.season,
+                            target.episode,
+                            target.tmdb_id.as_deref(),
+                        )
+                    })
+                    .flatten()
+                    .map(|target| FloppyPlaySession {
+                        target,
+                        started: false,
+                        paused: false,
+                    });
                 self.auto_marked = false;
                 self.player_active = true;
                 self.player_paused = false;
@@ -4001,7 +5385,7 @@ impl Ctl {
                 }
                 let _ = self.bar.window().show();
                 self.bar_visible = true;
-                let bar_h = win::hwnd_from_window(&self.bar.window());
+                let bar_h = win::hwnd_from_window(self.bar.window());
                 win::hook_bar_window(bar_h, self.tx.clone());
                 win::set_player_active(true);
                 self.layout_bar(true, None);
@@ -4127,16 +5511,19 @@ impl Ctl {
         if self.player_subs.iter().any(|t| t.selected && !t.external) {
             self.external_sub_selected = None;
         }
+        self.floppy_on_state();
         self.push_bar_state();
     }
 
     fn tick_player(&mut self) {
         if self.main_hwnd == 0 {
-            let h = win::hwnd_from_window(&self.app.window());
+            let h = win::hwnd_from_window(self.app.window());
             if h != 0 {
                 self.main_hwnd = h;
                 MAIN_HWND.store(h, std::sync::atomic::Ordering::SeqCst);
                 win::install_shell_hook(h, self.tx.clone());
+                let s = crate::load_settings_inner(&crate::bridge::state_ref().kv);
+                self.apply_tray_settings(s.tray_enabled, s.close_to_tray);
             }
         }
         if !self.player_active {
@@ -4272,7 +5659,7 @@ impl Ctl {
         if !self.bar_visible {
             let _ = self.bar.window().show();
             self.bar_visible = true;
-            let bar_h = win::hwnd_from_window(&self.bar.window());
+            let bar_h = win::hwnd_from_window(self.bar.window());
             win::hook_bar_window(bar_h, self.tx.clone());
         }
         self.layout_bar(true, None);
@@ -4353,7 +5740,7 @@ impl Ctl {
         self.next_released = None;
         self.next_aired = true;
         self.next_dismissed = false;
-        self.cancel_next_flow();
+        self.cancel_next_flow(true);
         self.bar.set_has_next(false);
         self.hide_banner();
         let (Some(season), Some(episode)) = (target.season, target.episode) else {
@@ -4428,7 +5815,7 @@ impl Ctl {
         self.next_aired = has_episode_aired(released.as_deref());
         self.next_released = released;
         self.next_dismissed = false;
-        self.cancel_next_flow();
+        self.cancel_next_flow(true);
         self.bar.set_has_next(self.next_aired);
         self.update_banner();
     }
@@ -4540,9 +5927,15 @@ impl Ctl {
     }
 
     /// Stops a running next-episode search or countdown and bumps the search
-    /// generation so late stream events from it are ignored.
-    fn cancel_next_flow(&mut self) {
+    /// generation so late stream events from it are ignored. Pass `true` to
+    /// also stop the backend search; pass `false` when its search keeps running
+    /// for the stream list.
+    fn cancel_next_flow(&mut self, cancel_search: bool) {
+        let old_gen = self.next_search_gen;
         self.next_search_gen = self.next_search_gen.wrapping_add(1);
+        if cancel_search {
+            crate::cancel_stream_search(old_gen);
+        }
         self.next_searching = false;
         self.next_search_deadline = 0;
         self.next_candidates.clear();
@@ -4556,7 +5949,7 @@ impl Ctl {
     /// search or countdown and keeps the card hidden for this episode. The bar
     /// pill (or N) starts the next-episode flow again.
     fn dismiss_next_banner(&mut self) {
-        self.cancel_next_flow();
+        self.cancel_next_flow(true);
         self.next_dismissed = true;
         self.update_banner();
     }
@@ -4582,25 +5975,29 @@ impl Ctl {
     /// Settles a running next-episode search: a stream from the current
     /// binge group starts the 3 s countdown; otherwise the player closes and
     /// the stream list for the next episode opens (official manual selection).
-    fn decide_next_episode(&mut self) {
+    fn decide_next_episode(&mut self, search_done: bool) {
         if !self.next_searching {
             return;
         }
         self.next_searching = false;
         self.next_search_deadline = 0;
+        let search_gen = self.next_search_gen;
         if let Some(picked) = self.pick_next_stream() {
             self.next_picked = Some(picked);
             self.next_countdown = Some(NEXT_EPISODE_COUNTDOWN_SECS);
             self.next_countdown_at = win::epoch_ms() + 1000;
             self.refresh_banner_status();
+            // The remaining providers are not needed once the stream is picked.
+            crate::cancel_stream_search(search_gen);
             return;
         }
         let Some(target) = self.next_ep.clone() else {
-            self.cancel_next_flow();
+            self.cancel_next_flow(true);
             return;
         };
-        self.next_candidates.clear();
-        self.open_next_streams(target);
+        let candidates = std::mem::take(&mut self.next_candidates);
+        self.cancel_next_flow(false);
+        self.open_next_streams_from_search(target, search_gen, candidates, search_done);
     }
 
     /// Advances the next-episode search timeout and countdown. Runs every
@@ -4608,7 +6005,7 @@ impl Ctl {
     fn tick_next_episode(&mut self) {
         let now = win::epoch_ms();
         if self.next_searching && now >= self.next_search_deadline {
-            self.decide_next_episode();
+            self.decide_next_episode(false);
             return;
         }
         let Some(left) = self.next_countdown else {
@@ -4633,7 +6030,7 @@ impl Ctl {
     /// stream (official `switchToEpisodeStream`).
     fn start_next_episode(&mut self, picked: StreamChoice) {
         let Some(mut target) = self.next_ep.clone() else {
-            self.cancel_next_flow();
+            self.cancel_next_flow(true);
             return;
         };
         target.start_secs =
@@ -4644,7 +6041,9 @@ impl Ctl {
         self.next_countdown = None;
         self.next_countdown_at = 0;
         self.next_candidates.clear();
+        let old_search_gen = self.next_search_gen;
         self.next_search_gen = self.next_search_gen.wrapping_add(1);
+        crate::cancel_stream_search(old_search_gen);
         self.save_progress(true);
         self.start_play(target, picked);
     }
@@ -4668,11 +6067,12 @@ impl Ctl {
             self.open_next_streams(target);
             return;
         }
-        self.cancel_next_flow();
+        self.cancel_next_flow(true);
         self.next_dismissed = false;
         self.next_searching = true;
         self.next_search_gen = self.next_search_gen.wrapping_add(1);
         let search_gen = self.next_search_gen;
+        crate::begin_stream_search(search_gen);
         self.next_search_deadline = win::epoch_ms() + NEXT_EPISODE_SEARCH_MS;
         self.refresh_banner_status();
         self.update_banner();
@@ -4683,12 +6083,14 @@ impl Ctl {
             let res = crate::start_stream_search(
                 app,
                 state,
-                target.media_type.clone(),
-                target.play_id.clone(),
-                target.tmdb_id.clone(),
-                target.season,
-                target.episode,
-                search_gen,
+                crate::StreamSearchRequest {
+                    media_type: target.media_type.clone(),
+                    id: target.play_id.clone(),
+                    tmdb_id: target.tmdb_id.clone(),
+                    season: target.season,
+                    episode: target.episode,
+                    search_gen,
+                },
             )
             .await
             .map(|a| a.total);
@@ -4710,7 +6112,10 @@ impl Ctl {
             return;
         }
         if res.is_err() {
-            self.decide_next_episode();
+            self.cancel_next_flow(true);
+            if let Some(target) = self.next_ep.clone() {
+                self.open_next_streams(target);
+            }
         }
     }
 
@@ -4721,6 +6126,22 @@ impl Ctl {
             self.resume_secs(&target.content_id, target.season, target.episode);
         self.close_player();
         self.open_streams(target);
+    }
+
+    /// Opens the stream list for the next episode from a search that already
+    /// started. Existing results show at once and the same search keeps feeding
+    /// the list until `streams:done`, so no second search is needed.
+    fn open_next_streams_from_search(
+        &mut self,
+        mut target: PlayTarget,
+        search_gen: u64,
+        candidates: Vec<StreamChoice>,
+        search_done: bool,
+    ) {
+        target.start_secs =
+            self.resume_secs(&target.content_id, target.season, target.episode);
+        self.close_player_preserving_next_search();
+        self.enter_streams_page(&target, search_gen, candidates, !search_done);
     }
 
     /// Shows the next-episode card when the video is in its last 1 % (official
@@ -4751,7 +6172,7 @@ impl Ctl {
         self.banner_visible = true;
         self.last_banner_geom = (0, 0, 0, 0);
         let _ = self.banner.window().show();
-        let bh = win::hwnd_from_window(&self.banner.window());
+        let bh = win::hwnd_from_window(self.banner.window());
         win::hook_banner_window(bh, self.tx.clone());
         self.position_banner(None);
     }
@@ -4815,7 +6236,7 @@ impl Ctl {
 
     fn toggle_fullscreen(&mut self) {
         let fs = self.app.window().is_fullscreen();
-        let _ = self.app.window().set_fullscreen(!fs);
+        self.app.window().set_fullscreen(!fs);
         self.show_bar();
     }
 
@@ -4824,9 +6245,9 @@ impl Ctl {
     fn toggle_maximize(&mut self) {
         let maximized = self.app.window().is_maximized();
         if self.app.window().is_fullscreen() {
-            let _ = self.app.window().set_fullscreen(false);
+            self.app.window().set_fullscreen(false);
         }
-        let _ = self.app.window().set_maximized(!maximized);
+        self.app.window().set_maximized(!maximized);
         self.show_bar();
     }
 
@@ -4870,15 +6291,15 @@ impl Ctl {
                 t.selected = false;
             }
         } else if let Some(rest) = id.strip_prefix("addon:") {
-            if let Ok(idx) = rest.parse::<usize>() {
-                if let Some(sub) = self.addon_subs.get(idx).cloned() {
-                    self.external_sub_selected = Some(idx);
-                    let _ = crate::player_clear_external_subtitles(crate::bridge::app_state());
-                    let _ = crate::player_add_subtitle_url(crate::bridge::app_state(), sub.url.clone());
-                    let _ = crate::player_set_subtitle_visible(crate::bridge::app_state(), true);
-                    for t in &mut self.player_subs {
-                        t.selected = false;
-                    }
+            if let Ok(idx) = rest.parse::<usize>()
+                && let Some(sub) = self.addon_subs.get(idx).cloned()
+            {
+                self.external_sub_selected = Some(idx);
+                let _ = crate::player_clear_external_subtitles(crate::bridge::app_state());
+                let _ = crate::player_add_subtitle_url(crate::bridge::app_state(), sub.url.clone());
+                let _ = crate::player_set_subtitle_visible(crate::bridge::app_state(), true);
+                for t in &mut self.player_subs {
+                    t.selected = false;
                 }
             }
         } else if let Ok(tid) = id.parse::<i64>() {
@@ -5112,7 +6533,7 @@ impl Ctl {
                 self.show_bar();
             }
             BarAct::SeekTo(f) => {
-                let frac = (f as f64).clamp(0.0, 1.0);
+                let frac = f.clamp(0.0, 1.0);
                 let target = frac * self.player_dur;
                 let _ = crate::player_seek(state, target);
                 self.player_pos = target;
@@ -5120,12 +6541,12 @@ impl Ctl {
                 self.show_bar();
             }
             BarAct::SeekPreview(f) => {
-                let frac = (f as f64).clamp(0.0, 1.0);
+                let frac = f.clamp(0.0, 1.0);
                 self.bar
                     .set_pos_text(shared(&fmt_time(frac * self.player_dur)));
             }
             BarAct::Volume(v) => {
-                let pct = ((v as f64) * 100.0).clamp(0.0, 200.0);
+                let pct = (v * 100.0).clamp(0.0, 200.0);
                 let _ = crate::player_set_volume(state, pct);
                 self.player_volume = pct;
                 self.bar.set_vol_text(shared(&format!("{:.0}%", pct)));
@@ -5222,7 +6643,10 @@ impl Ctl {
         let _ = crate::upsert_watch_progress(state, entry.clone(), true);
         self.progress.insert(entry.progress_key.clone(), entry);
         let mut marked = false;
-        if dur_ms > 0 && (pos_ms as f64 / dur_ms as f64) >= 0.92 && !self.auto_marked {
+        if dur_ms > 0
+            && (pos_ms as f64 / dur_ms as f64) >= crate::CONTINUE_COMPLETE_FRACTION
+            && !self.auto_marked
+        {
             self.auto_marked = true;
             let wk = crate::watched_key(&play.content_id, play.season, play.episode);
             if !self.watched.contains(&wk) {
@@ -5240,7 +6664,7 @@ impl Ctl {
                 let state = crate::bridge::app_state();
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
-                    let res = crate::toggle_watched_item(state, cid, ctype, title, season, episode)
+                    let res = crate::toggle_watched_item(state, cid, ctype, title, season, episode, false)
                         .await;
                     let _ = tx.send(Msg::WatchedToggled(res));
                 });
@@ -5252,10 +6676,19 @@ impl Ctl {
     }
 
     fn close_player(&mut self) {
+        self.close_player_inner(true);
+    }
+
+    fn close_player_preserving_next_search(&mut self) {
+        self.close_player_inner(false);
+    }
+
+    fn close_player_inner(&mut self, cancel_next_search: bool) {
         if !self.player_active {
             return;
         }
         self.save_progress(true);
+        self.floppy_finish_playback();
         let _ = crate::player_stop_native();
         win::release_subclass();
         win::release_bar();
@@ -5275,14 +6708,14 @@ impl Ctl {
         self.next_aired = true;
         self.next_dismissed = false;
         self.current_binge_group = None;
-        self.cancel_next_flow();
+        self.cancel_next_flow(cancel_next_search);
         self.bar.set_has_next(false);
         win::release_banner();
         self.addon_subs.clear();
         self.external_sub_selected = None;
         self.reset_sub_sync();
         self.play = None;
-        let _ = self.app.window().set_fullscreen(false);
+        self.app.window().set_fullscreen(false);
         self.last_bar_geom = (0, 0, 0, 0);
         // Back to the detail page only when streams was opened from it;
         // playback started from the Continue page returns there; otherwise Home
@@ -5311,6 +6744,9 @@ impl Ctl {
             }
         }
         self.nav_silent = false;
+        if self.page == PAGE_STREAMS && page != PAGE_STREAMS {
+            self.cancel_active_streams_search();
+        }
         self.page = page;
         self.app.set_page(page);
         win::focus(self.main_hwnd);
@@ -5351,14 +6787,407 @@ impl Ctl {
         );
         let desc_lang = crate::effective_description_lang(&settings);
         self.app.set_description_lang(shared(desc_lang));
-        let server_url = crate::load_server_config_inner(&state.kv)
-            .and_then(|c| c.discovery_url)
+        let server_cfg = crate::load_server_config_inner(&state.kv);
+        let server_url = server_cfg
+            .as_ref()
+            .and_then(|c| c.discovery_url.clone())
             .unwrap_or_default();
         self.app.set_settings_server_url(shared(&server_url));
+        let account_server = match server_cfg.as_ref() {
+            Some(c) => {
+                let raw = c
+                    .discovery_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(c.backend_url.as_str());
+                Self::server_display_url(raw)
+            }
+            // No saved server config (older session): the default is the
+            // official Nuvio server.
+            None => nuvio_core::supabase::OFFICIAL_NUVIO_SERVER_URL.to_string(),
+        };
+        self.app.set_account_server(shared(&account_server));
+        self.app.set_account_connected(self.account_connected);
         self.app.set_settings_status(shared(""));
+        self.app.set_tray_enabled(settings.tray_enabled);
+        self.app.set_close_to_tray(settings.close_to_tray);
+        self.apply_tray_settings(settings.tray_enabled, settings.close_to_tray);
+        self.apply_calendar_settings(&settings);
+        self.refresh_home_layout_settings();
+        self.fill_floppy_settings(&settings);
         let version = format!("Nuvio-rust {} (Slint)", env!("CARGO_PKG_VERSION"));
         self.app.set_version_text(shared(&version));
         self.refresh_update_ui();
+    }
+
+    fn fill_floppy_settings(&mut self, settings: &crate::DesktopSettings) {
+        self.app.set_floppy_url(shared(&settings.floppy.server_url));
+        self.app.set_floppy_token(shared(""));
+        let connected = settings.floppy.is_configured();
+        self.app.set_floppy_connected(connected);
+        self.app.set_floppy_busy(self.floppy_syncing);
+        if !connected {
+            self.floppy_status_src = None;
+        }
+        self.render_floppy_status();
+        if connected && self.floppy_conn_diag.is_none() {
+            self.spawn_floppy_diag();
+        }
+    }
+
+        fn append_floppy_diag(
+        &self,
+        s: &mut String,
+        failed_deliveries: u64,
+        behind_by: u64,
+        last_error: Option<String>,
+    ) {
+        if failed_deliveries > 0 {
+            s.push_str(&if self.lang_en {
+                format!(" · {failed_deliveries} failed deliveries")
+            } else {
+                format!(" · {failed_deliveries} fejlede leveringer")
+            });
+        }
+        if behind_by > 0 {
+            s.push_str(&if self.lang_en {
+                format!(" · {behind_by} behind")
+            } else {
+                format!(" · {behind_by} bagud")
+            });
+        }
+        if let Some(err) = last_error.filter(|e| !e.trim().is_empty()) {
+            let err = err.trim();
+            let short: String = if err.chars().count() > 80 {
+                let mut out: String = err.chars().take(77).collect();
+                out.push('…');
+                out
+            } else {
+                err.to_string()
+            };
+            s.push_str(&format!(" · {short}"));
+        }
+    }
+
+    /// Adds the current connection diagnostics to a status text and returns
+    /// the matching tone (green only when nothing is wrong).
+    fn floppy_status_with_diag(&self, mut s: String) -> (String, &'static str) {
+        let (failed_deliveries, behind_by, last_error) = self
+            .floppy_conn_diag
+            .as_ref()
+            .map(|d| (d.failed_deliveries, d.behind_by, d.last_error.clone()))
+            .unwrap_or((0, 0, None));
+        let clean =
+            floppy_diag_is_clean(failed_deliveries, behind_by, last_error.as_deref());
+        self.append_floppy_diag(&mut s, failed_deliveries, behind_by, last_error);
+        (s, if clean { "ok" } else { "warn" })
+    }
+
+    fn render_floppy_status(&mut self) {
+        let connected = self.app.get_floppy_connected();
+        let (text, tone) = match self.floppy_status_src.clone() {
+            Some(FloppyStatus::Source) => (self.t("Forbinder…", "Connecting…"), "warn"),
+            Some(FloppyStatus::Syncing) => (self.t("Synkroniserer…", "Syncing…"), "warn"),
+            Some(FloppyStatus::Connected) => match self
+                .floppy_conn_diag
+                .as_ref()
+                .map(|d| d.connections)
+            {
+                Some(connections) => {
+                    let plural = if self.lang_en {
+                        if connections == 1 {
+                            "connection"
+                        } else {
+                            "connections"
+                        }
+                    } else if connections == 1 {
+                        "forbindelse"
+                    } else {
+                        "forbindelser"
+                    };
+                    let s = if self.lang_en {
+                        format!("Connected · {connections} {plural}")
+                    } else {
+                        format!("Forbundet · {connections} {plural}")
+                    };
+                    self.floppy_status_with_diag(s)
+                }
+                None => self.floppy_status_with_diag(self.t(
+                    "Forbundet til Floppy.",
+                    "Connected to Floppy.",
+                )),
+            },
+            Some(FloppyStatus::Synced { watched, resume }) => {
+                let s = if self.lang_en {
+                    format!("Synced · {watched} watched · {resume} in progress")
+                } else {
+                    format!("Synkroniseret · {watched} set · {resume} i gang")
+                };
+                self.floppy_status_with_diag(s)
+            }
+            Some(FloppyStatus::Disconnected) => (
+                self.t(
+                    "Afbrudt. Floppy-data er ikke slettet.",
+                    "Disconnected. Floppy data was not deleted.",
+                ),
+                "muted",
+            ),
+            Some(FloppyStatus::Error(e)) => (self.err(&e), "error"),
+            None => {
+                if connected {
+                    (
+                        self.t("Forbundet til Floppy.", "Connected to Floppy."),
+                        "ok",
+                    )
+                } else {
+                    (String::new(), "muted")
+                }
+            }
+        };
+        self.app.set_floppy_status(shared(&text));
+        self.app.set_floppy_status_tone(shared(tone));
+    }
+
+    /// Fetches Floppy's connection diagnostics in the background. Replies that
+    /// arrive after a sign-out, disconnect or newer request are ignored.
+    fn spawn_floppy_diag(&mut self) {
+        let kv = crate::bridge::state_ref().kv.clone();
+        if !crate::floppy::floppy_enabled(&kv) {
+            return;
+        }
+        let generation = self.floppy_diag_gen.wrapping_add(1);
+        self.floppy_diag_gen = generation;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::floppy::connection_summary(kv).await;
+            let _ = tx.send(Msg::FloppyDiag(generation, res));
+        });
+    }
+
+    fn on_floppy_diag(
+        &mut self,
+        generation: u64,
+        res: Result<FloppyConnectionSummary, String>,
+    ) {
+        if generation != self.floppy_diag_gen || !self.app.get_floppy_connected() {
+            return;
+        }
+        if let Ok(summary) = res {
+            self.floppy_conn_diag = Some(summary);
+            self.render_floppy_status();
+        }
+    }
+
+    fn floppy_connect(&mut self, url: &str, token: &str) {
+        if self.floppy_syncing {
+            return;
+        }
+        let url = url.trim().to_string();
+        let token = token.trim().to_string();
+        if url.is_empty() || token.is_empty() {
+            self.floppy_status_src = Some(FloppyStatus::Error(
+                "Missing Floppy server URL or token.".into(),
+            ));
+            self.render_floppy_status();
+            return;
+        }
+        self.floppy_syncing = true;
+        self.app.set_floppy_busy(true);
+        self.floppy_status_src = Some(FloppyStatus::Source);
+        self.render_floppy_status();
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::floppy::connect(kv, &url, &token).await;
+            let _ = tx.send(Msg::FloppyConnected(res));
+        });
+    }
+
+    fn on_floppy_connected(&mut self, res: Result<FloppyConnectionSummary, String>) {
+        self.floppy_syncing = false;
+        match res {
+            Ok(summary) => {
+                let kv = &crate::bridge::state_ref().kv;
+                let settings = crate::load_settings_inner(kv);
+                self.app.set_floppy_url(shared(&settings.floppy.server_url));
+                self.app.set_floppy_token(shared(""));
+                self.app.set_floppy_connected(settings.floppy.is_configured());
+                self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
+                self.floppy_conn_diag = Some(summary);
+                self.floppy_status_src = Some(FloppyStatus::Connected);
+                self.render_floppy_status();
+                self.floppy_sync_now(false);
+            }
+            Err(e) => {
+                self.app.set_floppy_busy(false);
+                self.floppy_status_src = Some(FloppyStatus::Error(e));
+                self.render_floppy_status();
+            }
+        }
+    }
+
+    /// Starts a sync. `manual` is true only for the "Synkroniser nu" button;
+    /// background syncs keep the current status line so a healthy green line
+    /// does not flash yellow every minute.
+    fn floppy_sync_now(&mut self, manual: bool) {
+        if self.floppy_syncing {
+            return;
+        }
+        let kv = crate::bridge::state_ref().kv.clone();
+        if !crate::floppy::floppy_enabled(&kv) {
+            return;
+        }
+        self.floppy_syncing = true;
+        self.floppy_last_auto_ms = unix_ms().max(0) as u64;
+        self.app.set_floppy_busy(true);
+        if manual {
+            self.floppy_status_src = Some(FloppyStatus::Syncing);
+            self.render_floppy_status();
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::floppy::sync_now(kv).await;
+            let _ = tx.send(Msg::FloppySynced(res));
+        });
+    }
+
+    fn on_floppy_synced(&mut self, res: Result<crate::floppy::FloppySyncSummary, String>) {
+        self.floppy_syncing = false;
+        self.app.set_floppy_busy(false);
+        if !self.app.get_floppy_connected() {
+            return;
+        }
+        match res {
+            Ok(summary) => {
+                self.floppy_status_src = Some(FloppyStatus::Synced {
+                    watched: summary.watched,
+                    resume: summary.resume,
+                });
+                self.render_floppy_status();
+                self.spawn_floppy_diag();
+                if summary.changed {
+                    self.progress =
+                        crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
+                    self.spawn_load_watched();
+                    self.refresh_cw();
+                    if self.page == PAGE_DETAIL {
+                        self.refresh_detail_flags();
+                        self.apply_detail_season();
+                    }
+                }
+            }
+            Err(e) => {
+                self.floppy_status_src = Some(FloppyStatus::Error(e));
+                self.render_floppy_status();
+            }
+        }
+    }
+
+    fn floppy_disconnect(&mut self) {
+        if self.floppy_syncing {
+            return;
+        }
+        let res = crate::floppy::disconnect(&crate::bridge::state_ref().kv);
+        match res {
+            Ok(()) => {
+                self.app.set_floppy_connected(false);
+                self.app.set_floppy_token(shared(""));
+                self.app.set_floppy_busy(false);
+                self.floppy_conn_diag = None;
+                self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
+                self.floppy_last_auto_ms = unix_ms().max(0) as u64;
+                self.floppy_status_src = Some(FloppyStatus::Disconnected);
+                self.render_floppy_status();
+            }
+            Err(e) => {
+                self.floppy_status_src = Some(FloppyStatus::Error(e));
+                self.render_floppy_status();
+            }
+        }
+    }
+
+    fn tick_floppy(&mut self) {
+        let now = unix_ms().max(0) as u64;
+        if now.saturating_sub(self.floppy_last_auto_ms) < 60_000 {
+            return;
+        }
+        self.floppy_last_auto_ms = now;
+        if self.floppy_syncing {
+            return;
+        }
+        if crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv) {
+            self.floppy_sync_now(false);
+        }
+    }
+
+    fn floppy_send(
+        &mut self,
+        target: &FloppyTarget,
+        action: FloppyAction,
+        position: f64,
+        duration: f64,
+        completed: bool,
+    ) {
+        let kv = crate::bridge::state_ref().kv.clone();
+        if !crate::floppy::floppy_enabled(&kv) {
+            return;
+        }
+        if crate::floppy::enqueue_playback(
+            &kv, target, action, position, duration, completed,
+        ) {
+            self.rt.spawn(async move {
+                crate::floppy::flush_pending(kv).await;
+            });
+        }
+    }
+
+    fn floppy_on_state(&mut self) {
+        let Some(session) = self.floppy_play.as_mut() else {
+            return;
+        };
+        // Natural end of playback: no pause event. Close or the next-episode
+        // switch sends the completed stop instead.
+        if self.player_ended {
+            return;
+        }
+        let mut event: Option<(FloppyTarget, FloppyAction)> = None;
+        if !session.started {
+            if !self.player_loading {
+                session.started = true;
+                session.paused = self.player_paused;
+                event = Some((session.target.clone(), FloppyAction::Start));
+            }
+        } else if self.player_paused && !session.paused {
+            session.paused = true;
+            event = Some((session.target.clone(), FloppyAction::Pause));
+        } else if !self.player_paused && session.paused {
+            session.paused = false;
+            event = Some((session.target.clone(), FloppyAction::Start));
+        }
+        if let Some((target, action)) = event {
+            self.floppy_send(&target, action, self.player_pos, self.player_dur, false);
+        }
+    }
+
+    fn floppy_finish_playback(&mut self) {
+        let Some(session) = self.floppy_play.take() else {
+            return;
+        };
+        if !session.started {
+            return;
+        }
+        let pos = self.player_pos;
+        let dur = self.player_dur;
+        let completed = self.player_ended
+            || (dur > 0.0 && pos / dur >= crate::CONTINUE_COMPLETE_FRACTION);
+        self.floppy_send(
+            &session.target,
+            FloppyAction::Stop,
+            pos,
+            dur,
+            completed,
+        );
     }
 
     fn pick_lang(&mut self, code: &str) {
@@ -5371,6 +7200,7 @@ impl Ctl {
         let _ = crate::save_settings(state, settings, None);
         self.rebuild_home();
         self.rebuild_cw();
+        self.rebuild_calendar();
         self.rebuild_library();
         self.rebuild_streams_model();
         self.rebuild_search();
@@ -5403,14 +7233,33 @@ impl Ctl {
         let state = crate::bridge::app_state();
         let mut settings = crate::load_settings_inner(&state.kv);
         settings.description_lang = lang.to_string();
+        let mut saved = false;
         let status = match crate::save_settings(state, settings, None) {
             Ok(()) => {
+                saved = true;
                 self.app.set_description_lang(shared(lang));
                 self.t("Gemt.", "Saved.")
             }
             Err(e) => self.err(&e),
         };
         self.app.set_settings_status(shared(&status));
+        if saved {
+            self.reload_detail_meta();
+        }
+    }
+
+    /// Re-fetches the open detail page after a description language change, so
+    /// its overview and episode overviews switch language without reopening.
+    fn reload_detail_meta(&mut self) {
+        let Some((mt, id)) = self.detail_req.clone() else {
+            return;
+        };
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::fetch_meta_details(state, mt.clone(), id.clone()).await;
+            let _ = tx.send(Msg::Detail(mt, id, res));
+        });
     }
 
     fn pick_gpu(&mut self, index: i32) {
@@ -5464,6 +7313,220 @@ impl Ctl {
         }
     }
 
+    fn tray_hwnd(&self) -> isize {
+        if self.main_hwnd != 0 {
+            self.main_hwnd
+        } else {
+            MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn apply_tray_settings(&self, enabled: bool, close_to_tray: bool) -> bool {
+        win::set_tray_lang(self.lang_en);
+        let registered = win::set_tray_enabled(self.tray_hwnd(), enabled);
+        let active = enabled && registered;
+        let close = active && close_to_tray;
+        win::set_close_to_tray(close);
+        self.app.set_tray_enabled(active);
+        self.app.set_close_to_tray(close);
+        active
+    }
+
+    fn set_tray_enabled(&mut self, enabled: bool) {
+        let state = crate::bridge::app_state();
+        let mut settings = crate::load_settings_inner(&state.kv);
+        let prev_enabled = settings.tray_enabled;
+        let prev_close = settings.close_to_tray;
+        let hwnd = self.tray_hwnd();
+        if enabled && !win::set_tray_enabled(hwnd, true) {
+            win::set_close_to_tray(false);
+            self.app.set_tray_enabled(false);
+            self.app.set_close_to_tray(false);
+            let status = self
+                .t("Systembakken kunne ikke aktiveres.", "Could not enable the system tray.")
+                .to_string();
+            self.app.set_settings_status(shared(&status));
+            return;
+        }
+        if !enabled {
+            win::set_tray_enabled(hwnd, false);
+        }
+        let close = if enabled { prev_close } else { false };
+        settings.tray_enabled = enabled;
+        settings.close_to_tray = close;
+        let status = match crate::save_settings(state, settings, None) {
+            Ok(()) => {
+                win::set_tray_lang(self.lang_en);
+                win::set_close_to_tray(enabled && close);
+                self.app.set_tray_enabled(enabled);
+                self.app.set_close_to_tray(close);
+                self.t("Gemt.", "Saved.")
+            }
+            Err(e) => {
+                win::set_tray_enabled(hwnd, prev_enabled);
+                win::set_close_to_tray(prev_enabled && prev_close);
+                self.app.set_tray_enabled(prev_enabled);
+                self.app.set_close_to_tray(prev_close);
+                self.err(&e)
+            }
+        };
+        self.app.set_settings_status(shared(&status));
+    }
+
+    fn toggle_tray_enabled(&mut self) {
+        let on = {
+            let state = crate::bridge::app_state();
+            !crate::load_settings_inner(&state.kv).tray_enabled
+        };
+        self.set_tray_enabled(on);
+    }
+
+    fn toggle_close_to_tray(&mut self) {
+        let state = crate::bridge::app_state();
+        let mut settings = crate::load_settings_inner(&state.kv);
+        if !settings.tray_enabled {
+            return;
+        }
+        let close = !settings.close_to_tray;
+        settings.close_to_tray = close;
+        let status = match crate::save_settings(state, settings, None) {
+            Ok(()) => {
+                self.apply_tray_settings(true, close);
+                self.app.set_close_to_tray(close);
+                self.t("Gemt.", "Saved.")
+            }
+            Err(e) => self.err(&e),
+        };
+        self.app.set_settings_status(shared(&status));
+    }
+
+    fn on_tray(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::Show => self.restore_from_tray(),
+            TrayAction::Hide => self.hide_to_tray(),
+            TrayAction::Exit => self.exit_from_tray(),
+        }
+    }
+
+    fn hide_to_tray(&mut self) {
+        win::hide_main(self.tray_hwnd());
+        if self.bar_visible {
+            let _ = self.bar.window().hide();
+            self.bar_visible = false;
+        }
+        self.hide_banner();
+    }
+
+    fn restore_from_tray(&mut self) {
+        win::show_and_focus(self.tray_hwnd());
+        win::touch();
+        self.show_bar();
+    }
+
+    fn exit_from_tray(&mut self) {
+        win::tray_remove(self.tray_hwnd());
+        request_exit(0);
+    }
+
+    fn apply_home_layout(&mut self, payload: crate::HomeLayoutPayload) {
+        let len = payload.rows.len();
+        let mut items = Vec::with_capacity(len);
+        for (idx, row) in payload.rows.iter().enumerate() {
+            let (title, subtitle) = if row.is_continue {
+                (
+                    self.t("Fortsæt", "Continue watching").to_string(),
+                    self.t("Dine igangværende titler", "Your in-progress titles").to_string(),
+                )
+            } else {
+                let type_label = match row.media_type.as_str() {
+                    "series" => self.t("Serie", "Series"),
+                    "movie" => self.t("Film", "Movie"),
+                    _ => String::new(),
+                };
+                let subtitle = match (row.subtitle.is_empty(), type_label.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => type_label,
+                    (false, true) => row.subtitle.clone(),
+                    (false, false) => format!("{} · {}", row.subtitle, type_label),
+                };
+                (
+                    self.catalog_name_text(&row.key, &row.subtitle, &row.title),
+                    subtitle,
+                )
+            };
+            items.push(HomeLayoutItem {
+                key: shared(&row.key),
+                title: shared(&title),
+                subtitle: shared(&subtitle),
+                visible: row.visible,
+                over_limit: row.over_limit,
+                first: idx == 0,
+                last: idx + 1 == len,
+            });
+        }
+        self.home_continue_visible = payload.continue_visible;
+        self.home_continue_index = payload.continue_index;
+        self.home_all_hidden = payload.all_hidden;
+        self.app.set_home_layout(model_rc(items));
+        self.refresh_home_order();
+    }
+
+    fn refresh_home_layout_settings(&mut self) {
+        let state = crate::bridge::app_state();
+        match crate::home_layout(state) {
+            Ok(payload) => self.apply_home_layout(payload),
+            Err(e) => {
+                let msg = self.err(&e);
+                self.app.set_settings_status(shared(&msg));
+            }
+        }
+    }
+
+    /// The backend saved the layout; refresh the list and drop the old Home
+    /// rows so they load again with the new order/visibility.
+    fn after_home_layout_changed(&mut self, payload: crate::HomeLayoutPayload) {
+        self.apply_home_layout(payload);
+        self.home_sections.clear();
+        self.home_grid.clear();
+        self.home_loaded = false;
+        self.home_loading = false;
+        self.home_status.clear();
+        self.update_home_flags();
+        if self.page == PAGE_HOME {
+            self.load_home(false);
+        }
+        let status = self.t("Gemt.", "Saved.");
+        self.app.set_settings_status(shared(&status));
+    }
+
+    fn run_home_layout_result(&mut self, res: Result<crate::HomeLayoutPayload, String>) {
+        match res {
+            Ok(payload) => self.after_home_layout_changed(payload),
+            Err(e) => {
+                let msg = self.err(&e);
+                self.app.set_settings_status(shared(&msg));
+            }
+        }
+    }
+
+    fn home_layout_move(&mut self, key: &str, delta: i32) {
+        let state = crate::bridge::app_state();
+        let res = crate::home_layout_move(state, key.to_string(), delta);
+        self.run_home_layout_result(res);
+    }
+
+    fn home_layout_toggle(&mut self, key: &str) {
+        let state = crate::bridge::app_state();
+        let res = crate::home_layout_toggle(state, key.to_string());
+        self.run_home_layout_result(res);
+    }
+
+    fn home_layout_reset(&mut self) {
+        let state = crate::bridge::app_state();
+        let res = crate::home_layout_reset(state);
+        self.run_home_layout_result(res);
+    }
+
     fn save_server(&mut self, url: &str) {
         let clean = url.trim().to_string();
         if clean.is_empty() {
@@ -5504,14 +7567,6 @@ impl Ctl {
             let res = crate::sign_out(state).await;
             let _ = tx.send(Msg::SignOut(res));
         });
-    }
-
-    fn on_login_error(&mut self, msg: &str) {
-        self.app.set_login_busy(false);
-        self.login_status_src = None;
-        self.login_error_src = Some(LoginErr::Backend(msg.to_string()));
-        self.render_login_status();
-        self.render_login_error();
     }
 
     fn do_sign_in(&mut self, sign_up: bool) {
@@ -5654,6 +7709,8 @@ impl Ctl {
                 info: shared(&info),
                 configurable,
                 p2p,
+                first: i == 0,
+                last: i + 1 == self.addons.len(),
             });
         }
         self.addon_logos = logos;
@@ -5820,8 +7877,30 @@ impl Ctl {
             let Some(card) = self.cw_cards.get(&order).cloned() else {
                 return;
             };
+            if card.kind == "done" {
+                // Finished/caught-up series: open its detail page so an episode
+                // or a rewatch can be picked. Use the resolved meta id so
+                // `tmdb:` cards open a page the addons know.
+                let mt = if card.content_type == "tv" {
+                    "series"
+                } else {
+                    card.content_type.as_str()
+                };
+                let detail_id = if card.detail_id.trim().is_empty() {
+                    card.content_id.as_str()
+                } else {
+                    card.detail_id.as_str()
+                };
+                self.open_detail(mt, detail_id);
+                return;
+            }
             let tmdb_id =
                 tmdb_from_id(&card.content_id).or_else(|| tmdb_from_id(&card.video_id));
+            let start_secs = if card.kind == "next" {
+                Some(0.0)
+            } else {
+                Some(card.position_ms as f64 / 1000.0)
+            };
             let target = PlayTarget {
                 content_id: card.content_id.clone(),
                 media_type: card.content_type.clone(),
@@ -5832,7 +7911,7 @@ impl Ctl {
                 episode: card.episode,
                 title: card.title.clone(),
                 episode_title: card.episode_title.clone().unwrap_or_default(),
-                start_secs: Some(card.position_ms as f64 / 1000.0),
+                start_secs,
             };
             self.open_streams(target);
         }
@@ -5843,7 +7922,6 @@ impl Ctl {
             self.nav_back();
             return;
         }
-        self.streams_gen = self.streams_gen.wrapping_add(1);
         self.streams_ctx = None;
         if self.detail.is_some() {
             self.nav_silent = true;
@@ -5862,7 +7940,7 @@ impl Ctl {
             PAGE_DETAIL => self.detail_back(),
             PAGE_STREAMS => self.streams_back(),
             PAGE_ADDONS => self.nav_back_or(PAGE_SETTINGS),
-            PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE | PAGE_SETTINGS => {
+            PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE | PAGE_CALENDAR | PAGE_SETTINGS => {
                 self.nav_back_or(PAGE_HOME)
             }
             _ => {}
@@ -5875,7 +7953,7 @@ impl Ctl {
         let (event, payload) = match ev {
             bridge::UiEvent::PlayerState(st) => {
                 if self.player_active {
-                    self.apply_player_state(st);
+                    self.apply_player_state(*st);
                 }
                 return;
             }
@@ -5889,6 +7967,9 @@ impl Ctl {
                 self.progress =
                     crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
                 self.refresh_detail_flags();
+                if self.page == PAGE_CALENDAR {
+                    self.refresh_calendar(false);
+                }
             }
             "app:update_progress" => self.on_update_progress(payload),
             "home:done" => self.on_home_done(),
@@ -5899,7 +7980,7 @@ impl Ctl {
             "streams:done" => {
                 let search_gen = payload.get("gen").and_then(|v| v.as_u64()).unwrap_or(0);
                 if search_gen == self.next_search_gen && self.next_searching {
-                    self.decide_next_episode();
+                    self.decide_next_episode(true);
                 } else if search_gen == self.streams_gen
                     && self.page == PAGE_STREAMS
                 {
@@ -5963,8 +8044,14 @@ impl Ctl {
                 }
             },
             Msg::HomeAck(res) => self.on_home_ack(res),
+            Msg::Calendar { run_id, result } => self.on_calendar(run_id, result),
             Msg::SearchAck { seq, result } => self.on_search_ack(seq, result),
             Msg::Detail(mt, id, res) => self.on_detail(mt, id, res),
+            Msg::EpisodeOverviews {
+                content_id,
+                season,
+                texts,
+            } => self.on_episode_overviews(content_id, season, texts),
             Msg::StreamAck { search_gen, result } => self.on_stream_ack(search_gen, result),
             Msg::NextStreamAck { search_gen, result } => {
                 self.on_next_stream_ack(search_gen, result)
@@ -5977,20 +8064,21 @@ impl Ctl {
             } => self.on_next_ep_meta(content_id, season, episode, result),
             Msg::WatchedKeys(res) => self.on_watched_keys(res),
             Msg::WatchedToggled(res) => self.on_watched_toggled(res),
+            Msg::FloppyConnected(res) => self.on_floppy_connected(res),
+            Msg::FloppySynced(res) => self.on_floppy_synced(res),
+            Msg::FloppyDiag(generation, res) => self.on_floppy_diag(generation, res),
             Msg::LibraryPulled(res) => self.on_library_pulled(res),
             Msg::LibraryToggled(res) => self.on_library_toggled(res),
             Msg::Addons(res) => self.on_addons(res, false),
             Msg::AddonAdded(res) => self.on_addons(res, true),
             Msg::AddonSubs(res) => {
-                if let Ok(list) = res {
-                    if self.player_active {
-                        self.addon_subs = list
-                            .into_iter()
-                            .filter(|s| !s.url.trim().is_empty())
-                            .collect();
-                        self.sync_bar_models();
-                        self.push_sync_state();
-                    }
+                if let Ok(list) = res && self.player_active {
+                    self.addon_subs = list
+                        .into_iter()
+                        .filter(|s| !s.url.trim().is_empty())
+                        .collect();
+                    self.sync_bar_models();
+                    self.push_sync_state();
                 }
             }
             Msg::SubtitleCues { generation, result } => {
@@ -6012,14 +8100,45 @@ impl Ctl {
                 }
                 self.push_sync_state();
             }
-            Msg::SettingsSaved(_) => {}
             Msg::UpdateChecked(res) => self.on_update_checked(res),
             Msg::UpdateInstalled(res) => self.on_update_installed(res),
             Msg::Image { url, result } => self.on_image(&url, result),
             Msg::Video(action) => self.on_video_action(action),
             Msg::Bar(action) => self.on_bar(action),
             Msg::Nav(action) => self.on_nav(action),
+            Msg::Tray(action) => self.on_tray(action),
         }
+    }
+
+    /// True while something needs the 33 ms tick (player overlay, animations
+    /// that follow the tick, loading spinners or queued work). When idle the
+    /// timer slows down and wakes through `UiSender` or the bridge hooks.
+    fn wants_fast_tick(&self) -> bool {
+        self.player_active
+            || self.player_loading
+            || self.player_buffering
+            || self.bar_visible
+            || self.banner_visible
+            || !self.pending_images.is_empty()
+            || self.loading_images > 0
+            || self.streams_dirty
+            || self.home_loading
+            || self.cw_pending
+            || self.calendar_loading
+            || self.library_loading
+            || self.detail_busy
+            || self.streams_loading
+            || self.floppy_syncing
+            || self.update_checking
+            || self.update_busy
+            || self.addons_busy
+            || self.next_searching
+            || self.sync_loading
+            || self.backfill_active.is_some()
+            || matches!(
+                self.login_status_src,
+                Some(LoginStatus::SigningIn) | Some(LoginStatus::SavingServer)
+            )
     }
 
     fn tick(&mut self) {
@@ -6045,10 +8164,15 @@ impl Ctl {
                 Err(_) => break,
             }
         }
+        if self.streams_dirty {
+            self.streams_dirty = false;
+            self.rebuild_streams_model();
+        }
         self.tick_player();
         if self.player_active && self.player_dur > 10.0 && self.play.is_some() {
             self.save_progress(false);
         }
+        self.tick_floppy();
         self.pump_images();
     }
 
@@ -6103,12 +8227,11 @@ pub fn run() {
         addon_search: std::sync::Mutex::default(),
         supabase: std::sync::Arc::new(std::sync::RwLock::new(None)),
         player: crate::player::EmbeddedPlayer::new(),
-        party: std::sync::Arc::new(crate::party::PartyRuntime::new()),
     });
     crate::bridge::set_state(state);
     let rx_ui = crate::bridge::init_ui_channel();
 
-    let (tx, rx_msg) = mpsc::channel::<Msg>();
+    let (tx, rx_msg) = UiSender::channel();
     let img_client = reqwest::Client::builder()
         .user_agent("NuvioDesktop/1.0 (Slint)")
         .timeout(Duration::from_secs(30))
@@ -6219,6 +8342,10 @@ pub fn run() {
 
     let cw_model: Rc<VecModel<ContinueItem>> =
         Rc::new(VecModel::from(Vec::<ContinueItem>::new()));
+    let home_cw_model: Rc<VecModel<ContinueItem>> =
+        Rc::new(VecModel::from(Vec::<ContinueItem>::new()));
+    let calendar_episode_model: Rc<VecModel<CalendarEpisodeItem>> =
+        Rc::new(VecModel::from(Vec::<CalendarEpisodeItem>::new()));
     let episodes_model: Rc<VecModel<EpisodeItem>> =
         Rc::new(VecModel::from(Vec::<EpisodeItem>::new()));
     let streams_model: Rc<VecModel<StreamItem>> = Rc::new(VecModel::from(Vec::<StreamItem>::new()));
@@ -6228,6 +8355,8 @@ pub fn run() {
     let search_grid = CardGrid::new();
     let library_grid = CardGrid::new();
     app.set_continue_cards(ModelRc::from(cw_model.clone()));
+    app.set_home_continue_cards(ModelRc::from(home_cw_model.clone()));
+    app.set_calendar_episodes(ModelRc::from(calendar_episode_model.clone()));
     app.set_detail_episodes(ModelRc::from(episodes_model.clone()));
     app.set_stream_items(ModelRc::from(streams_model.clone()));
     app.set_streams_cats(ModelRc::from(streams_cats_model.clone()));
@@ -6236,11 +8365,18 @@ pub fn run() {
     app.set_library_sections(library_grid.model());
     app.set_account_lang(shared(if lang_en { "en" } else { "da" }));
     app.set_description_lang(shared(crate::effective_description_lang(&settings)));
+    app.set_tray_enabled(settings.tray_enabled);
+    app.set_close_to_tray(settings.close_to_tray);
+    app.set_calendar_include_watching(settings.calendar_include_watching);
+    app.set_calendar_include_library(settings.calendar_include_library);
     app.set_login_busy(false);
     let login_server = crate::load_server_config_inner(&crate::bridge::state_ref().kv)
         .and_then(|c| c.discovery_url)
         .unwrap_or_default();
     app.set_server_url(shared(&login_server));
+    let initial_times =
+        crate::load_watched_times_inner(&crate::bridge::state_ref().kv).unwrap_or_default();
+    let initial_times_sig = crate::watched_times_sig(&initial_times);
 
     let ctl = Rc::new(RefCell::new(Ctl {
         app: app.clone(),
@@ -6257,6 +8393,7 @@ pub fn run() {
         detail_return_page: PAGE_HOME,
         account_email: None,
         account_is_guest: true,
+        account_connected: false,
         account_profile: String::new(),
         account_label: String::new(),
         account_text: String::new(),
@@ -6272,6 +8409,9 @@ pub fn run() {
         home_loading: false,
         home_loaded: false,
         home_status: String::new(),
+        home_continue_visible: true,
+        home_continue_index: 0,
+        home_all_hidden: false,
         home_grid,
         has_enabled_addons: false,
         previews: HashMap::new(),
@@ -6282,6 +8422,27 @@ pub fn run() {
         cw_urls: Vec::new(),
         cw_gen: 0,
         cw_pending: false,
+        home_cw_model,
+        home_cw_items: Vec::new(),
+        home_cw_urls: Vec::new(),
+        calendar_series: Vec::new(),
+        calendar_entries: Vec::new(),
+        calendar_loading: false,
+        calendar_loaded: false,
+        calendar_gen: 0,
+        calendar_sig: None,
+        calendar_month: (0, 0),
+        calendar_selected_day: 0,
+        calendar_fetched_at: Instant::now(),
+        calendar_error: String::new(),
+        calendar_target_count: 0,
+        calendar_unresolved: 0,
+        calendar_episode_model,
+        calendar_items: Vec::new(),
+        calendar_urls: Vec::new(),
+        calendar_include_watching: settings.calendar_include_watching,
+        calendar_include_library: settings.calendar_include_library,
+        watched_times_sig: initial_times_sig,
         search_seq: 0,
         search_status: String::new(),
         search_sections_seen: 0,
@@ -6303,6 +8464,12 @@ pub fn run() {
         watched: HashSet::new(),
         library_ids: HashSet::new(),
         progress: HashMap::new(),
+        floppy_play: None,
+        floppy_syncing: false,
+        floppy_last_auto_ms: 0,
+        floppy_status_src: None,
+        floppy_conn_diag: None,
+        floppy_diag_gen: 0,
         detail: None,
         detail_req: None,
         detail_busy: false,
@@ -6320,6 +8487,7 @@ pub fn run() {
         streams_gen: 0,
         streams_loading: false,
         streams_status: String::new(),
+        streams_dirty: false,
         play: None,
         player_active: false,
         player_paused: false,
@@ -6386,7 +8554,7 @@ pub fn run() {
         addons_status: String::new(),
         addons_sig: None,
         images: HashMap::new(),
-        pending_images: Vec::new(),
+        pending_images: VecDeque::new(),
         loading_images: 0,
         frame: 0,
     }));
@@ -6433,6 +8601,34 @@ pub fn run() {
         let c = ctl.clone();
         app.on_continue_refresh(move || {
             guard(|| c.borrow_mut().refresh_cw());
+        });
+        let c = ctl.clone();
+        app.on_calendar_refresh(move || {
+            guard(|| c.borrow_mut().refresh_calendar(true));
+        });
+        let c = ctl.clone();
+        app.on_calendar_prev_month(move || {
+            guard(|| c.borrow_mut().calendar_step_month(-1));
+        });
+        let c = ctl.clone();
+        app.on_calendar_next_month(move || {
+            guard(|| c.borrow_mut().calendar_step_month(1));
+        });
+        let c = ctl.clone();
+        app.on_calendar_today(move || {
+            guard(|| c.borrow_mut().calendar_go_today());
+        });
+        let c = ctl.clone();
+        app.on_calendar_day_picked(move |day| {
+            guard(|| c.borrow_mut().calendar_pick_day(day));
+        });
+        let c = ctl.clone();
+        app.on_calendar_next_airing(move || {
+            guard(|| c.borrow_mut().calendar_next_airing());
+        });
+        let c = ctl.clone();
+        app.on_calendar_open(move |id| {
+            guard(|| c.borrow_mut().calendar_open(&id));
         });
         let c = ctl.clone();
         app.on_update_install(move || {
@@ -6531,12 +8727,52 @@ pub fn run() {
             guard(|| c.borrow_mut().pick_readahead(secs));
         });
         let c = ctl.clone();
+        app.on_tray_enabled_toggle(move || {
+            guard(|| c.borrow_mut().toggle_tray_enabled());
+        });
+        let c = ctl.clone();
+        app.on_close_to_tray_toggle(move || {
+            guard(|| c.borrow_mut().toggle_close_to_tray());
+        });
+        let c = ctl.clone();
+        app.on_calendar_include_watching_toggle(move || {
+            guard(|| c.borrow_mut().toggle_calendar_include_watching());
+        });
+        let c = ctl.clone();
+        app.on_calendar_include_library_toggle(move || {
+            guard(|| c.borrow_mut().toggle_calendar_include_library());
+        });
+        let c = ctl.clone();
+        app.on_home_layout_move(move |key, delta| {
+            guard(|| c.borrow_mut().home_layout_move(&key, delta));
+        });
+        let c = ctl.clone();
+        app.on_home_layout_toggle(move |key| {
+            guard(|| c.borrow_mut().home_layout_toggle(&key));
+        });
+        let c = ctl.clone();
+        app.on_home_layout_reset(move || {
+            guard(|| c.borrow_mut().home_layout_reset());
+        });
+        let c = ctl.clone();
         app.on_settings_save_server(move |url| {
             guard(|| c.borrow_mut().save_server(&url));
         });
         let c = ctl.clone();
         app.on_settings_reset_server(move || {
             guard(|| c.borrow_mut().reset_server());
+        });
+        let c = ctl.clone();
+        app.on_floppy_connect(move |url, token| {
+            guard(|| c.borrow_mut().floppy_connect(&url, &token));
+        });
+        let c = ctl.clone();
+        app.on_floppy_sync(move || {
+            guard(|| c.borrow_mut().floppy_sync_now(true));
+        });
+        let c = ctl.clone();
+        app.on_floppy_disconnect(move || {
+            guard(|| c.borrow_mut().floppy_disconnect());
         });
         let c = ctl.clone();
         app.on_addons_back(move || {
@@ -6568,26 +8804,243 @@ pub fn run() {
         });
     }
 
-    let timer = Timer::default();
+    let timer = Rc::new(Timer::default());
+    UI_TIMER.with(|slot| {
+        *slot.borrow_mut() = Some(timer.clone());
+    });
     {
         let c = ctl.clone();
-        timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
-            if let Ok(mut ctl) = c.try_borrow_mut() {
-                guard(|| ctl.tick());
-            }
-        });
+        let timer_weak = Rc::downgrade(&timer);
+        timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(TICK_FAST_MS),
+            move || {
+                let mut fast = false;
+                if let Ok(mut ctl) = c.try_borrow_mut() {
+                    guard(|| ctl.tick());
+                    fast = ctl.wants_fast_tick();
+                }
+                let wanted = Duration::from_millis(if fast { TICK_FAST_MS } else { TICK_IDLE_MS });
+                if let Some(t) = timer_weak.upgrade()
+                    && t.interval() != wanted
+                {
+                    t.set_interval(wanted);
+                }
+            },
+        );
     }
-    std::mem::forget(timer);
 
     app.show().expect("Failed to show main window");
-    let hwnd = win::hwnd_from_window(&app.window());
+    let hwnd = win::hwnd_from_window(app.window());
     if hwnd != 0 {
         MAIN_HWND.store(hwnd, std::sync::atomic::Ordering::SeqCst);
         let tx = ctl.borrow().tx.clone();
         win::install_shell_hook(hwnd, tx);
+        ctl.borrow_mut().main_hwnd = hwnd;
+        let tray_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
+        ctl.borrow_mut()
+            .apply_tray_settings(tray_settings.tray_enabled, tray_settings.close_to_tray);
     }
     ctl.borrow_mut().spawn_auth_status();
     ctl.borrow_mut().spawn_update_check();
 
     slint::run_event_loop().expect("Slint event loop failed");
+    UI_TIMER.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    win::tray_remove(hwnd);
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    fn entry(content_id: &str, day: i64, season: i32, episode: i32) -> CalendarEntry {
+        CalendarEntry {
+            content_id: content_id.into(),
+            detail_id: format!("{content_id}-detail"),
+            series: format!("Show {content_id}"),
+            poster: None,
+            season,
+            episode,
+            episode_title: format!("Ep {episode}"),
+            released_ms: day * CALENDAR_DAY_MS,
+            day,
+        }
+    }
+
+    #[test]
+    fn civil_dates_roundtrip_and_weekdays() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        let d = days_from_civil(2026, 12, 23);
+        assert_eq!(civil_from_days(d), (2026, 12, 23));
+        assert_eq!(weekday_index(d), 2); // Wednesday, Monday = 0
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(days_in_month(2028, 2), 29);
+        assert_eq!(
+            calendar_month_from_index(calendar_month_index(2026, 12)),
+            (2026, 12)
+        );
+        assert_eq!(format_month(false, 2026, 12), "December 2026");
+        assert_eq!(format_month(true, 2026, 12), "December 2026");
+        assert_eq!(format_full_date(false, d, d), "Onsdag 23. december");
+        assert_eq!(format_full_date(true, d, d), "Wednesday, December 23");
+        assert_eq!(format_day_sentence(false, d, d), "onsdag 23. december");
+        assert_eq!(
+            calendar_day_title(false, d, d),
+            "I dag · onsdag 23. december"
+        );
+        assert_eq!(
+            calendar_day_title(true, d, d),
+            "Today · Wednesday, December 23"
+        );
+        assert_eq!(
+            calendar_day_title(false, d + 1, d),
+            "I morgen · torsdag 24. december"
+        );
+        assert_eq!(
+            calendar_day_title(true, d + 1, d),
+            "Tomorrow · Thursday, December 24"
+        );
+    }
+
+    #[test]
+    fn month_grid_starts_monday_and_marks_days() {
+        let today = days_from_civil(2026, 12, 23);
+        let selected = today + 2;
+        let entries = vec![
+            entry("a", today, 1, 2),
+            entry("a", today + 2, 1, 3),
+            entry("b", today + 2, 2, 1),
+        ];
+        let cells = build_calendar_cells(2026, 12, today, selected, &entries);
+        assert_eq!(cells.len(), 42);
+        // December 2026 starts on a Tuesday: first cell is Monday 30 November.
+        assert_eq!(cells[0].day.as_str(), "30");
+        assert!(!cells[0].in_month);
+        assert_eq!(cells[1].day.as_str(), "1");
+        assert!(cells[1].in_month);
+        let today_cell = cells
+            .iter()
+            .find(|c| c.epoch_day == today as i32)
+            .unwrap();
+        assert!(today_cell.today && today_cell.in_month && !today_cell.selected);
+        assert!(today_cell.has_episodes);
+        assert_eq!(today_cell.count_text.as_str(), "1");
+        let sel = cells
+            .iter()
+            .find(|c| c.epoch_day == selected as i32)
+            .unwrap();
+        assert!(sel.selected && sel.has_episodes);
+        assert_eq!(sel.count_text.as_str(), "2");
+        let jan = days_from_civil(2027, 1, 1) as i32;
+        assert!(cells.iter().any(|c| c.epoch_day == jan && !c.in_month));
+        assert_eq!(next_calendar_day(&entries, today), Some(today + 2));
+        assert_eq!(next_calendar_day(&entries, today + 2), None);
+    }
+
+    #[test]
+    fn entries_filter_window_and_dedupe() {
+        let today = days_from_civil(2026, 12, 23);
+        let mk = |season: i32, episode: i32, released_ms: i64| crate::CalendarEpisodeInfo {
+            season,
+            episode,
+            title: "T".into(),
+            released_ms,
+        };
+        let now_ms = today * CALENDAR_DAY_MS + 12 * 3600 * 1000;
+        let series = vec![crate::CalendarSeriesSchedule {
+            content_id: "tt1".into(),
+            detail_id: "tt1".into(),
+            name: "Show".into(),
+            poster: None,
+            background: None,
+            episodes: vec![
+                mk(1, 1, now_ms - 30 * CALENDAR_DAY_MS),
+                mk(1, 2, now_ms - 2 * CALENDAR_DAY_MS),
+                mk(1, 3, now_ms + 5 * CALENDAR_DAY_MS),
+                mk(1, 3, now_ms + 5 * CALENDAR_DAY_MS),
+                mk(1, 4, now_ms + 200 * CALENDAR_DAY_MS),
+            ],
+        }];
+        let entries = build_calendar_entries(&series, today);
+        let codes: Vec<(i32, i32)> = entries.iter().map(|e| (e.season, e.episode)).collect();
+        assert!(codes.contains(&(1, 2)));
+        assert!(codes.contains(&(1, 3)));
+        assert_eq!(codes.iter().filter(|c| **c == (1, 3)).count(), 1);
+        assert!(!codes.contains(&(1, 1)));
+        assert!(!codes.contains(&(1, 4)));
+    }
+
+    #[test]
+    fn calendar_targets_respect_sources_and_merge() {
+        let w = |id: &str| crate::CalendarTarget {
+            content_id: id.into(),
+            title: String::new(),
+            poster: None,
+        };
+        let watching = vec![(500, w("tt1")), (200, w("tt2"))];
+        let library = vec![
+            serde_json::json!({"content_id": "tt1", "content_type": "series", "name": "Show One", "poster": "p1", "added_at": 100}),
+            serde_json::json!({"content_id": "tt3", "content_type": "series", "name": "Show Three", "added_at": 400}),
+            serde_json::json!({"content_id": "tt4", "content_type": "movie", "name": "Film", "added_at": 900}),
+            serde_json::json!({"id": "tt5", "type": "tv", "title": "Show Five", "poster_url": "p5"}),
+        ];
+        // In-progress only (the old default).
+        let ids = |list: Vec<crate::CalendarTarget>| -> Vec<String> {
+            list.into_iter().map(|t| t.content_id).collect()
+        };
+        assert_eq!(ids(build_calendar_targets(watching.clone(), &library, true, false)), vec!["tt1", "tt2"]);
+        // Library only: series only, movies skipped, ordered by added_at.
+        assert_eq!(ids(build_calendar_targets(watching.clone(), &library, false, true)), vec!["tt3", "tt1", "tt5"]);
+        // Both: tt1 is merged once, and the library fills in title/poster.
+        let both = build_calendar_targets(watching.clone(), &library, true, true);
+        assert_eq!(ids(both.clone()), vec!["tt1", "tt3", "tt2", "tt5"]);
+        let one = both.iter().find(|t| t.content_id == "tt1").unwrap();
+        assert_eq!(one.title, "Show One");
+        assert_eq!(one.poster.as_deref(), Some("p1"));
+        // Both sources off: nothing.
+        assert!(build_calendar_targets(watching.clone(), &library, false, false).is_empty());
+        // The list stays capped at CALENDAR_MAX_SERIES.
+        let many: Vec<(i64, crate::CalendarTarget)> = (0..70)
+            .map(|i| (i as i64, w(&format!("tt{i}"))))
+            .collect();
+        assert_eq!(
+            build_calendar_targets(many, &[], true, false).len(),
+            crate::CALENDAR_MAX_SERIES
+        );
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::Ctl;
+
+    #[test]
+    fn account_server_display_strips_discovery_path() {
+        assert_eq!(
+            Ctl::server_display_url("https://api.nuvio.tv/.well-known/nuvio"),
+            "https://api.nuvio.tv"
+        );
+        assert_eq!(
+            Ctl::server_display_url("https://floppy.home.koms.dk/"),
+            "https://floppy.home.koms.dk"
+        );
+        assert_eq!(Ctl::server_display_url("  "), "");
+    }
+}
+
+#[cfg(test)]
+mod floppy_status_tests {
+    use super::floppy_diag_is_clean;
+
+    #[test]
+    fn floppy_diag_is_clean_only_without_problems() {
+        assert!(floppy_diag_is_clean(0, 0, None));
+        assert!(floppy_diag_is_clean(0, 0, Some("  ")));
+        assert!(!floppy_diag_is_clean(1, 0, None));
+        assert!(!floppy_diag_is_clean(0, 2, None));
+        assert!(!floppy_diag_is_clean(0, 0, Some("server error")));
+    }
 }

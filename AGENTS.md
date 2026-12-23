@@ -48,9 +48,8 @@ cargo build --release -p nuvio-desktop
   `ci.yml` builds without it (warning only).
 - `build.rs` also embeds `icons/icon.ico` with `rc.exe` from the Windows SDK
   (override with `RC_EXE`).
-- The release build prints many pre-existing warnings (about 212 warning lines at 2026.12.0).
-  Do not add new ones in code you touch.
-  Do not add new ones in files you touch. Compare the count before and after.
+- The release build should have no compiler warnings (the build script only
+  warns when `libmpv-2.dll` is missing). Do not add new ones.
 - A release build takes about 1 minute when dependencies are cached.
 - Run the tests that cover your change (see below) and one build. Do not run
   the whole test suite or browser/UI automation for a routine change unless
@@ -59,9 +58,11 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 68 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 101 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
+cargo test --release -p nuvio-integrations floppy   # Floppy client
+cargo test --release -p nuvio-desktop floppy         # Floppy sync/queue
 ```
 
 - Test binaries live in `target/release/build/<crate>/<hash>/out/`.
@@ -87,20 +88,22 @@ cargo test --release -p nuvio-desktop --lib player::player_tests
 | `apps/nuvio-desktop/build.rs` | Embeds libmpv (gzip), compiles `ui-native/app.slint`, embeds the Windows icon |
 | `apps/nuvio-desktop/src/main.rs` | Entry point (`nuvio_desktop_lib::run()`) |
 | `apps/nuvio-desktop/src/lib.rs` | Backend: auth, Supabase, addons, catalogs, streams, commands, `launch_mpv_external`, `list_gpu_adapters`; `run()` only forwards to `ui_native::run()` |
-| `apps/nuvio-desktop/src/ui_native.rs` | Native UI glue and real startup (`ui_native::run()`): state (`Ctl`), labels (`L`), views, 33 ms tick timer, Slint callbacks, `guard(...)` |
-| `apps/nuvio-desktop/src/ui_native_win.rs` | Win32 FFI: hosts the mpv child window, hooks mouse/keys/wheel, geometry |
+| `apps/nuvio-desktop/src/ui_native.rs` | Native UI glue and real startup (`ui_native::run()`): state (`Ctl`), labels (`L`), views, adaptive tick timer (33 ms busy / 200 ms idle, woken by `UiSender` and `bridge.rs`), Slint callbacks, `guard(...)` |
+| `apps/nuvio-desktop/src/ui_native_win.rs` | Win32 FFI: hosts the mpv child window, hooks mouse/keys/wheel, geometry, system tray icon and menu, `local_date_at` (`SystemTimeToTzSpecificLocalTime`) |
+| `apps/nuvio-desktop/src/floppy.rs` | Floppy tracker sync: connection settings, pending scrobble queue, per-profile sync state and mirrors, snapshot/feed apply, local mirror helpers |
 | `apps/nuvio-desktop/src/player.rs` | libmpv loading, embedded DLL extraction, mpv options, session, commands, events (~2,500 lines) |
 | `apps/nuvio-desktop/src/video_options.rs` | `PlaybackOptions` / `VideoOptions`: mpv options, buffer presets, GPU adapter, upscaling, custom mpv.conf |
 | `apps/nuvio-desktop/src/bridge.rs` | Native replacement for the Tauri bits the backend used: `AppHandle`, `UiEvent` channel (`Json` for `emit`, typed `PlayerState` from `emit_player_state` so the 5 Hz mpv updates skip serde_json), `FromApp` state access |
 | `apps/nuvio-desktop/src/crash_log.rs` | Panic hook, `crash.log`, `note()` event log |
 | `apps/nuvio-desktop/src/media_controls.rs` | Windows SMTC media controls |
-| `apps/nuvio-desktop/src/player_assets.rs` | Subtitle cue parsing, fonts and `ui/player-ui/*` assets embedded at compile time |
-| `apps/nuvio-desktop/src/{party,services,connected,live_tv,skip,simkl,mdblist_lib,plugins_repo,metrics,updater}.rs` | Watch party, addon/service calls, connected accounts, Live TV, intro/outro skip, Simkl, MDBList, plugin repo, metrics, GitHub updater |
+| `apps/nuvio-desktop/src/player_assets.rs` | Subtitle cue parsing |
+| `apps/nuvio-desktop/src/{services,connected,skip,plugins_repo,metrics,updater}.rs` | Addon/service calls, connected-account and skip-chapter settings types, plugin repo, metrics, GitHub updater |
 | `apps/nuvio-desktop/src/player_overlay_linux.rs` | Linux-only overlay (not part of Windows releases) |
-| `apps/nuvio-desktop/ui-native/app.slint` | Entire Slint UI: components, global `L` (labels), global `Ico` (icons), views, `AppWindow`, `PlayerBar` (~4,100 lines) |
+| `apps/nuvio-desktop/ui-native/app.slint` | Entire Slint UI: components, global `L` (labels), global `Ico` (icons), views, `AppWindow`, `PlayerBar` (~5,000 lines) |
+| `apps/nuvio-desktop/ui-native/theme.slint` | Shared `Theme` global: colours (background, surface, border, text, muted, accent, positive, negative), radii and control heights |
 | `apps/nuvio-desktop/ui-native/icons/*.svg` | Bundled line icons (white `#ECECF2`, play/pause dark `#111114`) |
 | `apps/nuvio-desktop/icons/` | App icon (`icon.png`, `icon.ico`) |
-| `apps/nuvio-desktop/ui/player-ui/*`, `apps/nuvio-desktop/ui/assets/jetbrains_sans_*.ttf` | Compiled into the binary by `player_assets.rs` (`include_str!` / `include_bytes!`). Do not delete or move |
+| `apps/nuvio-desktop/ui/player-ui/*`, `apps/nuvio-desktop/ui/assets/jetbrains_sans_*.ttf` | Legacy player assets. The fonts are embedded by the `app.slint` imports; `player-ui/*` is not used by the Windows UI. Do not delete or move |
 | `apps/nuvio-desktop/ui/` (rest), `gen/`, `capabilities/`, `tauri*.json` | Legacy Tauri/WebView leftovers (old JS UI, old configs). Not built, not used by the native app. Do not edit |
 | `apps/nuvio-desktop/docs/` | Two old Portuguese notes about mobile parity, not user documentation |
 | `crates/nuvio-*` | Workspace library crates (see below) |
@@ -124,10 +127,12 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    bridge channel, and starts the metrics monitor.
 3. It then creates the Slint windows `AppWindow` and `PlayerBar`, applies
    labels to both, loads icons into both `Ico` globals, wires callbacks and
-   starts the 33 ms timer.
-4. Background work sends `Msg` values to the UI thread. `Ctl::tick()` runs
-   every 33 ms (`TimerMode::Repeated`) and applies pending messages to the
-   Slint properties, so all UI mutation happens on one thread.
+   starts the adaptive tick timer (`TimerMode::Repeated`).
+4. Background work sends `Msg` values to the UI thread. `UiSender` wakes the
+   timer to 33 ms when a message arrives; while anything is animating or
+   loading (player, banners, spinners, pending images) `Ctl::tick()` runs every
+   33 ms, otherwise it slows to 200 ms. `Ctl::tick()` applies pending messages
+   to the Slint properties, so all UI mutation happens on one thread.
 5. Slint callbacks call `Ctl` methods (wrapped in `guard(...)`); long work
    (network, Supabase, addon calls) is spawned off the UI thread.
 6. `bridge.rs` gives the backend `AppHandle` (event channel) and `FromApp`
@@ -140,7 +145,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 | `nuvio-core` | Re-exports the other crates as `storage`, `supabase`, `integrations`, `plugins`, `p2p` |
 | `nuvio-storage` | `AppPaths`, `KvStore` (SQLite `kv_store`), `CacheStore` (redb), crypto (AES-GCM, PBKDF2, HMAC, SHA-256), DNS-over-HTTPS resolver |
 | `nuvio-supabase` | Supabase client: auth/session, server discovery (`.well-known/nuvio`), profiles, addon/progress sync, realtime WebSocket, JWT expiry and PGRST303 handling |
-| `nuvio-integrations` | Stremio-style addons (manifest, catalog, meta, stream, subtitles), TMDB, Trakt, Simkl, MDBList, debrid |
+| `nuvio-integrations` | Stremio-style addons (manifest, catalog, meta, stream, subtitles), TMDB, Trakt, Simkl, MDBList, debrid, Floppy tracker client |
 | `nuvio-plugins` | QuickJS plugin runtime (`rquickjs`), DOM bridge, plugin args/stream results, TMDB prefetch and IMDb→TMDB mapping |
 | `nuvio-p2p` | Loader for the optional native P2P engine library and tracker defaults |
 
@@ -173,6 +178,55 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `sync_state` (set by `ensure_sync_account` on sign-in) clears local sync
   stores when a different account signs in; first sync against an empty
   cloud account uploads local watched/library/addons instead of wiping them.
+- Floppy tracker sync (`crates/nuvio-integrations/src/floppy.rs` and
+  `apps/nuvio-desktop/src/floppy.rs`): manual server URL + app token in
+  Settings → Floppy. The card shows a status badge (`L.floppy-connected`,
+  `L.floppy-not-connected`, `L.floppy-connecting` or
+  `L.floppy-connection-error`) driven by derived `SettingsView` properties
+  (`floppy-badge-label`, `floppy-badge-tone`, `floppy-status-color`) from
+  `floppy-connected`, `floppy-busy` and `floppy-status-tone`
+  (`ok`/`warn`/`error`/`muted`, set in
+  `render_floppy_status`; `floppy_diag_is_clean` keeps it green only when
+  there are no failed deliveries, nothing behind and no last error). The
+  diagnostics live only in `Ctl.floppy_conn_diag`: `floppy::connect` returns
+  them, and `floppy::connection_summary` (via `spawn_floppy_diag` /
+  `Msg::FloppyDiag` with `floppy_diag_gen` stale-reply guard) refreshes them
+  from Settings when missing and after every successful sync, so connection
+  count and warnings survive a restart. While connected the form is hidden
+  and the card shows the server, "Token er gemt og skjult", "Synkroniser nu"
+  and "Afbryd"; disconnect first to change server/token.
+  `FloppyStatus::Syncing` shows "Synkroniserer…" only for the manual sync
+  button (`floppy_sync_now(true)`); background syncs keep the status line.
+  Default token scopes are `scrobble:write progress:read
+  progress:write watchlist:read watchlist:write catalog:read sync:read`.
+  Outbound playback scrobbles (start/pause/stop) and manual watched/unwatched
+  marks go through a per-profile pending queue (`sync_state/floppy_pending_<pid>`)
+  with `client_event_id` + `Idempotency-Key`; permanent 400/404 errors drop,
+  network/5xx/auth errors stay for retry (cap 500). Inbound watched state and
+  resume progress use sync contract 2 (`bootstrap`, snapshots, feeds) and land
+  in the shared local `watched` and `watch_progress` stores. Sync state and
+  mirrors are per profile in `sync_state/floppy_sync_<pid>`; the fingerprint
+  resets on a changed URL/token or SyncReset. `toggle_watched_item` takes
+  `manual` (UI true, auto-mark at playback completion false); cloud watched and
+  progress sync preserve Floppy-mirrored entries via `preserve_floppy_watched`
+  and `replace_local_progress_with_cloud`. Auto sync runs every 60 s while
+  connected; Settings shows diagnostics from `GET /api/v1/sync/connections/`.
+  Saved titles/library are not synced to Floppy.
+- System tray (Windows only; `tray_enabled`, `close_to_tray` in `DesktopSettings`): Settings
+  → Systembakke toggles a `Shell_NotifyIconW` icon registered on the main
+  window (`ui_native_win.rs`, embedded icon resource id 1, callback
+  `WM_APP + 1`). With `tray_enabled` on, `WM_SYSCOMMAND` `SC_MINIMIZE` and
+  (when `close_to_tray` is on) `WM_CLOSE` send `Msg::Tray(TrayAction::Hide)`.
+  The window is hidden with Win32 `ShowWindow(SW_HIDE)` (`win::hide_main`),
+  not Slint's `Window::hide()`, because hiding the last Slint window ends the
+  event loop. Hiding is armed only when `TRAY_ADDED` is true (icon actually
+  registered); when `Shell_NotifyIconW` fails, `set_tray_enabled` returns
+  false and leaves the setting off. Left click or the menu item "Åbn Nuvio-rust" sends
+  `TrayAction::Show` (`win::show_and_focus` + `show_bar()`); "Afslut" removes
+  the icon and calls `request_exit(0)`. The icon re-registers on
+  `TaskbarCreated` after an Explorer restart, `WM_QUERYENDSESSION` bypasses
+  close-to-tray, and `run()` calls `win::tray_remove` after the event loop.
+  Tray menu labels follow the UI language (`win::set_tray_lang`).
 
 ### Playback pipeline
 
@@ -362,12 +416,9 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
     neutral punctuation.
   - `Ico`: bundled icons. Load new icons in `load_icons()` (both the main
     window and the `PlayerBar` get their own copy because Slint globals are
-    per component instance). Many player icons come from the official Nuvio
-    player sprite in `ui/player-ui/controls.html` (play, pause, replay10,
-    forward10, speed, volume, volume-muted, sync, check). Exception:
-    `back10.svg` and `forward10.svg` were redrawn here because the sprite's
-    glyphs drew the digits over the arc and the "10" was unreadable at 24 px:
-    a 1.9 px ring (open on the left for back, on the right for forward) with a
+    per component instance). Player icons are SVGs in `ui-native/icons/`.
+    `back10.svg` and `forward10.svg` were drawn for this UI so the digits stay
+    readable at 24 px: a 1.9 px ring (open on the left for back, on the right for forward) with a
     filled arrowhead at the top and the "10" (stroked "1" plus an oval "0",
     cap height about 8 px) inside the ring with clear space around it. The bar
     shows them at 26 px (`icon-size: 26px * root.bar-k`, like the official
@@ -378,13 +429,25 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `import "../ui/assets/jetbrains_sans_*.ttf";` lines at the top of
   `app.slint` and used through `default-font-family: "JetBrains Sans"` on both
   windows (same font as the official Nuvio app).
+- Theme: `ui-native/theme.slint` exports the `Theme` global (imported by
+  `app.slint`). Use `Theme.surface`, `Theme.muted`, `Theme.negative`,
+  `Theme.radius-card`, `Theme.radius-control`, etc. for new colours, radii and
+  control heights instead of adding one-off literals. Cards use
+  `Theme.surface`, `Theme.radius-card` (14 px) and `Theme.border`; buttons and
+  inputs are 42 px tall, compact/toolbar buttons 36 px and small icon buttons
+  34 px.
+- Minimum main window is 960×620 (logical pixels, scaled by DPI) via
+  `MIN_MAIN_W` / `MIN_MAIN_H` in `ui_native_win.rs`; keep every page usable at
+  that size.
 - Reusable components: `PrimaryButton` (white, dark text/icon), `GhostButton`
   (dark, light text/icon; `active` = translucent light with border, `danger` =
-  red tint), `RoundButton` (round icon button; `primary` = white circle with
-  dark icon, for the player's play/pause), `PillButton` (icon + optional text
-  pill for the player menus), `ChoiceChip` (white pill with dark text for a
-  selected option in settings and season lists), `Spinner` (rotating loading
-  arc) and `VolumeBar` (custom 0..2 volume slider with mute in `PlayerBar`).
+  red tint; both 42 px tall, `fs` 14 px), `RoundButton` (round icon button;
+  `primary` = white circle with dark icon, for the player's play/pause),
+  `PillButton` (icon + optional text pill for the player menus), `ChoiceChip`
+  (white pill with dark text for a selected option in settings and season
+  lists), `Spinner` (rotating loading arc), `StatusBadge` (dot + label pill for
+  connection states such as Konto and Floppy) and `VolumeBar` (custom 0..2
+  volume slider with mute in `PlayerBar`).
   Buttons take `icon` + `has-icon`; text needs room next to the icon.
 - Account actions: the account card at the bottom of the sidebar is a button
   (`account-ta` TouchArea in `AppWindow`, 46 px tall, same radius as
@@ -396,7 +459,16 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   trailing icon is `Ico.login` (guest) or `Ico.logout` (signed in).
   Indstillinger → Konto has its own buttons: white "Log ind"
   (`L.btn-sign-in`) for guests and red "Log ud" (`L.sign-out`) for
-  signed-in users.
+  signed-in users. The Konto card shows the server connection like
+  Floppy: `account-connected` (from `Ctl.account_connected`, set in
+  `on_auth` from `st.signed_in` and cleared in `reset_session_data`)
+  switches the gray "Ikke forbundet" badge and "Log ind" for a green
+  "Forbundet" badge, the server box (`account-server`, set in
+  `fill_settings` from `discovery_url` or `backend_url` with
+  `/.well-known/nuvio` stripped by `Ctl::server_display_url`) and
+  "Log ud". The shared `StatusBadge` takes the label and a tone
+  (`ok`/`error`/`warn`/`muted`); labels are `L.account-connected` and
+  `L.account-not-connected`.
 - Hover polish: cards, buttons and rows animate `background`, `border-color`
   or `transform-scale` with `animate ... { duration: 120–260ms; easing: ease-out; }`.
   Avoid animating layout widths/heights of text; Slint's layout pass keeps
@@ -485,9 +557,43 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `continue-empty`, and a refresh button (`continue-refresh` -> `refresh_cw`).
   `start_continue_watching` keeps up to `CONTINUE_WATCHING_LIMIT = 300`
   in-progress titles (newest unfinished entry per content id, position > 0,
-  and under 95 % complete) and pulls up to the same number from
-  `sync_pull_watch_progress`. Playback started from the Continue page returns
-  to it when the player closes (`streams_from_page`).
+  and under 90 % complete) and pulls up to the same number from
+  `sync_pull_watch_progress`. Finished series (>= 90 % progress plus synced
+  watched history with `watched`/`times_json`) also produce Next Up cards
+  (`kind = "next"`, max 15) and recently finished cards (`kind = "done"`,
+  90 days, max 12). Home shows the first `HOME_CONTINUE_LIMIT = 9` cards via
+  `home-continue-cards`; the Continue page shows all cards. Settings → Home
+  (`L.settings-home`) lists `HomeLayoutItem` rows: the pseudo-key `continue`
+  (Fortsæt) plus one row per enabled non-search catalog (key
+  `addon_id:type:catalog_id`, `home_catalog_registry` in `lib.rs`; the subtitle
+  shows the addon and localized movie/series), in `home_section_order`, with
+  `home_hidden_sections` for hidden rows. Keys of disabled addons stay at the
+  end of both lists so their layout comes back when re-enabled. Commands
+  `home_layout`, `home_layout_move`, `home_layout_toggle`, `home_layout_reset`
+  return `HomeLayoutPayload` (`rows` with `visible` and `over_limit`,
+  `continue_visible`, `continue_index`, `all_hidden`) and save through
+  `save_settings`; Home fetches at most `HOME_CATALOG_LIMIT = 18` catalog
+  sections (`start_home_catalogs` hides/sorts catalogs from the same fields;
+  Fortsæt is kept out of its cache signature, so moving or hiding only Fortsæt
+  keeps the cached rows). `HomeView` renders Fortsæt at `home-continue-index`
+  (`home-continue-visible` hides it) straight from the payload; when every row
+  is off, the empty state says Home is hidden by choice. Playback started
+  from the Continue page returns to it when the player closes
+  (`streams_from_page`). `start_continue_watching` also merges the official
+  Nuvio desktop app's local data on the same PC
+  (`%APPDATA%\Nuvio\nuvio_watch_progress.properties` key
+  `watch_progress_<profile_index>` and `nuvio_watched.properties` key
+  `watched_<profile_index>`) with a small Java-properties parser
+  (`parse_java_properties`, cached by file path, mtime and size). It is used
+  only when a signed-in session's user id matches the official
+  `nuvio_profiles.properties` userId and the backend URL matches
+  `server_configuration.properties` (guests and signed-out accounts never
+  read it). Progress is merged by progress key (newest `last_watched` wins)
+  and watched keys/times are added to the seed lookup in memory. Items the
+  user removes in Nuvio-rust are remembered in
+  `sync_state/official_ignored_json` so older official local copies do not
+  bring them back; official activity newer than the removal still wins.
+  Official `isCompleted` entries without a duration count as finished.
 - `start_continue_watching` in `lib.rs` resolves card meta by id. For a
   `tmdb:<id>` content id (synced from other devices) no addon cache matches,
   so `resolve_tmdb_imdb` maps it to an IMDb id: TMDB API with
@@ -501,16 +607,84 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   came from this tmdb fallback, `apply_cw_meta` also drops an episode still
   that does not load (`image_url_ok`; metahub stills for some series 404)
   and falls back to `background` → `poster`.
+- Kalender page: sidebar item "Kalender" (`L.nav-calendar`, `Ico.calendar`)
+  opens `PAGE_CALENDAR = 9` (`CalendarView`). Two saved settings in
+  `DesktopSettings` pick the sources: `calendar_include_watching` (default
+  true: `Ctl.cw_cards` series cards plus `Ctl.progress` entries with
+  position > 0) and `calendar_include_library` (default false: series from
+  `library/items_json`, read through `load_local_library_inner`). Settings →
+  Kalender toggles both (`L.settings-calendar`, `L.calendar-include-*-label`;
+  callbacks `toggle_calendar_include_watching` /
+  `toggle_calendar_include_library`, mirrored into `Ctl` fields).
+  `calendar_targets` passes both sources to the pure
+  `build_calendar_targets` (`calendar_library_series` skips movies and uses
+  `added_at`; entries with the same content id merge once), newest first,
+  capped at `CALENDAR_MAX_SERIES = 60`. `apply_calendar_settings` mirrors
+  the active profile's switches into `Ctl`/Slint and runs from
+  `fill_settings`, `on_auth` and `reset_session_data`;
+  `on_library_pulled` refreshes the calendar (or clears `calendar_sig`) when
+  Library is enabled. `start_calendar` in
+  `lib.rs` fetches each series `/meta` via `fetch_continue_meta`
+  (concurrency 4, JoinSet), keeps episodes from 9 days back to 130 days
+  ahead (`CALENDAR_FETCH_PAST_DAYS`, `CALENDAR_FETCH_FUTURE_DAYS`), season
+  > 0, deduped by season/episode, then `merge_calendar_schedules` merges
+  schedules that resolved to the same `detail_id` (e.g. `tmdb:<id>` in
+  Continue and `tt…` in Library). Dates are converted to local days with
+  `win::local_date_at` (`SystemTimeToTzSpecificLocalTime`; UTC fallback on
+  other platforms). The UI shows a 42-cell month grid starting Monday
+  (`CalendarMonthPanel`) and the selected day's episodes
+  (`CalendarDayPanel`), with month arrows, "I dag", "Opdater" and a "Næste
+  afsnit" jump when the day is empty; below 860 px the day panel stacks
+  under the grid in a `ScrollView`. Clicking an episode calls
+  `open_detail("series", id)`; `detail_return_page` and `on_escape` return
+  to the calendar. Refreshes happen on page entry when the target signature
+  changed, when data is older than `CALENDAR_REFRESH_TTL` (5 min), or on
+  "Opdater" (force, which also skips the 6-hour `/meta` cache); old entries
+  stay visible while loading and stale replies are dropped by
+  `calendar_gen`. `start_calendar(state, targets, fresh)` returns
+  `CalendarPayload` (`series` plus `unresolved`), so the page tells "no
+  series yet", "could not load" and "no upcoming episodes" apart and lists
+  unresolved series in the summary. Date helpers
+  (`civil_from_days`/`days_from_civil`, `build_calendar_cells`,
+  `build_calendar_entries`) and `calendar_tests` live in `ui_native.rs` and
+  `lib.rs`.
 - Errors shown to the user go through `Ctl::err()` and `translate_error_da`
   / `translate_network_da` in `ui_native.rs` so they follow the selected
   language. Add new English backend error strings to the translation table
   there.
+- Cinemeta ships English catalog names and English descriptions only (it has
+  no language option). In the Danish UI `localized_catalog_name` in `lib.rs`
+  translates its catalog names by id (`top` → "Populært", `year` → "Nyt",
+  `imdbRating` → "Udvalgte", `last-videos` → "Seneste videoer",
+  `calendar-videos` → "Kalendervideoer"); other addons keep their manifest
+  names. Home headings add the type ("Populært · Film"; `home_section_title`),
+  Settings → Home rows use the base name (`apply_home_layout`), and search
+  sections use "Name - Film/Serier" (`push_search_section`). Raw titles stay
+  in the cache and are localized at display time, so a UI language switch
+  updates them without refetching. Descriptions (`fetch_meta_details`, cache
+  `meta_details_v2`): when `effective_description_lang` is `da`,
+  `localize_description` first tries Danish Wikipedia via IMDb id
+  (`wiki_desc_da_v1:{tt}`); if no article exists (or the lookup fails), it
+  machine-translates the English text to Danish through
+  `translate.googleapis.com/translate_a/single` (`translate_to_danish`, one
+  request at a time via `translate_gate`, results cached 30 days under
+  `desc_da_tr_v1:<fnv(content id)>:<fnv(source)>`; `parse_translation_response`
+  reads the nested segments). If translation fails too, the English text is
+  kept and the meta cache retries after 120 s. Episode descriptions are
+  translated on demand for the shown season by `translate_episode_overviews`
+  (cache id `<content id>|ep|<season>|<episode>` under the same
+  `desc_da_tr_v1` prefix; `spawn_season_overview_translations` in
+  `ui_native.rs` runs it from `apply_detail_season`, and
+  `on_episode_overviews` updates the rows in place when descriptions are
+  Danish). Changing the Descriptions setting reloads the open detail page
+  through `reload_detail_meta`. Home headings build their type label with
+  `Ctl::t`.
 
 ## Crash safety
 
 - The app installs a global panic hook (`crash_log::install()`) that writes
   every panic with backtrace to `%LOCALAPPDATA%\NuvioRust\crash.log`.
-- Slint callbacks and the 33 ms `tick()` timer run inside `guard(...)`
+- Slint callbacks and the `tick()` timer run inside `guard(...)`
   (`catch_unwind`), so one bad event does not close the app.
 - Do not use `.unwrap()` / `.expect()` on runtime data in UI or event code.
   For mutex guards use `.lock().unwrap_or_else(|e| e.into_inner())` so a
@@ -627,7 +801,8 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 - **New UI label**: add the property to global `L` in `app.slint`, set it in
   `apply_labels()` (or `player_labels()`) for Danish and English, then use
-  `L.name` in the layout.
+  `L.name` in the layout. Remove labels that no longer have a use in both
+  `app.slint` and `apply_labels()` / `player_labels()`.
 - **New icon**: add an SVG to `ui-native/icons/` (white line icon, 24×24
   viewBox), add an `image` property to `Ico`, load it in `load_icons()` for
   both the main window and the player bar.

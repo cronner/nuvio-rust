@@ -58,6 +58,7 @@ async fn run_suite(
                 a,
                 PluginExecOptions {
                     use_shared_tmdb_cache: shared_tmdb,
+                    ..PluginExecOptions::default()
                 },
             )
             .await;

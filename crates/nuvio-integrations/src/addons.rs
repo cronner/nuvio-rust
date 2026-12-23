@@ -439,7 +439,7 @@ impl AddonClient {
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-        Ok(parse_catalog_metas(&bytes, media_type, max_items)?)
+        parse_catalog_metas(&bytes, media_type, max_items)
     }
 
     pub async fn fetch_meta(
@@ -753,15 +753,19 @@ fn decode_subtitle_bytes(bytes: &[u8]) -> String {
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -849,5 +853,17 @@ mod tests {
 
         let capped = parse_catalog_metas(payload, "movie", Some(1)).unwrap();
         assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn decodes_utf16_pairs_and_ignores_trailing_byte() {
+        assert_eq!(
+            decode_subtitle_bytes(&[0xFF, 0xFE, b'A', 0x00, 0xF8, 0x00, 0x99]),
+            "Aø"
+        );
+        assert_eq!(
+            decode_subtitle_bytes(&[0xFE, 0xFF, 0x00, b'A', 0x00, 0xE6, 0x99]),
+            "Aæ"
+        );
     }
 }

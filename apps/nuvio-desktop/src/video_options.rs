@@ -275,9 +275,11 @@ mod tests {
 
     #[test]
     fn upscale_filters_wait_for_the_player_height_check() {
-        let mut always = PlaybackOptions::default();
-        always.upscale = "always".into();
-        always.upscale_mode = "sharp".into();
+        let always = PlaybackOptions {
+            upscale: "always".into(),
+            upscale_mode: "sharp".into(),
+            ..Default::default()
+        };
         let prepared = always.prepare(false, Path::new(".")).expect("prepare");
         assert_eq!(
             prepared.upscale.map(|plan| plan.scaler),
@@ -287,8 +289,10 @@ mod tests {
             && *key != "cscale"
             && *key != "sigmoid-upscaling"));
 
-        let mut anime_only = PlaybackOptions::default();
-        anime_only.upscale = "anime".into();
+        let anime_only = PlaybackOptions {
+            upscale: "anime".into(),
+            ..Default::default()
+        };
         assert!(
             anime_only
                 .prepare(false, Path::new("."))
@@ -351,9 +355,11 @@ mod tests {
 
     #[test]
     fn buffer_settings_are_snapped_and_serialized_with_defaults() {
-        let mut opts = PlaybackOptions::default();
-        opts.cache_mb = 0;
-        opts.readahead_secs = 100_000;
+        let mut opts = PlaybackOptions {
+            cache_mb: 0,
+            readahead_secs: 100_000,
+            ..Default::default()
+        };
         let prepared = opts.prepare(false, Path::new(".")).expect("prepare");
         assert_eq!(prepared.cache_mb, 36);
         assert_eq!(prepared.readahead_secs, 60);

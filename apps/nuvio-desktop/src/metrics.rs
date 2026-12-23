@@ -2,8 +2,6 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
 
-use crate::player::PlayerMetrics;
-
 /// One point of the session's memory curve, sampled in the background.
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
@@ -104,7 +102,6 @@ pub struct RuntimeMetrics {
     pub total_rss_mb: f64,
     pub total_cpu_percent: f64,
     pub processes: Vec<ProcessMetrics>,
-    pub player: Option<PlayerMetrics>,
     pub growth: GrowthReport,
     pub note: String,
 }
@@ -124,7 +121,6 @@ pub fn collect(window_ms: u64) -> RuntimeMetrics {
             total_rss_mb: 0.0,
             total_cpu_percent: 0.0,
             processes: Vec::new(),
-            player: None,
             growth: growth_report(),
             note: "Per-process measurement is only available on Linux.".into(),
         }

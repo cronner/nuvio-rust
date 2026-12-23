@@ -2,6 +2,7 @@ import { LineEdit, ScrollView, Switch } from "std-widgets.slint";
 import "../ui/assets/jetbrains_sans_regular.ttf";
 import "../ui/assets/jetbrains_sans_semibold.ttf";
 import "../ui/assets/jetbrains_sans_bold.ttf";
+import { Theme } from "theme.slint";
 
 // Nuvio native UI (Slint). No WebView2 / Chromium.
 // All text is provided by the Rust controller (Danish and English).
@@ -30,6 +31,32 @@ export struct ContinueItem {
     image: image,
     progress: float,
     badge: string,
+}
+
+// One day cell in the Kalender month grid.
+export struct CalendarCell {
+    day: string,
+    epoch-day: int,
+    in-month: bool,
+    today: bool,
+    selected: bool,
+    has-episodes: bool,
+    count-text: string,
+}
+
+// One week row (7 day cells) in the Kalender month grid.
+export struct CalendarWeek {
+    cells: [CalendarCell],
+}
+
+// One episode in the selected day's list on the Kalender page.
+export struct CalendarEpisodeItem {
+    id: string,
+    series: string,
+    code: string,
+    episode: string,
+    image: image,
+    has-image: bool,
 }
 
 export struct Section {
@@ -101,27 +128,34 @@ export struct AddonItem {
     info: string,
     configurable: bool,
     p2p: bool,
+    first: bool,
+    last: bool,
+}
+
+// One row in Settings → Home: a Home section (Fortsæt or an addon catalog)
+// in display order, with its visibility and move buttons.
+export struct HomeLayoutItem {
+    key: string,
+    title: string,
+    subtitle: string,
+    visible: bool,
+    // Switched on, but past the 18-catalog Home limit so it does not render.
+    over-limit: bool,
+    first: bool,
+    last: bool,
 }
 
 export struct PlayerLabels {
     audio: string,
     subtitles: string,
-    speed: string,
     audio-title: string,
     subtitles-title: string,
     speed-title: string,
-    loading: string,
-    buffering: string,
     fullscreen: string,
     exit-fullscreen: string,
     next-episode: string,
     watch: string,
-    close: string,
-    play: string,
-    pause: string,
-    volume: string,
     no-tracks: string,
-    close-menu: string,
     delay: string,
     reset: string,
     auto-sync: string,
@@ -143,12 +177,11 @@ export global L {
     in property <string> server-placeholder: "";
     in property <string> btn-save-server: "";
     in property <string> btn-reset-server: "";
-    in property <string> device-link: "";
-    in property <string> device-open: "";
     in property <string> lang-switch: "";
     // Sidebar
     in property <string> nav-home: "";
     in property <string> nav-continue: "";
+    in property <string> nav-calendar: "";
     in property <string> nav-search: "";
     in property <string> nav-library: "";
     in property <string> nav-settings: "";
@@ -158,6 +191,8 @@ export global L {
     in property <string> refresh: "";
     in property <string> home-continue: "";
     in property <string> continue-empty: "";
+    in property <string> calendar-today: "";
+    in property <string> calendar-day-empty: "";
     in property <string> home-loading: "";
     in property <string> home-empty-title: "";
     in property <string> home-empty-body: "";
@@ -165,57 +200,57 @@ export global L {
     // Search
     in property <string> search-placeholder: "";
     in property <string> btn-search: "";
-    in property <string> search-hint: "";
-    in property <string> search-searching: "";
-    in property <string> search-nothing: "";
-    in property <string> search-no-addons: "";
     in property <string> search-recent: "";
     in property <string> search-clear: "";
     // Library
     in property <string> library-empty: "";
-    in property <string> library-movies: "";
-    in property <string> library-series: "";
     // Common
     in property <string> back: "";
     in property <string> loading: "";
     // Detail
-    in property <string> play: "";
-    in property <string> resume: "";
-    in property <string> add-library: "";
-    in property <string> in-library: "";
-    in property <string> mark-watched: "";
-    in property <string> mark-unwatched: "";
-    in property <string> watched-chip: "";
     in property <string> episodes: "";
-    in property <string> season: "";
-    in property <string> specials: "";
     in property <string> no-episodes: "";
-    in property <string> overview: "";
     // Streams
-    in property <string> streams-title: "";
     in property <string> streams-loading: "";
     in property <string> streams-none: "";
-    in property <string> streams-scrapers: "";
     in property <string> streams-not-playable: "";
-    in property <string> streams-play: "";
-    in property <string> streams-resume: "";
     // Settings
     in property <string> settings-language: "";
     in property <string> settings-descriptions: "";
     in property <string> descriptions-note: "";
-    in property <string> settings-playback: "";
     in property <string> settings-gpu: "";
     in property <string> gpu-auto: "";
     in property <string> settings-buffer: "";
     in property <string> buffer-size: "";
     in property <string> buffer-readahead: "";
     in property <string> buffer-note: "";
+    in property <string> settings-tray: "";
+    in property <string> settings-tray-note: "";
+    in property <string> tray-icon-label: "";
+    in property <string> tray-icon-note: "";
+    in property <string> tray-close-label: "";
+    in property <string> tray-close-note: "";
     in property <string> settings-server: "";
     in property <string> settings-server-note: "";
     in property <string> settings-account: "";
+    in property <string> account-connected: "";
+    in property <string> account-not-connected: "";
     in property <string> settings-about: "";
     in property <string> settings-addons: "";
     in property <string> settings-addons-open: "";
+    in property <string> settings-home: "";
+    in property <string> settings-home-note: "";
+    in property <string> settings-home-empty: "";
+    in property <string> settings-home-reset: "";
+    in property <string> settings-calendar: "";
+    in property <string> settings-calendar-note: "";
+    in property <string> calendar-include-watching-label: "";
+    in property <string> calendar-include-watching-note: "";
+    in property <string> calendar-include-library-label: "";
+    in property <string> calendar-include-library-note: "";
+    in property <string> home-layout-on: "";
+    in property <string> home-layout-off: "";
+    in property <string> home-layout-limit: "";
     in property <string> update-now: "";
     in property <string> update-later: "";
     in property <string> update-check: "";
@@ -227,8 +262,6 @@ export global L {
     in property <string> addons-remove: "";
     in property <string> addons-active: "";
     in property <string> addons-disabled: "";
-    in property <string> addons-move-up: "";
-    in property <string> addons-move-down: "";
     in property <string> addons-refresh: "";
     in property <string> addons-stat-total: "";
     in property <string> addons-stat-active: "";
@@ -236,6 +269,20 @@ export global L {
     in property <string> addons-add-title: "";
     in property <string> addons-installed: "";
     in property <string> addons-configurable: "";
+    // Floppy
+    in property <string> settings-floppy: "";
+    in property <string> settings-floppy-note: "";
+    in property <string> floppy-url-placeholder: "";
+    in property <string> floppy-token-placeholder: "";
+    in property <string> floppy-connect: "";
+    in property <string> floppy-sync: "";
+    in property <string> floppy-disconnect: "";
+    in property <string> floppy-connected: "";
+    in property <string> floppy-not-connected: "";
+    in property <string> floppy-connecting: "";
+    in property <string> floppy-connection-error: "";
+    in property <string> floppy-server: "";
+    in property <string> floppy-token-saved: "";
 }
 
 // Icons (white line icons, loaded from ui-native/icons/*.svg by the Rust side).
@@ -244,6 +291,9 @@ export global Ico {
     in property <image> search;
     in property <image> library;
     in property <image> continue-watching;
+    in property <image> calendar;
+    in property <image> chevron-left;
+    in property <image> chevron-right;
     in property <image> settings;
     in property <image> logout;
     in property <image> login;
@@ -283,9 +333,9 @@ component PrimaryButton inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon: false;
     callback clicked();
-    height: 42px;
+    height: Theme.control;
     min-width: root.min-w;
-    border-radius: 10px;
+    border-radius: Theme.radius-control;
     background: ta.pressed ? #D2D2D6 : (ta.has-hover && enabled ? #FFFFFF : #ECECEF);
     animate background { duration: 140ms; easing: ease-out; }
     opacity: enabled ? 1.0 : 0.45;
@@ -323,16 +373,16 @@ component GhostButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> danger: false;
     in property <length> min-w: 92px;
-    in property <length> fs: 13px;
+    in property <length> fs: 14px;
     in property <image> icon;
     in property <bool> has-icon: false;
     callback clicked();
-    height: 40px;
+    height: Theme.control;
     min-width: root.min-w;
-    border-radius: 10px;
+    border-radius: Theme.radius-control;
     border-width: 1px;
     border-color: root.active ? rgba(255, 255, 255, 0.60) : (ta.has-hover && root.enabled ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.06));
-    background: root.active ? rgba(255, 255, 255, 0.18) : (ta.has-hover && root.enabled ? (root.danger ? #5A2323 : #28282D) : (root.danger ? #2E1A1A : #1B1B1F));
+    background: root.active ? rgba(255, 255, 255, 0.18) : (ta.has-hover && root.enabled ? (root.danger ? #5A2323 : #28282D) : (root.danger ? #2E1A1A : Theme.surface-alt));
     animate background { duration: 140ms; easing: ease-out; }
     animate border-color { duration: 140ms; easing: ease-out; }
     opacity: root.enabled ? 1.0 : 0.45;
@@ -351,7 +401,7 @@ component GhostButton inherits Rectangle {
         }
         Text {
             text: root.text;
-            color: #F2F2F6;
+            color: Theme.text;
             font-size: root.fs;
             font-weight: 600;
             vertical-alignment: center;
@@ -514,7 +564,7 @@ component VolumeBar inherits Rectangle {
         height: root.track-h;
         width: parent.width * root.frac;
         border-radius: self.height / 2;
-        background: root.value > 1.0 ? @linear-gradient(90deg, #FFFFFF 0%, #F0C75E 100%) : #FFFFFF;
+        background: root.value > 1.0 ? @linear-gradient(90deg, #FFFFFF 0%, Theme.accent 100%) : #FFFFFF;
         animate height { duration: 120ms; easing: ease-out; }
     }
     Rectangle {
@@ -552,7 +602,7 @@ component NavButton inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
     height: 46px;
-    border-radius: 12px;
+    border-radius: Theme.radius-control;
     background: root.active ? rgba(255, 255, 255, 0.10) : (ta.has-hover ? rgba(255, 255, 255, 0.05) : transparent);
     animate background { duration: 140ms; easing: ease-out; }
     // Left accent bar marks the active page.
@@ -562,7 +612,7 @@ component NavButton inherits Rectangle {
         width: 3px;
         height: parent.height - 22px;
         border-radius: 2px;
-        background: #F5F5F8;
+        background: Theme.text-strong;
         visible: root.active;
     }
     HorizontalLayout {
@@ -578,7 +628,7 @@ component NavButton inherits Rectangle {
         }
         Text {
             text: root.label;
-            color: root.active ? #FFFFFF : #A7ABB3;
+            color: root.active ? #FFFFFF : Theme.muted;
             font-size: 14px;
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
@@ -594,7 +644,7 @@ component WatchedBadge inherits Rectangle {
     width: root.size;
     height: root.size;
     border-radius: root.size * 0.5;
-    background: #F2F2F6;
+    background: Theme.text;
     Text {
         text: "✓";
         color: #111114;
@@ -622,7 +672,7 @@ component PosterCard inherits Rectangle {
         Rectangle {
             width: parent.width;
             height: root.poster-w * 1.5;
-            border-radius: 10px;
+            border-radius: Theme.radius-control;
             clip: true;
             background: #1C1C20;
             Image {
@@ -645,7 +695,7 @@ component PosterCard inherits Rectangle {
             Rectangle {
                 width: 100%;
                 height: 100%;
-                border-radius: 10px;
+                border-radius: Theme.radius-control;
                 border-width: 2px;
                 border-color: ta.has-hover ? rgba(255, 255, 255, 0.92) : transparent;
                 background: ta.has-hover ? rgba(255, 255, 255, 0.07) : transparent;
@@ -688,7 +738,7 @@ component PosterCard inherits Rectangle {
         }
         Text {
             text: root.card.title;
-            color: #F5F7F8;
+            color: Theme.text-strong;
             font-size: root.title-fs;
             font-weight: 600;
             overflow: elide;
@@ -697,7 +747,7 @@ component PosterCard inherits Rectangle {
         }
         Text {
             text: root.card.caption;
-            color: #969CA3;
+            color: Theme.muted;
             font-size: root.caption-fs;
             overflow: elide;
             horizontal-alignment: left;
@@ -723,7 +773,7 @@ component HistoryCard inherits Rectangle {
         Rectangle {
             width: parent.width;
             height: root.poster-w * 1.5;
-            border-radius: 10px;
+            border-radius: Theme.radius-control;
             clip: true;
             background: #1C1C20;
             if (root.card.has-image) : Image {
@@ -756,7 +806,7 @@ component HistoryCard inherits Rectangle {
             Rectangle {
                 width: 100%;
                 height: 100%;
-                border-radius: 10px;
+                border-radius: Theme.radius-control;
                 border-width: 2px;
                 border-color: ta.has-hover ? rgba(255, 255, 255, 0.9) : transparent;
                 background: ta.has-hover ? rgba(255, 255, 255, 0.08) : transparent;
@@ -766,7 +816,7 @@ component HistoryCard inherits Rectangle {
         }
         Text {
             text: root.card.query;
-            color: #F5F7F8;
+            color: Theme.text-strong;
             font-size: root.label-fs;
             font-weight: 600;
             overflow: elide;
@@ -787,7 +837,7 @@ component ContinueCard inherits Rectangle {
     callback picked();
     width: root.card-w;
     height: root.card-w * 9 / 16;
-    border-radius: 12px;
+    border-radius: Theme.radius-control;
     clip: true;
     background: #1C1C20;
     Image {
@@ -880,7 +930,7 @@ component ContinueCard inherits Rectangle {
     Rectangle {
         width: 100%;
         height: 100%;
-        border-radius: 12px;
+        border-radius: Theme.radius-control;
         border-width: 2px;
         border-color: ta.has-hover ? rgba(255, 255, 255, 0.92) : transparent;
         background: ta.has-hover ? rgba(255, 255, 255, 0.05) : transparent;
@@ -901,7 +951,7 @@ component SectionView inherits VerticalLayout {
         spacing: 10px;
         Text {
             text: root.section.title;
-            color: #F5F7F8;
+            color: Theme.text-strong;
             font-size: 20px;
             font-weight: 700;
             vertical-alignment: bottom;
@@ -933,7 +983,7 @@ component EpisodesList inherits VerticalLayout {
     spacing: 8px;
     for ep in root.items : Rectangle {
         height: 86px;
-        border-radius: 12px;
+        border-radius: Theme.radius-control;
         border-width: 1px;
         border-color: ep-ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.04);
         background: ep-ta.has-hover ? #202024 : #16161A;
@@ -964,7 +1014,7 @@ component EpisodesList inherits VerticalLayout {
                 spacing: 3px;
                 Text {
                     text: ep.label + "  " + ep.title;
-                    color: #F5F7F8;
+                    color: Theme.text-strong;
                     font-size: 14px;
                     font-weight: 600;
                     overflow: elide;
@@ -973,11 +1023,11 @@ component EpisodesList inherits VerticalLayout {
                 }
                 Text {
                     text: ep.overview;
-                    color: #969CA3;
+                    color: Theme.muted;
                     font-size: 12px;
                     wrap: word-wrap;
                     overflow: elide;
-                    max-height: 34px;
+                    max-height: Theme.control-small;
                     horizontal-alignment: left;
                     width: 100%;
                 }
@@ -994,23 +1044,21 @@ component LoginView inherits Rectangle {
     in property <string> status-text;
     in property <string> error-text;
     in property <bool> busy;
-    in property <string> device-code;
-    in property <bool> device-open-visible;
     callback sign-in();
     callback sign-up();
     callback guest();
     callback save-server();
     callback reset-server();
     callback lang-toggle();
-    callback open-device-page();
-    callback device-cancel();
 
     background: @linear-gradient(180deg, #15161B 0%, #0D0D0D 58%);
     Rectangle {
         width: 520px;
-        height: 660px;
+        // Keep the card inside the 960x620 minimum window; it grows to 600 px
+        // on larger windows.
+        height: (parent.height - 32px) < 600px ? (parent.height - 32px) : 600px;
         border-radius: 20px;
-        background: #161619;
+        background: Theme.surface;
         border-width: 1px;
         border-color: rgba(255, 255, 255, 0.08);
         drop-shadow-blur: 48px;
@@ -1018,8 +1066,11 @@ component LoginView inherits Rectangle {
         drop-shadow-offset-y: 18px;
         // centered in parent automatically (no x/y)
         VerticalLayout {
-            padding: 38px;
-            spacing: 12px;
+            padding-left: 32px;
+            padding-right: 32px;
+            padding-top: 26px;
+            padding-bottom: 26px;
+            spacing: 8px;
             HorizontalLayout {
                 spacing: 12px;
                 Image {
@@ -1047,28 +1098,26 @@ component LoginView inherits Rectangle {
             }
             Text {
                 text: L.sign-in-sub;
-                color: #8E8E9B;
+                color: Theme.muted;
                 font-size: 13px;
                 wrap: word-wrap;
                 horizontal-alignment: left;
                 width: 100%;
             }
-            Rectangle { height: 6px; }
             LineEdit {
                 text <=> root.email;
                 placeholder-text: L.email-placeholder;
-                height: 42px;
+                height: Theme.control;
                 font-size: 14px;
             }
             LineEdit {
                 text <=> root.password;
                 placeholder-text: L.password-placeholder;
                 input-type: InputType.password;
-                height: 42px;
+                height: Theme.control;
                 font-size: 14px;
                 accepted(text) => { if (!root.busy) { root.sign-in(); } }
             }
-            Rectangle { height: 2px; }
             PrimaryButton {
                 text: L.btn-sign-in;
                 enabled: !root.busy;
@@ -1092,7 +1141,7 @@ component LoginView inherits Rectangle {
             }
             Text {
                 text: root.error-text;
-                color: #FF8A8A;
+                color: Theme.negative;
                 font-size: 12px;
                 wrap: word-wrap;
                 horizontal-alignment: left;
@@ -1101,48 +1150,17 @@ component LoginView inherits Rectangle {
             }
             Text {
                 text: root.status-text;
-                color: #F0C75E;
+                color: Theme.accent;
                 font-size: 12px;
                 wrap: word-wrap;
                 horizontal-alignment: left;
                 width: 100%;
                 visible: root.status-text != "";
             }
-            if (root.device-code != "") : Rectangle {
-                border-radius: 8px;
-                background: #1C1C24;
-                height: 92px;
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 6px;
-                    Text {
-                        text: root.device-code;
-                        color: #FFFFFF;
-                        font-size: 22px;
-                        font-weight: 800;
-                        letter-spacing: 3px;
-                        horizontal-alignment: left;
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        GhostButton {
-                            text: L.device-open;
-                            visible: root.device-open-visible;
-                            min-w: 120px;
-                            clicked => { root.open-device-page(); }
-                        }
-                        GhostButton {
-                            text: L.btn-reset-server;
-                            min-w: 90px;
-                            clicked => { root.device-cancel(); }
-                        }
-                    }
-                }
-            }
             Rectangle { vertical-stretch: 1; }
             Text {
                 text: L.server-label;
-                color: #9C9CA8;
+                color: Theme.muted;
                 font-size: 12px;
                 horizontal-alignment: left;
             }
@@ -1152,8 +1170,8 @@ component LoginView inherits Rectangle {
                     text <=> root.server-url;
                     placeholder-text: L.server-placeholder;
                     horizontal-stretch: 1;
-                    height: 38px;
-                    font-size: 13px;
+                    height: Theme.control;
+                    font-size: 14px;
                 }
                 GhostButton {
                     text: L.btn-save-server;
@@ -1174,16 +1192,44 @@ component LoginView inherits Rectangle {
         x: parent.width - 190px;
         y: 20px;
         width: 160px;
-        height: 40px;
+        height: Theme.control;
         text: L.lang-switch;
         min-w: 160px;
         clicked => { root.lang-toggle(); }
     }
 }
 
+// Home "Fortsæt" row, rendered at the position chosen in Settings → Home.
+component HomeContinueSection inherits VerticalLayout {
+    in property <[ContinueItem]> cards;
+    in property <length> cw-w: 345px;
+    callback picked(string);
+    spacing: 10px;
+    Text {
+        text: L.home-continue;
+        color: Theme.text-strong;
+        font-size: 20px;
+        font-weight: 700;
+        horizontal-alignment: left;
+    }
+    FlexboxLayout {
+        spacing: 14px;
+        flex-wrap: FlexboxLayoutWrap.wrap;
+        for c in root.cards : ContinueCard {
+            card: c;
+            card-w: root.cw-w;
+            picked => { root.picked(c.key); }
+        }
+    }
+}
+
 component HomeView inherits Rectangle {
     in property <[ContinueItem]> continue-cards;
     in property <[Section]> sections;
+    // Home layout (Settings → Home): show Fortsæt, and how many catalog
+    // sections come before it.
+    in property <bool> continue-visible: true;
+    in property <int> continue-index: 0;
     in property <string> status-text;
     in property <bool> loading;
     in property <bool> empty;
@@ -1198,7 +1244,7 @@ component HomeView inherits Rectangle {
     callback refresh();
     callback open-addons();
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding-left: 32px;
         padding-right: 32px;
@@ -1209,7 +1255,7 @@ component HomeView inherits Rectangle {
             spacing: 12px;
             Text {
                 text: L.home-title;
-                color: #F5F5F8;
+                color: Theme.text-strong;
                 font-size: 28px;
                 font-weight: 800;
                 horizontal-stretch: 1;
@@ -1217,8 +1263,8 @@ component HomeView inherits Rectangle {
             }
             Text {
                 text: root.status-text;
-                color: #8E8E9B;
-                font-size: 12px;
+                color: Theme.accent;
+                font-size: 13px;
                 vertical-alignment: center;
             }
             GhostButton {
@@ -1226,13 +1272,13 @@ component HomeView inherits Rectangle {
                 icon: Ico.refresh;
                 has-icon: true;
                 min-w: 100px;
-                height: 36px;
+                height: Theme.control-compact;
                 clicked => { root.refresh(); }
             }
         }
         if (root.empty) : Rectangle {
-            background: #161619;
-            border-radius: 14px;
+            background: Theme.surface;
+            border-radius: Theme.radius-card;
             border-width: 1px;
             border-color: rgba(255, 255, 255, 0.08);
             height: 200px;
@@ -1241,14 +1287,14 @@ component HomeView inherits Rectangle {
                 spacing: 10px;
                 Text {
                     text: L.home-empty-title;
-                    color: #F2F2F6;
+                    color: Theme.text;
                     font-size: 22px;
                     font-weight: 700;
                     horizontal-alignment: left;
                 }
                 Text {
                     text: L.home-empty-body;
-                    color: #969CA3;
+                    color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
                     horizontal-alignment: left;
@@ -1261,12 +1307,12 @@ component HomeView inherits Rectangle {
                 }
             }
         }
-        if (root.loading && root.continue-cards.length == 0 && root.sections.length == 0) : HorizontalLayout {
+        if (root.loading && root.sections.length == 0 && (!root.continue-visible || root.continue-cards.length == 0)) : HorizontalLayout {
             spacing: 10px;
             Spinner { size: 18px; }
             Text {
                 text: L.home-loading;
-                color: #A7ABB3;
+                color: Theme.muted;
                 font-size: 14px;
                 vertical-alignment: center;
             }
@@ -1276,29 +1322,23 @@ component HomeView inherits Rectangle {
             VerticalLayout {
                 alignment: start;
                 spacing: 22px;
-                if (root.continue-cards.length > 0) : VerticalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: L.home-continue;
-                        color: #F3F3F7;
-                        font-size: 20px;
-                        font-weight: 700;
-                        horizontal-alignment: left;
+                for s[index] in root.sections : VerticalLayout {
+                    spacing: 22px;
+                    if (root.continue-visible && root.continue-cards.length > 0 && root.continue-index == index) : HomeContinueSection {
+                        cards: root.continue-cards;
+                        cw-w: root.cw-w;
+                        picked(k) => { root.card-picked(k); }
                     }
-                    FlexboxLayout {
-                        spacing: 14px;
-                        flex-wrap: FlexboxLayoutWrap.wrap;
-                        for c in root.continue-cards : ContinueCard {
-                            card: c;
-                            card-w: root.cw-w;
-                            picked => { root.card-picked(c.key); }
-                        }
+                    SectionView {
+                        section: s;
+                        poster-w: root.card-w;
+                        card-picked(key) => { root.card-picked(key); }
                     }
                 }
-                for s in root.sections : SectionView {
-                    section: s;
-                    poster-w: root.card-w;
-                    card-picked(key) => { root.card-picked(key); }
+                if (root.continue-visible && root.continue-cards.length > 0 && root.continue-index >= root.sections.length) : HomeContinueSection {
+                    cards: root.continue-cards;
+                    cw-w: root.cw-w;
+                    picked(k) => { root.card-picked(k); }
                 }
                 Rectangle { height: 20px; }
             }
@@ -1316,7 +1356,7 @@ component ContinueView inherits Rectangle {
     callback card-picked(string);
     callback refresh();
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding-left: 32px;
         padding-right: 32px;
@@ -1327,7 +1367,7 @@ component ContinueView inherits Rectangle {
             spacing: 12px;
             Text {
                 text: L.nav-continue;
-                color: #F5F5F8;
+                color: Theme.text-strong;
                 font-size: 28px;
                 font-weight: 800;
                 horizontal-stretch: 1;
@@ -1338,7 +1378,7 @@ component ContinueView inherits Rectangle {
                 icon: Ico.refresh;
                 has-icon: true;
                 min-w: 100px;
-                height: 36px;
+                height: Theme.control-compact;
                 clicked => { root.refresh(); }
             }
         }
@@ -1347,14 +1387,14 @@ component ContinueView inherits Rectangle {
             Spinner { size: 18px; }
             Text {
                 text: L.loading;
-                color: #A7ABB3;
+                color: Theme.muted;
                 font-size: 14px;
                 vertical-alignment: center;
             }
         }
         if (root.empty) : Text {
             text: L.continue-empty;
-            color: #969CA3;
+            color: Theme.muted;
             font-size: 15px;
             horizontal-alignment: left;
         }
@@ -1373,6 +1413,423 @@ component ContinueView inherits Rectangle {
                     }
                 }
                 Rectangle { height: 16px; }
+            }
+        }
+    }
+}
+
+// One day cell in the Kalender month grid.
+component CalendarDayCell inherits Rectangle {
+    in property <CalendarCell> cell;
+    callback picked(int);
+    height: 58px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: root.cell.selected ? rgba(255, 255, 255, 0.55) : (ta.has-hover ? rgba(255, 255, 255, 0.12) : transparent);
+    background: root.cell.selected ? rgba(255, 255, 255, 0.14) : (ta.has-hover ? rgba(255, 255, 255, 0.06) : transparent);
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+    VerticalLayout {
+        padding: 6px;
+        spacing: 2px;
+        Text {
+            text: root.cell.day;
+            color: root.cell.today ? Theme.accent : (root.cell.in-month ? #E8EAED : rgba(255, 255, 255, 0.25));
+            font-size: 13px;
+            font-weight: root.cell.today || root.cell.selected ? 700 : 500;
+            horizontal-alignment: left;
+        }
+        Rectangle { vertical-stretch: 1; }
+        if (root.cell.has-episodes) : Rectangle {
+            height: 16px;
+            width: 24px;
+            border-radius: 8px;
+            background: root.cell.today ? Theme.accent : rgba(240, 199, 94, 0.20);
+            Text {
+                text: root.cell.count-text;
+                color: root.cell.today ? #111114 : Theme.accent;
+                font-size: 10px;
+                font-weight: 700;
+                width: 100%;
+                height: 100%;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(root.cell.epoch-day); }
+    }
+}
+
+// Month grid on the left of the Kalender page.
+component CalendarMonthPanel inherits Rectangle {
+    in property <[CalendarWeek]> weeks;
+    in property <[string]> weekdays;
+    in property <string> month-label;
+    in property <bool> can-prev;
+    in property <bool> can-next;
+    callback prev-month();
+    callback next-month();
+    callback day-picked(int);
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.surface;
+    VerticalLayout {
+        alignment: start;
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Text {
+                text: root.month-label;
+                color: Theme.text-strong;
+                font-size: 20px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+            }
+            RoundButton {
+                icon: Ico.chevron-left;
+                size: 32px;
+                icon-size: 15px;
+                enabled: root.can-prev;
+                clicked => { root.prev-month(); }
+            }
+            RoundButton {
+                icon: Ico.chevron-right;
+                size: 32px;
+                icon-size: 15px;
+                enabled: root.can-next;
+                clicked => { root.next-month(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            for wd in root.weekdays : Text {
+                text: wd;
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-stretch: 1;
+                horizontal-alignment: center;
+            }
+        }
+        for week in root.weeks : HorizontalLayout {
+            spacing: 4px;
+            for cell in week.cells : CalendarDayCell {
+                cell: cell;
+                horizontal-stretch: 1;
+                picked(d) => { root.day-picked(d); }
+            }
+        }
+    }
+}
+
+// One episode row in the selected day's list.
+component CalendarEpisodeRow inherits Rectangle {
+    in property <CalendarEpisodeItem> item;
+    callback picked(string);
+    height: 72px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: ta.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.05);
+    background: ta.has-hover ? #202027 : #18181D;
+    animate background { duration: 140ms; easing: ease-out; }
+    animate border-color { duration: 140ms; easing: ease-out; }
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 12px;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 38px;
+            height: 56px;
+            border-radius: 6px;
+            clip: true;
+            background: #25252C;
+            if (root.item.has-image) : Image {
+                source: root.item.image;
+                width: 100%;
+                height: 100%;
+                image-fit: cover;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.item.series;
+                color: Theme.text-strong;
+                font-size: 15px;
+                font-weight: 700;
+                horizontal-alignment: left;
+                overflow: elide;
+                width: 100%;
+            }
+            Text {
+                text: root.item.code;
+                color: Theme.accent;
+                font-size: 12px;
+                font-weight: 600;
+                horizontal-alignment: left;
+            }
+            if (root.item.episode != "") : Text {
+                text: root.item.episode;
+                color: Theme.muted;
+                font-size: 13px;
+                horizontal-alignment: left;
+                overflow: elide;
+                width: 100%;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(root.item.id); }
+    }
+}
+
+// Right panel of the Kalender page: episodes on the selected day.
+component CalendarDayPanel inherits Rectangle {
+    in property <[CalendarEpisodeItem]> episodes;
+    in property <string> day-title;
+    in property <string> day-count;
+    in property <string> next-label;
+    in property <string> empty-text;
+    in property <bool> loading;
+    in property <bool> empty;
+    callback next-airing();
+    callback open(string);
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.surface;
+    // Keep this layout stretched: the episodes ScrollView relies on
+    // vertical-stretch to fill the panel (alignment: start collapses it).
+    VerticalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 18px;
+        padding-bottom: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            cross-axis-alignment: center;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: root.day-title;
+                    color: Theme.text-strong;
+                    font-size: 20px;
+                    font-weight: 700;
+                    horizontal-alignment: left;
+                    overflow: elide;
+                }
+                if (root.day-count != "") : Text {
+                    text: root.day-count;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    horizontal-alignment: left;
+                }
+            }
+            if (root.loading && !root.empty) : Spinner { size: 16px; }
+        }
+        if (root.loading && root.empty) : VerticalLayout {
+            vertical-stretch: 1;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+                Spinner { size: 18px; }
+                Text {
+                    text: L.loading;
+                    color: Theme.muted;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if (!root.loading && root.empty) : VerticalLayout {
+            vertical-stretch: 1;
+            alignment: start;
+            Text {
+                text: root.empty-text;
+                color: Theme.muted;
+                font-size: 14px;
+                wrap: word-wrap;
+                horizontal-alignment: left;
+                width: 100%;
+            }
+        }
+        if (!root.empty && root.episodes.length == 0) : VerticalLayout {
+            vertical-stretch: 1;
+            alignment: start;
+            spacing: 12px;
+            Text {
+                text: L.calendar-day-empty;
+                color: Theme.muted;
+                font-size: 14px;
+                horizontal-alignment: left;
+            }
+            if (root.next-label != "") : GhostButton {
+                text: root.next-label;
+                icon: Ico.chevron-right;
+                has-icon: true;
+                min-w: 140px;
+                height: Theme.control-compact;
+                clicked => { root.next-airing(); }
+            }
+        }
+        if (root.episodes.length > 0) : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 8px;
+                for ep in root.episodes : CalendarEpisodeRow {
+                    item: ep;
+                    picked(id) => { root.open(id); }
+                }
+                Rectangle { height: 8px; }
+            }
+        }
+    }
+}
+
+// Kalender page: month grid and the selected day's episodes for the series
+// the user is watching, from addon metadata.
+component CalendarView inherits Rectangle {
+    in property <[CalendarWeek]> calendar-weeks;
+    in property <[string]> calendar-weekdays;
+    in property <string> calendar-month-label;
+    in property <string> calendar-day-title;
+    in property <string> calendar-day-count;
+    in property <string> calendar-next-label;
+    in property <string> calendar-summary;
+    in property <string> calendar-empty-text;
+    in property <bool> calendar-loading;
+    in property <bool> calendar-empty;
+    in property <bool> calendar-can-prev;
+    in property <bool> calendar-can-next;
+    in property <[CalendarEpisodeItem]> calendar-episodes;
+    callback calendar-refresh();
+    callback calendar-prev-month();
+    callback calendar-next-month();
+    callback calendar-today();
+    callback calendar-day-picked(int);
+    callback calendar-next-airing();
+    callback calendar-open(string);
+
+    property <length> cal-left-w: clamp(root.width * 0.44, 380px, 480px);
+    background: Theme.bg;
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 32px;
+        padding-right: 32px;
+        padding-top: 24px;
+        padding-bottom: 24px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 12px;
+            cross-axis-alignment: center;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: L.nav-calendar;
+                    color: Theme.text-strong;
+                    font-size: 28px;
+                    font-weight: 800;
+                    horizontal-alignment: left;
+                }
+                if (root.calendar-summary != "") : Text {
+                    text: root.calendar-summary;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-alignment: left;
+                }
+            }
+            GhostButton {
+                text: L.calendar-today;
+                min-w: 76px;
+                height: Theme.control-compact;
+                clicked => { root.calendar-today(); }
+            }
+            GhostButton {
+                text: L.refresh;
+                icon: Ico.refresh;
+                has-icon: true;
+                min-w: 100px;
+                height: Theme.control-compact;
+                clicked => { root.calendar-refresh(); }
+            }
+        }
+        if (root.width >= 860px) : HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 20px;
+            // Keep the month panel at its content height so the week rows
+            // stay compact when the window is maximized.
+            VerticalLayout {
+                alignment: start;
+                CalendarMonthPanel {
+                    width: root.cal-left-w;
+                    weeks: root.calendar-weeks;
+                    weekdays: root.calendar-weekdays;
+                    month-label: root.calendar-month-label;
+                    can-prev: root.calendar-can-prev;
+                    can-next: root.calendar-can-next;
+                    prev-month => { root.calendar-prev-month(); }
+                    next-month => { root.calendar-next-month(); }
+                    day-picked(d) => { root.calendar-day-picked(d); }
+                }
+            }
+            CalendarDayPanel {
+                horizontal-stretch: 1;
+                episodes: root.calendar-episodes;
+                day-title: root.calendar-day-title;
+                day-count: root.calendar-day-count;
+                next-label: root.calendar-next-label;
+                empty-text: root.calendar-empty-text;
+                loading: root.calendar-loading;
+                empty: root.calendar-empty;
+                next-airing => { root.calendar-next-airing(); }
+                open(id) => { root.calendar-open(id); }
+            }
+        }
+        if (root.width < 860px) : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 16px;
+                CalendarMonthPanel {
+                    weeks: root.calendar-weeks;
+                    weekdays: root.calendar-weekdays;
+                    month-label: root.calendar-month-label;
+                    can-prev: root.calendar-can-prev;
+                    can-next: root.calendar-can-next;
+                    prev-month => { root.calendar-prev-month(); }
+                    next-month => { root.calendar-next-month(); }
+                    day-picked(d) => { root.calendar-day-picked(d); }
+                }
+                CalendarDayPanel {
+                    height: 440px;
+                    episodes: root.calendar-episodes;
+                    day-title: root.calendar-day-title;
+                    day-count: root.calendar-day-count;
+                    next-label: root.calendar-next-label;
+                    empty-text: root.calendar-empty-text;
+                    loading: root.calendar-loading;
+                    empty: root.calendar-empty;
+                    next-airing => { root.calendar-next-airing(); }
+                    open(id) => { root.calendar-open(id); }
+                }
+                Rectangle { height: 8px; }
             }
         }
     }
@@ -1402,7 +1859,7 @@ component UpdateBar inherits Rectangle {
             spacing: 3px;
             Text {
                 text: root.title-text;
-                color: #F5F5F8;
+                color: Theme.text-strong;
                 font-size: 14px;
                 font-weight: 700;
                 overflow: elide;
@@ -1425,7 +1882,7 @@ component UpdateBar inherits Rectangle {
                 Rectangle {
                     height: 100%;
                     border-radius: 2px;
-                    background: #F0C75E;
+                    background: Theme.accent;
                     width: parent.width * clamp(root.progress, 0.0, 100.0) / 100.0;
                 }
             }
@@ -1433,14 +1890,14 @@ component UpdateBar inherits Rectangle {
         if (root.can-install) : PrimaryButton {
             text: L.update-now;
             min-w: 110px;
-            height: 34px;
+            height: Theme.control-compact;
             fs: 13px;
             clicked => { root.install(); }
         }
         if (!root.busy) : GhostButton {
             text: L.update-later;
             min-w: 80px;
-            height: 34px;
+            height: Theme.control-compact;
             fs: 13px;
             clicked => { root.dismiss(); }
         }
@@ -1459,13 +1916,13 @@ component SearchView inherits Rectangle {
     callback history-clear();
     callback query-changed(string);
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding: 32px;
         spacing: 14px;
         Text {
             text: L.nav-search;
-            color: #F5F5F8;
+            color: Theme.text-strong;
             font-size: 28px;
             font-weight: 800;
             horizontal-alignment: left;
@@ -1476,7 +1933,7 @@ component SearchView inherits Rectangle {
                 text <=> root.query;
                 placeholder-text: L.search-placeholder;
                 horizontal-stretch: 1;
-                height: 42px;
+                height: Theme.control;
                 font-size: 15px;
                 accepted(text) => { root.submit(); }
                 edited(text) => { root.query-changed(text); }
@@ -1489,7 +1946,7 @@ component SearchView inherits Rectangle {
         }
         Text {
             text: root.status-text;
-            color: #969CA3;
+            color: Theme.accent;
             font-size: 13px;
             horizontal-alignment: left;
             visible: root.status-text != "";
@@ -1507,7 +1964,7 @@ component SearchView inherits Rectangle {
                         spacing: 8px;
                         Text {
                             text: L.search-recent;
-                            color: #F3F3F7;
+                            color: Theme.text-strong;
                             font-size: 19px;
                             font-weight: 700;
                             vertical-alignment: center;
@@ -1516,7 +1973,7 @@ component SearchView inherits Rectangle {
                         GhostButton {
                             text: L.search-clear;
                             width: 84px;
-                            height: 32px;
+                            height: Theme.control-small;
                             clicked => { root.history-clear(); }
                         }
                     }
@@ -1549,7 +2006,7 @@ component LibraryView inherits Rectangle {
     callback card-picked(string);
     callback refresh();
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding: 32px;
         spacing: 14px;
@@ -1557,7 +2014,7 @@ component LibraryView inherits Rectangle {
             spacing: 10px;
             Text {
                 text: L.nav-library;
-                color: #F5F5F8;
+                color: Theme.text-strong;
                 font-size: 28px;
                 font-weight: 800;
                 horizontal-stretch: 1;
@@ -1568,13 +2025,13 @@ component LibraryView inherits Rectangle {
                 icon: Ico.refresh;
                 has-icon: true;
                 min-w: 100px;
-                height: 36px;
+                height: Theme.control-compact;
                 clicked => { root.refresh(); }
             }
         }
         Text {
             text: root.status-text;
-            color: #969CA3;
+            color: Theme.accent;
             font-size: 13px;
             horizontal-alignment: left;
             visible: root.status-text != "";
@@ -1589,14 +2046,14 @@ component LibraryView inherits Rectangle {
                     Spinner { size: 18px; }
                     Text {
                         text: L.loading;
-                        color: #A7ABB3;
+                        color: Theme.muted;
                         font-size: 14px;
                         vertical-alignment: center;
                     }
                 }
                 if (!root.loading && root.sections.length == 0) : Text {
                     text: L.library-empty;
-                    color: #969CA3;
+                    color: Theme.muted;
                     font-size: 15px;
                     horizontal-alignment: left;
                 }
@@ -1635,7 +2092,7 @@ component DetailView inherits Rectangle {
     callback season-picked(int);
     callback episode-picked(string);
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         spacing: 0px;
         Rectangle {
@@ -1665,7 +2122,7 @@ component DetailView inherits Rectangle {
                         icon: Ico.back;
                         has-icon: true;
                         min-w: 104px;
-                        height: 36px;
+                        height: Theme.control-compact;
                         clicked => { root.back(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
@@ -1696,7 +2153,6 @@ component DetailView inherits Rectangle {
                         has-icon: root.play-text != "";
                         enabled: !root.busy && root.play-text != "";
                         min-w: 156px;
-                        height: 44px;
                         clicked => { root.play(); }
                     }
                     GhostButton {
@@ -1705,7 +2161,6 @@ component DetailView inherits Rectangle {
                         has-icon: true;
                         active: root.in-library;
                         min-w: 156px;
-                        height: 44px;
                         clicked => { root.toggle-library(); }
                     }
                     GhostButton {
@@ -1714,7 +2169,6 @@ component DetailView inherits Rectangle {
                         has-icon: true;
                         active: root.is-watched;
                         min-w: 156px;
-                        height: 44px;
                         clicked => { root.toggle-watched(); }
                     }
                 }
@@ -1730,7 +2184,7 @@ component DetailView inherits Rectangle {
                 spacing: 14px;
                 if (root.status-text != "") : Text {
                     text: root.status-text;
-                    color: #F0C75E;
+                    color: Theme.accent;
                     font-size: 13px;
                     horizontal-alignment: left;
                 }
@@ -1747,7 +2201,7 @@ component DetailView inherits Rectangle {
                     spacing: 10px;
                     Text {
                         text: L.episodes;
-                        color: #F5F7F8;
+                        color: Theme.text-strong;
                         font-size: 21px;
                         font-weight: 700;
                         horizontal-alignment: left;
@@ -1758,7 +2212,7 @@ component DetailView inherits Rectangle {
                             text: s;
                             active: index == root.season-index;
                             min-w: 96px;
-                            height: 36px;
+                            height: Theme.control-compact;
                             clicked => { root.season-picked(index); }
                         }
                     }
@@ -1767,14 +2221,14 @@ component DetailView inherits Rectangle {
                         Spinner { size: 16px; }
                         Text {
                             text: L.loading;
-                            color: #A7ABB3;
+                            color: Theme.muted;
                             font-size: 13px;
                             vertical-alignment: center;
                         }
                     }
                     if (!root.episodes-loading && root.episodes.length == 0) : Text {
                         text: L.no-episodes;
-                        color: #969CA3;
+                        color: Theme.muted;
                         font-size: 14px;
                         horizontal-alignment: left;
                     }
@@ -1799,7 +2253,7 @@ component StreamsView inherits Rectangle {
     callback picked(int);
     callback quality-picked(string);
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding: 32px;
         spacing: 12px;
@@ -1810,12 +2264,12 @@ component StreamsView inherits Rectangle {
                 icon: Ico.back;
                 has-icon: true;
                 width: 104px;
-                height: 36px;
+                height: Theme.control-compact;
                 clicked => { root.back(); }
             }
             Text {
                 text: root.heading;
-                color: #F5F5F8;
+                color: Theme.text-strong;
                 font-size: 24px;
                 font-weight: 800;
                 horizontal-alignment: left;
@@ -1823,7 +2277,7 @@ component StreamsView inherits Rectangle {
             }
             Text {
                 text: root.sub-text;
-                color: #969CA3;
+                color: Theme.muted;
                 font-size: 14px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1832,7 +2286,7 @@ component StreamsView inherits Rectangle {
         }
         Text {
             text: root.status-text;
-            color: #F0C75E;
+            color: Theme.accent;
             font-size: 13px;
             horizontal-alignment: left;
             visible: root.status-text != "";
@@ -1858,14 +2312,14 @@ component StreamsView inherits Rectangle {
                     Spinner { size: 18px; }
                     Text {
                         text: L.streams-loading;
-                        color: #A8A8B4;
+                        color: Theme.muted;
                         font-size: 14px;
                         vertical-alignment: center;
                     }
                 }
                 if (!root.loading && root.items.length == 0 && root.status-text == "") : Text {
                     text: L.streams-none;
-                    color: #A8A8B4;
+                    color: Theme.muted;
                     font-size: 14px;
                     horizontal-alignment: left;
                 }
@@ -1886,14 +2340,14 @@ component StreamsView inherits Rectangle {
                         }
                         Text {
                             text: st.count-text;
-                            color: #8A8A96;
+                            color: Theme.muted;
                             font-size: 12px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     if (st.header == "") : Rectangle {
-                        border-radius: 12px;
+                        border-radius: Theme.radius-control;
                         border-width: 1px;
                         border-color: st-ta.has-hover && st.playable ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.04);
                         background: st-ta.has-hover && st.playable ? #202024 : #16161A;
@@ -1913,7 +2367,7 @@ component StreamsView inherits Rectangle {
                                 spacing: 2px;
                                 Text {
                                     text: st.provider;
-                                    color: #F0C75E;
+                                    color: Theme.accent;
                                     font-size: 11px;
                                     font-weight: 700;
                                     overflow: elide;
@@ -1948,7 +2402,7 @@ component StreamsView inherits Rectangle {
                                 }
                                 Text {
                                     text: st.meta;
-                                    color: #8E8E9C;
+                                    color: Theme.muted;
                                     font-size: 11.5px;
                                     overflow: elide;
                                     horizontal-alignment: left;
@@ -1958,11 +2412,11 @@ component StreamsView inherits Rectangle {
                             if (st.quality != "" && root.width >= 700px) : Rectangle {
                                 width: 58px;
                                 height: 24px;
-                                border-radius: 7px;
+                                border-radius: Theme.radius-chip;
                                 background: st.quality == "4K" ? rgba(240, 199, 94, 0.18) : rgba(255, 255, 255, 0.08);
                                 Text {
                                     text: st.quality;
-                                    color: st.quality == "4K" ? #F0C75E : #D8DAE0;
+                                    color: st.quality == "4K" ? Theme.accent : #D8DAE0;
                                     font-size: 11px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
@@ -1971,7 +2425,7 @@ component StreamsView inherits Rectangle {
                             }
                             if (st.playable) : Rectangle {
                                 width: 34px;
-                                height: 34px;
+                                height: Theme.control-small;
                                 border-radius: 17px;
                                 background: rgba(255, 255, 255, 0.10);
                                 Image {
@@ -1984,7 +2438,7 @@ component StreamsView inherits Rectangle {
                             }
                             if (!st.playable) : Text {
                                 text: L.streams-not-playable;
-                                color: #8A8A96;
+                                color: Theme.muted;
                                 font-size: 11px;
                                 vertical-alignment: center;
                             }
@@ -2001,8 +2455,56 @@ component StreamsView inherits Rectangle {
     }
 }
 
+// Shared status pill for connection states (Floppy, Account).
+component StatusBadge inherits Rectangle {
+    in property <string> label;
+    // "ok" | "error" | "warn" | "muted"
+    in property <string> tone: "muted";
+    property <bool> is-ok: root.tone == "ok";
+    property <bool> is-error: root.tone == "error";
+    property <bool> is-warn: root.tone == "warn";
+    property <color> badge-fill: root.is-ok
+        ? rgba(111, 227, 161, 0.14)
+        : (root.is-error ? rgba(255, 138, 138, 0.14) : (root.is-warn ? rgba(240, 199, 94, 0.14) : rgba(255, 255, 255, 0.06)));
+    property <color> badge-stroke: root.is-ok
+        ? rgba(111, 227, 161, 0.35)
+        : (root.is-error ? rgba(255, 138, 138, 0.35) : (root.is-warn ? rgba(240, 199, 94, 0.35) : rgba(255, 255, 255, 0.10)));
+    property <color> badge-fg: root.is-ok
+        ? Theme.positive
+        : (root.is-error ? Theme.negative : (root.is-warn ? Theme.accent : Theme.muted));
+    property <color> badge-dot: root.is-ok
+        ? Theme.positive
+        : (root.is-error ? Theme.negative : (root.is-warn ? Theme.accent : #7A7A86));
+    height: 26px;
+    width: badge-text.preferred-width + 33px;
+    border-radius: 13px;
+    border-width: 1px;
+    background: root.badge-fill;
+    border-color: root.badge-stroke;
+    Rectangle {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: 7px;
+        height: 7px;
+        border-radius: 4px;
+        background: root.badge-dot;
+    }
+    badge-text := Text {
+        x: 23px;
+        y: 0;
+        height: parent.height;
+        text: root.label;
+        color: root.badge-fg;
+        font-size: 12px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+}
+
 component SettingsView inherits Rectangle {
     in property <string> account-text;
+    in property <bool> account-connected;
+    in property <string> account-server;
     in property <string> version-text;
     in property <bool> is-guest: true;
     in property <string> lang-da-label;
@@ -2013,7 +2515,29 @@ component SettingsView inherits Rectangle {
     in property <int> gpu-index;
     in property <int> buffer-mb;
     in property <int> readahead-secs;
+    in property <bool> tray-enabled;
+    in property <bool> close-to-tray;
+    in property <bool> calendar-include-watching;
+    in property <bool> calendar-include-library;
     in-out property <string> server-url;
+    in-out property <string> floppy-url;
+    in-out property <string> floppy-token;
+    in property <string> floppy-status;
+    in property <string> floppy-status-tone;
+    in property <bool> floppy-connected;
+    in property <bool> floppy-busy;
+    // Derived Floppy badge/status state so the colors and label stay in sync.
+    property <bool> floppy-badge-error: root.floppy-connected && root.floppy-status-tone == "error";
+    property <string> floppy-badge-label: root.floppy-connected
+        ? (root.floppy-badge-error ? L.floppy-connection-error : L.floppy-connected)
+        : (root.floppy-busy ? L.floppy-connecting : L.floppy-not-connected);
+    property <string> floppy-badge-tone: root.floppy-connected
+        ? (root.floppy-badge-error ? "error" : "ok")
+        : (root.floppy-busy ? "warn" : "muted");
+    property <color> floppy-status-color: root.floppy-status-tone == "error" ? Theme.negative : (root.floppy-status-tone == "ok" ? Theme.positive : (root.floppy-status-tone == "muted" ? Theme.muted : Theme.accent));
+    // Derived Account badge state, matching the Floppy connection badge.
+    property <string> account-badge-label: root.account-connected ? L.account-connected : L.account-not-connected;
+    property <string> account-badge-tone: root.account-connected ? "ok" : "muted";
     in property <string> status-text;
     in property <string> update-status;
     in property <bool> update-enabled: true;
@@ -2027,18 +2551,29 @@ component SettingsView inherits Rectangle {
     callback gpu-picked(int);
     callback buffer-mb-picked(int);
     callback readahead-picked(int);
+    callback tray-enabled-toggle();
+    callback close-to-tray-toggle();
+    callback calendar-include-watching-toggle();
+    callback calendar-include-library-toggle();
     callback save-server(string);
     callback reset-server();
+    callback floppy-connect(string, string);
+    callback floppy-sync();
+    callback floppy-disconnect();
     callback sign-out();
     callback open-addons();
+    in property <[HomeLayoutItem]> home-layout;
+    callback home-layout-move(string, int);
+    callback home-layout-toggle(string);
+    callback home-layout-reset();
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding: 32px;
         spacing: 16px;
         Text {
             text: L.nav-settings;
-            color: #F5F5F8;
+            color: Theme.text-strong;
             font-size: 28px;
             font-weight: 800;
             horizontal-alignment: left;
@@ -2050,16 +2585,16 @@ component SettingsView inherits Rectangle {
                 spacing: 18px;
                 // Language
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
                         Text {
                             text: L.settings-language;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
@@ -2083,16 +2618,16 @@ component SettingsView inherits Rectangle {
                 }
                 // Description language
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
                         Text {
                             text: L.settings-descriptions;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
@@ -2114,7 +2649,7 @@ component SettingsView inherits Rectangle {
                         }
                         Text {
                             text: L.descriptions-note;
-                            color: #90909D;
+                            color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
                             horizontal-alignment: left;
@@ -2122,18 +2657,226 @@ component SettingsView inherits Rectangle {
                         }
                     }
                 }
+                // Kalender sources
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text {
+                            text: L.settings-calendar;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.settings-calendar-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.calendar-include-watching-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.calendar-include-watching-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.calendar-include-watching;
+                                    toggled => { root.calendar-include-watching-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.calendar-include-library-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.calendar-include-library-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.calendar-include-library;
+                                    toggled => { root.calendar-include-library-toggle(); }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Home layout: choose which sections show on Home and their order.
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: L.settings-home;
+                                color: Theme.text;
+                                font-size: 17px;
+                                font-weight: 700;
+                                horizontal-alignment: left;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            GhostButton {
+                                text: L.settings-home-reset;
+                                icon: Ico.refresh;
+                                has-icon: true;
+                                width: 112px;
+                                height: Theme.control-small;
+                                fs: 12px;
+                                clicked => { root.home-layout-reset(); }
+                            }
+                        }
+                        Text {
+                            text: L.settings-home-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        if (root.home-layout.length <= 1) : Text {
+                            text: L.settings-home-empty;
+                            color: Theme.muted;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        for h in root.home-layout : Rectangle {
+                            height: 56px;
+                            border-radius: Theme.radius-control;
+                            background: h.visible ? Theme.surface-alt : #141417;
+                            border-width: 1px;
+                            border-color: h.visible ? rgba(255, 255, 255, 0.07) : rgba(255, 255, 255, 0.03);
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text {
+                                        text: h.title;
+                                        color: h.visible ? Theme.text : Theme.muted;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                        width: 100%;
+                                    }
+                                    if (h.subtitle != "") : Text {
+                                        text: h.subtitle;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                        width: 100%;
+                                    }
+                                }
+                                Text {
+                                    text: !h.visible ? L.home-layout-off : (h.over-limit ? L.home-layout-limit : L.home-layout-on);
+                                    color: !h.visible ? Theme.muted : (h.over-limit ? Theme.accent : Theme.positive);
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                Switch {
+                                    checked: h.visible;
+                                    toggled => { root.home-layout-toggle(h.key); }
+                                }
+                                GhostButton {
+                                    text: "";
+                                    icon: Ico.arrow-up;
+                                    has-icon: true;
+                                    enabled: !h.first;
+                                    min-w: 34px;
+                                    width: 34px;
+                                    height: Theme.control-small;
+                                    clicked => { root.home-layout-move(h.key, -1); }
+                                }
+                                GhostButton {
+                                    text: "";
+                                    icon: Ico.arrow-down;
+                                    has-icon: true;
+                                    enabled: !h.last;
+                                    min-w: 34px;
+                                    width: 34px;
+                                    height: Theme.control-small;
+                                    clicked => { root.home-layout-move(h.key, 1); }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Playback / GPU
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
                         Text {
                             text: L.settings-gpu;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
@@ -2157,23 +2900,23 @@ component SettingsView inherits Rectangle {
                 }
                 // Buffer
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
                         Text {
                             text: L.settings-buffer;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
                         }
                         Text {
                             text: L.buffer-size;
-                            color: #B9B9C4;
+                            color: Theme.text;
                             font-size: 13px;
                             horizontal-alignment: left;
                         }
@@ -2213,7 +2956,7 @@ component SettingsView inherits Rectangle {
                         }
                         Text {
                             text: L.buffer-readahead;
-                            color: #B9B9C4;
+                            color: Theme.text;
                             font-size: 13px;
                             horizontal-alignment: left;
                         }
@@ -2247,7 +2990,7 @@ component SettingsView inherits Rectangle {
                         }
                         Text {
                             text: L.buffer-note;
-                            color: #90909D;
+                            color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
                             horizontal-alignment: left;
@@ -2255,25 +2998,121 @@ component SettingsView inherits Rectangle {
                         }
                     }
                 }
+                // System tray
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text {
+                            text: L.settings-tray;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.settings-tray-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.tray-icon-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.tray-icon-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.tray-enabled;
+                                    toggled => { root.tray-enabled-toggle(); }
+                                }
+                            }
+                        }
+                        if (root.tray-enabled) : Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.tray-close-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.tray-close-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.close-to-tray;
+                                    toggled => { root.close-to-tray-toggle(); }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Server
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
                         Text {
                             text: L.settings-server;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
                         }
                         Text {
                             text: L.settings-server-note;
-                            color: #90909D;
+                            color: Theme.muted;
                             font-size: 12px;
                             horizontal-alignment: left;
                         }
@@ -2282,8 +3121,8 @@ component SettingsView inherits Rectangle {
                             LineEdit {
                                 text <=> root.server-url;
                                 horizontal-stretch: 1;
-                                height: 38px;
-                                font-size: 13px;
+                                height: Theme.control;
+                                font-size: 14px;
                                 placeholder-text: L.server-placeholder;
                             }
                             GhostButton {
@@ -2299,18 +3138,141 @@ component SettingsView inherits Rectangle {
                         }
                     }
                 }
+                // Floppy sync
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: L.settings-floppy;
+                                color: Theme.text;
+                                font-size: 17px;
+                                font-weight: 700;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            StatusBadge {
+                                label: root.floppy-badge-label;
+                                tone: root.floppy-badge-tone;
+                            }
+                        }
+                        Text {
+                            text: L.settings-floppy-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        if (!root.floppy-connected) : VerticalLayout {
+                            spacing: 10px;
+                            LineEdit {
+                                text <=> root.floppy-url;
+                                placeholder-text: L.floppy-url-placeholder;
+                                enabled: !root.floppy-busy;
+                                height: Theme.control;
+                                font-size: 14px;
+                            }
+                            LineEdit {
+                                text <=> root.floppy-token;
+                                placeholder-text: L.floppy-token-placeholder;
+                                input-type: InputType.password;
+                                enabled: !root.floppy-busy;
+                                height: Theme.control;
+                                font-size: 14px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PrimaryButton {
+                                    text: root.floppy-busy ? L.floppy-connecting : L.floppy-connect;
+                                    width: 130px;
+                                    enabled: !root.floppy-busy;
+                                    clicked => { root.floppy-connect(root.floppy-url, root.floppy-token); }
+                                }
+                            }
+                        }
+                        if (root.floppy-connected) : VerticalLayout {
+                            spacing: 10px;
+                            Rectangle {
+                                background: rgba(111, 227, 161, 0.06);
+                                border-radius: Theme.radius-control;
+                                border-width: 1px;
+                                border-color: rgba(111, 227, 161, 0.22);
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 3px;
+                                    Text {
+                                        text: L.floppy-server;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                    }
+                                    Text {
+                                        text: root.floppy-url;
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.floppy-token-saved;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PrimaryButton {
+                                    text: L.floppy-sync;
+                                    icon: Ico.sync;
+                                    has-icon: true;
+                                    width: 170px;
+                                    enabled: !root.floppy-busy;
+                                    clicked => { root.floppy-sync(); }
+                                }
+                                GhostButton {
+                                    text: L.floppy-disconnect;
+                                    danger: true;
+                                    width: 130px;
+                                    enabled: !root.floppy-busy;
+                                    clicked => { root.floppy-disconnect(); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.floppy-status;
+                            color: root.floppy-status-color;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                            visible: root.floppy-status != "";
+                        }
+                    }
+                }
                 // Addons shortcut
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
                         Text {
                             text: L.settings-addons;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
@@ -2326,71 +3288,101 @@ component SettingsView inherits Rectangle {
                 }
                 // Account
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 10px;
-                        Text {
-                            text: L.settings-account;
-                            color: #F2F2F6;
-                            font-size: 17px;
-                            font-weight: 700;
-                            horizontal-alignment: left;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: L.settings-account;
+                                color: Theme.text;
+                                font-size: 17px;
+                                font-weight: 700;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            StatusBadge {
+                                label: root.account-badge-label;
+                                tone: root.account-badge-tone;
+                            }
                         }
                         Text {
                             text: root.account-text;
-                            color: #B9B9C4;
+                            color: Theme.text;
                             font-size: 14px;
                             horizontal-alignment: left;
+                        }
+                        if (root.account-connected && root.account-server != "") : Rectangle {
+                            background: rgba(111, 227, 161, 0.06);
+                            border-radius: Theme.radius-control;
+                            border-width: 1px;
+                            border-color: rgba(111, 227, 161, 0.22);
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 3px;
+                                Text {
+                                    text: L.server-label;
+                                    color: Theme.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: left;
+                                }
+                                Text {
+                                    text: root.account-server;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    horizontal-alignment: left;
+                                    overflow: elide;
+                                    width: 100%;
+                                }
+                            }
                         }
                         // A guest has no real session: "Log ind" runs the
                         // sign-out callback, which clears the guest state and
                         // shows the login page.
-                        PrimaryButton {
+                        if (root.is-guest) : PrimaryButton {
                             text: L.btn-sign-in;
                             width: 120px;
-                            visible: root.is-guest;
                             clicked => { root.sign-out(); }
                         }
-                        GhostButton {
+                        if (!root.is-guest) : GhostButton {
                             text: L.sign-out;
                             danger: true;
                             width: 120px;
-                            height: 42px;
-                            fs: 14px;
-                            visible: !root.is-guest;
                             clicked => { root.sign-out(); }
                         }
                     }
                 }
                 // About
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     VerticalLayout {
                         padding: 18px;
                         spacing: 8px;
                         Text {
                             text: L.settings-about;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             horizontal-alignment: left;
                         }
                         Text {
                             text: root.version-text;
-                            color: #B9B9C4;
+                            color: Theme.text;
                             font-size: 13px;
                             horizontal-alignment: left;
                         }
                         Text {
                             text: root.update-status;
-                            color: #8E8E9B;
+                            color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
                             horizontal-alignment: left;
@@ -2404,7 +3396,7 @@ component SettingsView inherits Rectangle {
                             Rectangle {
                                 height: 100%;
                                 border-radius: 2px;
-                                background: #F0C75E;
+                                background: Theme.accent;
                                 width: parent.width * clamp(root.update-progress, 0.0, 100.0) / 100.0;
                             }
                         }
@@ -2413,14 +3405,14 @@ component SettingsView inherits Rectangle {
                             if (root.update-can-install && !root.update-busy) : PrimaryButton {
                                 text: L.update-now;
                                 width: 120px;
-                                height: 36px;
+                                height: Theme.control-compact;
                                 fs: 13px;
                                 clicked => { root.update-install(); }
                             }
                             if (root.update-enabled && !root.update-busy && !root.update-can-install) : GhostButton {
                                 text: L.update-check;
                                 width: 200px;
-                                height: 36px;
+                                height: Theme.control-compact;
                                 fs: 13px;
                                 clicked => { root.update-check(); }
                             }
@@ -2429,7 +3421,7 @@ component SettingsView inherits Rectangle {
                 }
                 Text {
                     text: root.status-text;
-                    color: #F0C75E;
+                    color: Theme.accent;
                     font-size: 13px;
                     horizontal-alignment: left;
                     visible: root.status-text != "";
@@ -2444,10 +3436,10 @@ component StatCard inherits Rectangle {
     in property <string> value;
     in property <string> label;
     in property <color> accent: #7C8CF8;
-    background: #161619;
-    border-radius: 14px;
+    background: Theme.surface;
+    border-radius: Theme.radius-card;
     border-width: 1px;
-    border-color: rgba(255, 255, 255, 0.06);
+    border-color: Theme.border;
     horizontal-stretch: 1;
     height: 76px;
     HorizontalLayout {
@@ -2456,20 +3448,20 @@ component StatCard inherits Rectangle {
         spacing: 12px;
         Rectangle {
             width: 10px;
-            height: 36px;
+            height: Theme.control-compact;
             border-radius: 5px;
             background: root.accent;
         }
         Text {
             text: root.value;
-            color: #F5F5F8;
+            color: Theme.text-strong;
             font-size: 26px;
             font-weight: 800;
             vertical-alignment: center;
         }
         Text {
             text: root.label;
-            color: #969CA3;
+            color: Theme.muted;
             font-size: 13px;
             font-weight: 600;
             vertical-alignment: center;
@@ -2493,7 +3485,7 @@ component AddonsView inherits Rectangle {
     callback move-to(string, int);
     callback refresh(string);
 
-    background: #0D0D0D;
+    background: Theme.bg;
     VerticalLayout {
         padding: 32px;
         spacing: 12px;
@@ -2504,12 +3496,12 @@ component AddonsView inherits Rectangle {
                 icon: Ico.back;
                 has-icon: true;
                 width: 104px;
-                height: 36px;
+                height: Theme.control-compact;
                 clicked => { root.back(); }
             }
             Text {
                 text: L.addons-title;
-                color: #F5F5F8;
+                color: Theme.text-strong;
                 font-size: 28px;
                 font-weight: 800;
                 horizontal-alignment: left;
@@ -2526,20 +3518,20 @@ component AddonsView inherits Rectangle {
                     spacing: 12px;
                     StatCard { value: root.stat-total; label: L.addons-stat-total; accent: #7C8CF8; }
                     StatCard { value: root.stat-active; label: L.addons-stat-active; accent: #4ADE80; }
-                    StatCard { value: root.stat-catalogs; label: L.addons-stat-catalogs; accent: #F0C75E; }
+                    StatCard { value: root.stat-catalogs; label: L.addons-stat-catalogs; accent: Theme.accent; }
                 }
                 Text {
                     text: L.addons-add-title;
-                    color: #A9A9B7;
+                    color: Theme.muted;
                     font-size: 13px;
                     font-weight: 700;
                     horizontal-alignment: left;
                 }
                 Rectangle {
-                    background: #161619;
-                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
                     border-width: 1px;
-                    border-color: rgba(255, 255, 255, 0.06);
+                    border-color: Theme.border;
                     HorizontalLayout {
                         padding: 14px;
                         spacing: 10px;
@@ -2547,7 +3539,7 @@ component AddonsView inherits Rectangle {
                             text <=> root.manifest-url;
                             placeholder-text: L.addons-placeholder;
                             horizontal-stretch: 1;
-                            height: 40px;
+                            height: Theme.control;
                             font-size: 14px;
                             accepted(text) => { if (!root.busy) { root.add(root.manifest-url); } }
                         }
@@ -2557,35 +3549,34 @@ component AddonsView inherits Rectangle {
                             has-icon: true;
                             enabled: !root.busy;
                             width: 112px;
-                            height: 40px;
                             clicked => { root.add(root.manifest-url); }
                         }
                     }
                 }
                 Text {
                     text: root.status-text;
-                    color: #F0C75E;
+                    color: Theme.accent;
                     font-size: 13px;
                     horizontal-alignment: left;
                     visible: root.status-text != "";
                 }
                 Text {
                     text: L.addons-installed;
-                    color: #A9A9B7;
+                    color: Theme.muted;
                     font-size: 13px;
                     font-weight: 700;
                     horizontal-alignment: left;
                 }
                 if (root.items.length == 0) : Text {
                     text: L.addons-empty;
-                    color: #969CA3;
+                    color: Theme.muted;
                     font-size: 14px;
                     horizontal-alignment: left;
                 }
                 for a in root.items : Rectangle {
                     height: 116px;
-                    border-radius: 14px;
-                    background: #161619;
+                    border-radius: Theme.radius-card;
+                    background: Theme.surface;
                     border-width: 1px;
                     border-color: a.enabled ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.05);
                     HorizontalLayout {
@@ -2594,12 +3585,12 @@ component AddonsView inherits Rectangle {
                         Rectangle {
                             width: 64px;
                             height: 64px;
-                            border-radius: 14px;
+                            border-radius: Theme.radius-card;
                             background: a.enabled ? #232330 : #1B1B23;
                             clip: true;
                             if (!a.has-logo) : Text {
                                 text: a.initial;
-                                color: #8C8C9C;
+                                color: Theme.muted;
                                 font-size: 26px;
                                 font-weight: 800;
                                 width: 100%;
@@ -2623,7 +3614,7 @@ component AddonsView inherits Rectangle {
                                 spacing: 8px;
                                 Text {
                                     text: a.name;
-                                    color: a.enabled ? #F4F4F8 : #969CA3;
+                                    color: a.enabled ? Theme.text-strong : Theme.muted;
                                     font-size: 17px;
                                     font-weight: 700;
                                     overflow: elide;
@@ -2632,11 +3623,11 @@ component AddonsView inherits Rectangle {
                                 Rectangle {
                                     height: 22px;
                                     width: ver.preferred-width + 16px;
-                                    border-radius: 7px;
+                                    border-radius: Theme.radius-chip;
                                     background: #23232E;
                                     ver := Text {
                                         text: "v" + a.version;
-                                        color: #B0B0BE;
+                                        color: Theme.muted;
                                         font-size: 11px;
                                         font-weight: 600;
                                         horizontal-alignment: center;
@@ -2647,7 +3638,7 @@ component AddonsView inherits Rectangle {
                             }
                             Text {
                                 text: a.description;
-                                color: #969CA3;
+                                color: Theme.muted;
                                 font-size: 13px;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -2659,11 +3650,11 @@ component AddonsView inherits Rectangle {
                                 Rectangle {
                                     height: 22px;
                                     width: 86px;
-                                    border-radius: 7px;
+                                    border-radius: Theme.radius-chip;
                                     background: a.enabled ? #183A2A : #262630;
                                     Text {
                                         text: a.enabled ? L.addons-active : L.addons-disabled;
-                                        color: a.enabled ? #6FE3A1 : #969CA3;
+                                        color: a.enabled ? Theme.positive : Theme.muted;
                                         font-size: 11px;
                                         font-weight: 700;
                                         width: 100%;
@@ -2676,11 +3667,11 @@ component AddonsView inherits Rectangle {
                                 if (a.info != "") : Rectangle {
                                     height: 22px;
                                     width: info.preferred-width + 18px;
-                                    border-radius: 7px;
+                                    border-radius: Theme.radius-chip;
                                     background: #20202B;
                                     info := Text {
                                         text: a.info;
-                                        color: #A9A9B7;
+                                        color: Theme.muted;
                                         font-size: 11px;
                                         font-weight: 600;
                                         horizontal-alignment: center;
@@ -2690,11 +3681,11 @@ component AddonsView inherits Rectangle {
                                 if (a.configurable) : Rectangle {
                                     height: 22px;
                                     width: cfg.preferred-width + 18px;
-                                    border-radius: 7px;
+                                    border-radius: Theme.radius-chip;
                                     background: #20202B;
                                     cfg := Text {
                                         text: L.addons-configurable;
-                                        color: #A9A9B7;
+                                        color: Theme.muted;
                                         font-size: 11px;
                                         font-weight: 600;
                                         horizontal-alignment: center;
@@ -2704,7 +3695,7 @@ component AddonsView inherits Rectangle {
                                 if (a.p2p) : Rectangle {
                                     height: 22px;
                                     width: 46px;
-                                    border-radius: 7px;
+                                    border-radius: Theme.radius-chip;
                                     background: #2A2440;
                                     Text {
                                         text: "P2P";
@@ -2721,7 +3712,7 @@ component AddonsView inherits Rectangle {
                             }
                             Text {
                                 text: a.url;
-                                color: #63636F;
+                                color: Theme.muted;
                                 font-size: 11px;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -2736,26 +3727,37 @@ component AddonsView inherits Rectangle {
                                     text: "";
                                     icon: Ico.arrow-up;
                                     has-icon: true;
+                                    enabled: !a.first;
                                     min-w: 34px;
                                     width: 34px;
-                                    height: 32px;
+                                    height: Theme.control-small;
                                     clicked => { root.move-to(a.url, -1); }
                                 }
                                 GhostButton {
                                     text: "";
                                     icon: Ico.arrow-down;
                                     has-icon: true;
+                                    enabled: !a.last;
                                     min-w: 34px;
                                     width: 34px;
-                                    height: 32px;
+                                    height: Theme.control-small;
                                     clicked => { root.move-to(a.url, 1); }
                                 }
+                                Rectangle { horizontal-stretch: 1; }
+                                Switch {
+                                    checked: a.enabled;
+                                    toggled => { root.toggle(a.url); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
                                 GhostButton {
                                     text: L.addons-refresh;
                                     icon: Ico.refresh;
                                     has-icon: true;
-                                    width: 114px;
-                                    height: 32px;
+                                    width: 98px;
+                                    height: Theme.control-small;
+                                    fs: 13px;
                                     clicked => { root.refresh(a.url); }
                                 }
                                 GhostButton {
@@ -2763,24 +3765,10 @@ component AddonsView inherits Rectangle {
                                     icon: Ico.trash;
                                     has-icon: true;
                                     danger: true;
-                                    width: 104px;
-                                    height: 32px;
+                                    width: 82px;
+                                    height: Theme.control-small;
+                                    fs: 13px;
                                     clicked => { root.remove(a.url); }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Rectangle { horizontal-stretch: 1; }
-                                Text {
-                                    text: a.enabled ? L.addons-active : L.addons-disabled;
-                                    color: a.enabled ? #6FE3A1 : #969CA3;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-                                Switch {
-                                    checked: a.enabled;
-                                    toggled => { root.toggle(a.url); }
                                 }
                             }
                         }
@@ -2800,12 +3788,12 @@ export component AppWindow inherits Window {
     preferred-height: 800px;
     in-out property <image> app-icon;
     icon: root.app-icon;
-    background: #0D0D0D;
+    background: Theme.bg;
     default-font-family: "JetBrains Sans";
     default-font-size: 14px;
     forward-focus: keys;
 
-    // 0 = login, 1 = home, 2 = search, 3 = library, 4 = detail, 5 = streams, 6 = settings, 7 = addons, 8 = continue
+    // 0 = login, 1 = home, 2 = search, 3 = library, 4 = detail, 5 = streams, 6 = settings, 7 = addons, 8 = continue, 9 = calendar
     in-out property <int> page: 0;
     in-out property <string> email;
     in-out property <string> password;
@@ -2820,8 +3808,6 @@ export component AppWindow inherits Window {
     in property <string> login-status;
     in property <string> login-error;
     in property <bool> login-busy;
-    in property <string> login-device-code;
-    in property <bool> login-device-open;
     // home
     in property <bool> home-loading;
     in property <bool> home-empty;
@@ -2829,7 +3815,26 @@ export component AppWindow inherits Window {
     in property <bool> continue-loading;
     in property <bool> continue-empty;
     in property <[ContinueItem]> continue-cards;
+    // calendar
+    in property <[CalendarWeek]> calendar-weeks;
+    in property <[string]> calendar-weekdays;
+    in property <string> calendar-month-label;
+    in property <string> calendar-day-title;
+    in property <string> calendar-day-count;
+    in property <string> calendar-next-label;
+    in property <string> calendar-summary;
+    in property <string> calendar-empty-text;
+    in property <bool> calendar-loading;
+    in property <bool> calendar-empty;
+    in property <bool> calendar-can-prev;
+    in property <bool> calendar-can-next;
+    in property <[CalendarEpisodeItem]> calendar-episodes;
+    // First few Continue tiles for Home; the Continue page gets all of them.
+    in property <[ContinueItem]> home-continue-cards;
     in property <[Section]> home-sections;
+    in property <[HomeLayoutItem]> home-layout;
+    in property <bool> home-continue-visible: true;
+    in property <int> home-continue-index: 0;
     // search
     in property <string> search-status;
     in property <[Section]> search-sections;
@@ -2866,9 +3871,21 @@ export component AppWindow inherits Window {
     in property <int> gpu-index;
     in property <int> buffer-mb: 192;
     in property <int> readahead-secs: 30;
+    in property <bool> tray-enabled;
+    in property <bool> close-to-tray;
+    in property <bool> calendar-include-watching: true;
+    in property <bool> calendar-include-library;
     in-out property <string> settings-server-url;
+    in-out property <string> floppy-url;
+    in-out property <string> floppy-token;
+    in property <string> floppy-status;
+    in property <string> floppy-status-tone;
+    in property <bool> floppy-connected;
+    in property <bool> floppy-busy;
     in property <string> settings-status;
     in property <string> account-text;
+    in property <bool> account-connected;
+    in property <string> account-server;
     in property <string> version-text;
     // app update
     in property <bool> update-banner-visible;
@@ -2894,11 +3911,16 @@ export component AppWindow inherits Window {
     callback save-server();
     callback reset-server();
     callback lang-toggle();
-    callback open-device-page();
-    callback device-cancel();
     callback sign-out();
     callback home-refresh();
     callback continue-refresh();
+    callback calendar-refresh();
+    callback calendar-prev-month();
+    callback calendar-next-month();
+    callback calendar-today();
+    callback calendar-day-picked(int);
+    callback calendar-next-airing();
+    callback calendar-open(string);
     callback library-refresh();
     callback update-install();
     callback update-check();
@@ -2923,8 +3945,18 @@ export component AppWindow inherits Window {
     callback gpu-picked(int);
     callback buffer-mb-picked(int);
     callback readahead-picked(int);
+    callback tray-enabled-toggle();
+    callback close-to-tray-toggle();
+    callback calendar-include-watching-toggle();
+    callback calendar-include-library-toggle();
+    callback home-layout-move(string, int);
+    callback home-layout-toggle(string);
+    callback home-layout-reset();
     callback settings-save-server(string);
     callback settings-reset-server();
+    callback floppy-connect(string, string);
+    callback floppy-sync();
+    callback floppy-disconnect();
     callback addons-back();
     callback addon-add(string);
     callback addon-toggle(string);
@@ -2954,25 +3986,21 @@ export component AppWindow inherits Window {
         status-text: root.login-status;
         error-text: root.login-error;
         busy: root.login-busy;
-        device-code: root.login-device-code;
-        device-open-visible: root.login-device-open;
         sign-in => { root.sign-in(); }
         sign-up => { root.sign-up(); }
         guest => { root.guest(); }
         save-server => { root.save-server(); }
         reset-server => { root.reset-server(); }
         lang-toggle => { root.lang-toggle(); }
-        open-device-page => { root.open-device-page(); }
-        device-cancel => { root.device-cancel(); }
     }
 
     if (root.page != 0) : Rectangle {
-        background: #0D0D0D;
+        background: Theme.bg;
         HorizontalLayout {
             spacing: 0px;
             Rectangle {
                 width: 232px;
-                background: #111112;
+                background: Theme.sidebar;
                 border-width: 1px;
                 border-color: rgba(255, 255, 255, 0.05);
                 VerticalLayout {
@@ -3013,6 +4041,12 @@ export component AppWindow inherits Window {
                         clicked => { root.navigate(8); }
                     }
                     NavButton {
+                        label: L.nav-calendar;
+                        icon: Ico.calendar;
+                        active: root.page == 9;
+                        clicked => { root.navigate(9); }
+                    }
+                    NavButton {
                         label: L.nav-search;
                         icon: Ico.search;
                         active: root.page == 2;
@@ -3039,7 +4073,7 @@ export component AppWindow inherits Window {
                     // horizontal axis).
                     Rectangle {
                         height: 46px;
-                        border-radius: 12px;
+                        border-radius: Theme.radius-control;
                         border-width: 1px;
                         border-color: account-ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.06);
                         background: account-ta.has-hover ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.04);
@@ -3053,7 +4087,7 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 24px;
                                 height: 24px;
-                                border-radius: 12px;
+                                border-radius: Theme.radius-control;
                                 background: rgba(255, 255, 255, 0.10);
                                 Image {
                                     source: Ico.logo;
@@ -3092,7 +4126,7 @@ export component AppWindow inherits Window {
             }
             Rectangle {
                 horizontal-stretch: 1;
-                background: #0D0D0D;
+                background: Theme.bg;
                 VerticalLayout {
                     spacing: 0px;
                     if (root.update-banner-visible) : UpdateBar {
@@ -3106,8 +4140,10 @@ export component AppWindow inherits Window {
                     }
                 if (root.page == 1) : HomeView {
                     vertical-stretch: 1;
-                    continue-cards: root.continue-cards;
+                    continue-cards: root.home-continue-cards;
                     sections: root.home-sections;
+                    continue-visible: root.home-continue-visible;
+                    continue-index: root.home-continue-index;
                     status-text: root.home-status;
                     loading: root.home-loading;
                     empty: root.home-empty;
@@ -3122,6 +4158,29 @@ export component AppWindow inherits Window {
                     empty: root.continue-empty;
                     card-picked(key) => { root.card-picked(key); }
                     refresh => { root.continue-refresh(); }
+                }
+                if (root.page == 9) : CalendarView {
+                    vertical-stretch: 1;
+                    calendar-weeks: root.calendar-weeks;
+                    calendar-weekdays: root.calendar-weekdays;
+                    calendar-month-label: root.calendar-month-label;
+                    calendar-day-title: root.calendar-day-title;
+                    calendar-day-count: root.calendar-day-count;
+                    calendar-next-label: root.calendar-next-label;
+                    calendar-summary: root.calendar-summary;
+                    calendar-empty-text: root.calendar-empty-text;
+                    calendar-loading: root.calendar-loading;
+                    calendar-empty: root.calendar-empty;
+                    calendar-can-prev: root.calendar-can-prev;
+                    calendar-can-next: root.calendar-can-next;
+                    calendar-episodes: root.calendar-episodes;
+                    calendar-refresh => { root.calendar-refresh(); }
+                    calendar-prev-month => { root.calendar-prev-month(); }
+                    calendar-next-month => { root.calendar-next-month(); }
+                    calendar-today => { root.calendar-today(); }
+                    calendar-day-picked(d) => { root.calendar-day-picked(d); }
+                    calendar-next-airing => { root.calendar-next-airing(); }
+                    calendar-open(id) => { root.calendar-open(id); }
                 }
                 if (root.page == 2) : SearchView {
                     vertical-stretch: 1;
@@ -3183,6 +4242,8 @@ export component AppWindow inherits Window {
                 if (root.page == 6) : SettingsView {
                     vertical-stretch: 1;
                     account-text: root.account-text;
+                    account-connected: root.account-connected;
+                    account-server: root.account-server;
                     version-text: root.version-text;
                     is-guest: root.is-guest;
                     lang-da-label: "Dansk";
@@ -3193,6 +4254,14 @@ export component AppWindow inherits Window {
                     gpu-index: root.gpu-index;
                     buffer-mb: root.buffer-mb;
                     readahead-secs: root.readahead-secs;
+                    tray-enabled: root.tray-enabled;
+                    close-to-tray: root.close-to-tray;
+                    tray-enabled-toggle => { root.tray-enabled-toggle(); }
+                    close-to-tray-toggle => { root.close-to-tray-toggle(); }
+                    calendar-include-watching: root.calendar-include-watching;
+                    calendar-include-library: root.calendar-include-library;
+                    calendar-include-watching-toggle => { root.calendar-include-watching-toggle(); }
+                    calendar-include-library-toggle => { root.calendar-include-library-toggle(); }
                     server-url <=> root.settings-server-url;
                     status-text: root.settings-status;
                     update-status: root.update-status;
@@ -3209,8 +4278,21 @@ export component AppWindow inherits Window {
                     readahead-picked(secs) => { root.readahead-picked(secs); }
                     save-server(url) => { root.settings-save-server(url); }
                     reset-server => { root.settings-reset-server(); }
+                    floppy-url <=> root.floppy-url;
+                    floppy-token <=> root.floppy-token;
+                    floppy-status: root.floppy-status;
+                    floppy-status-tone: root.floppy-status-tone;
+                    floppy-connected: root.floppy-connected;
+                    floppy-busy: root.floppy-busy;
+                    floppy-connect(url, token) => { root.floppy-connect(url, token); }
+                    floppy-sync => { root.floppy-sync(); }
+                    floppy-disconnect => { root.floppy-disconnect(); }
                     sign-out => { root.sign-out(); }
                     open-addons => { root.open-addons(); }
+                    home-layout: root.home-layout;
+                    home-layout-move(key, delta) => { root.home-layout-move(key, delta); }
+                    home-layout-toggle(key) => { root.home-layout-toggle(key); }
+                    home-layout-reset => { root.home-layout-reset(); }
                 }
                 if (root.page == 7) : AddonsView {
                     vertical-stretch: 1;
@@ -3250,7 +4332,7 @@ component TrackRow inherits Rectangle {
         spacing: 8px * root.k;
         Text {
             text: root.text;
-            color: root.selected ? #111111 : #F2F2F6;
+            color: root.selected ? #111111 : Theme.text;
             font-size: 14px * root.k;
             font-weight: root.selected ? 700 : 500;
             vertical-alignment: center;
@@ -3285,7 +4367,7 @@ component CueRow inherits Rectangle {
         spacing: 10px * root.k;
         Text {
             text: root.time;
-            color: #F0C75E;
+            color: Theme.accent;
             font-size: 12px * root.k;
             font-weight: 700;
             vertical-alignment: center;
@@ -3445,7 +4527,7 @@ export component PlayerBar inherits Window {
                     }
                     if ((root.menu == 1 && root.audio-tracks.length == 0) || (root.menu == 2 && root.subtitle-tracks.length == 0)) : Text {
                         text: root.labels.no-tracks;
-                        color: #9393A0;
+                        color: Theme.muted;
                         font-size: 13px * root.bar-k;
                         horizontal-alignment: left;
                     }
@@ -3454,7 +4536,7 @@ export component PlayerBar inherits Window {
                         cross-axis-alignment: center;
                         Text {
                             text: root.labels.delay + ": " + root.sub-delay-text;
-                            color: #B9B9C4;
+                            color: Theme.text;
                             font-size: 13px * root.bar-k;
                             vertical-alignment: center;
                         }
@@ -3491,7 +4573,7 @@ export component PlayerBar inherits Window {
                         cross-axis-alignment: center;
                         Text {
                             text: root.labels.auto-sync;
-                            color: #F2F2F6;
+                            color: Theme.text;
                             font-size: 14px * root.bar-k;
                             font-weight: 700;
                             vertical-alignment: center;
@@ -3518,7 +4600,7 @@ export component PlayerBar inherits Window {
                     }
                     if (root.menu == 2 && root.sync-status != "") : Text {
                         text: root.sync-status;
-                        color: root.sync-error ? #FF8A80 : #9C9CA8;
+                        color: root.sync-error ? Theme.negative : Theme.muted;
                         font-size: 12px * root.bar-k;
                         horizontal-alignment: left;
                         overflow: elide;

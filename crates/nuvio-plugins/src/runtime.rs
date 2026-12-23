@@ -6,7 +6,7 @@ use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
@@ -19,6 +19,50 @@ const TMDB_CACHE_TTL: Duration = Duration::from_secs(900);
 const TMDB_CACHE_MAX_ENTRIES: usize = 96;
 const TMDB_CACHE_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const PLUGIN_EXEC_DEADLINE: Duration = Duration::from_secs(25);
+
+/// Cooperative cancellation shared by a stream search and its plugin runs.
+#[derive(Debug)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.as_mut().await;
+        }
+    }
+}
 
 static PLUGIN_SEMAPHORE: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_PLUGINS));
@@ -59,7 +103,18 @@ struct CachedTmdbEntry {
 
 struct AsyncInFlightSlot {
     result: Mutex<Option<String>>,
+    aborted: AtomicBool,
     notify: Notify,
+}
+
+impl AsyncInFlightSlot {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            aborted: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
 }
 
 static TMDB_RESPONSE_CACHE: LazyLock<Mutex<HashMap<String, CachedTmdbEntry>>> =
@@ -67,6 +122,48 @@ static TMDB_RESPONSE_CACHE: LazyLock<Mutex<HashMap<String, CachedTmdbEntry>>> =
 
 static TMDB_INFLIGHT: LazyLock<Mutex<HashMap<String, Arc<AsyncInFlightSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Removes a TMDB single-flight entry when the leader ends, including when the
+/// request future is cancelled. Waiters are woken and retry with a new leader.
+struct TmdbLeaderGuard {
+    cache_key: String,
+    slot: Arc<AsyncInFlightSlot>,
+}
+
+impl Drop for TmdbLeaderGuard {
+    fn drop(&mut self) {
+        {
+            let mut inflight = TMDB_INFLIGHT.lock().expect("tmdb inflight");
+            if inflight
+                .get(&self.cache_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                inflight.remove(&self.cache_key);
+            }
+        }
+        if self.slot.result.lock().expect("slot").is_none() {
+            self.slot.aborted.store(true, Ordering::Release);
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+async fn wait_for_tmdb_slot(slot: &AsyncInFlightSlot) -> Option<String> {
+    loop {
+        // Register before checking the slot, so a leader that finishes or is
+        // cancelled between the check and the await cannot lose the wakeup.
+        let notified = slot.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(payload) = slot.result.lock().expect("slot").clone() {
+            return Some(payload);
+        }
+        if slot.aborted.load(Ordering::Acquire) {
+            return None;
+        }
+        notified.as_mut().await;
+    }
+}
 
 static IMDB_TO_TMDB_CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -138,15 +235,17 @@ fn cache_tmdb_payload(cache_key: String, payload: serde_json::Value) {
     );
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PluginExecOptions {
     pub use_shared_tmdb_cache: bool,
+    pub cancel: Option<Arc<CancelToken>>,
 }
 
 impl Default for PluginExecOptions {
     fn default() -> Self {
         Self {
             use_shared_tmdb_cache: true,
+            cancel: None,
         }
     }
 }
@@ -487,10 +586,25 @@ impl PluginRuntime {
         args: PluginCallArgs,
         exec_opts: PluginExecOptions,
     ) -> Result<Vec<PluginStreamResult>> {
-        let _permit = PLUGIN_SEMAPHORE
-            .acquire()
-            .await
-            .map_err(|e| PluginError::Js(e.to_string()))?;
+        let cancel = exec_opts.cancel.clone();
+        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Ok(Vec::new());
+        }
+        let _permit = match &cancel {
+            Some(token) => tokio::select! {
+                permit = PLUGIN_SEMAPHORE.acquire() => {
+                    permit.map_err(|e| PluginError::Js(e.to_string()))?
+                },
+                _ = token.cancelled() => return Ok(Vec::new()),
+            },
+            None => PLUGIN_SEMAPHORE
+                .acquire()
+                .await
+                .map_err(|e| PluginError::Js(e.to_string()))?,
+        };
+        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Ok(Vec::new());
+        }
 
         tokio::task::spawn_blocking(move || {
             Self::execute_sync_with_options(
@@ -637,7 +751,14 @@ impl PluginRuntime {
         rt.set_max_stack_size(2 * 1024 * 1024);
 
         let deadline = Instant::now() + PLUGIN_EXEC_DEADLINE;
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+        let cancel = exec_opts.cancel.clone();
+        let cancel_interrupt = cancel.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            Instant::now() >= deadline
+                || cancel_interrupt
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+        })));
 
         let ctx = Context::full(&rt).map_err(|e| PluginError::Js(e.to_string()))?;
         let (tx, rx) = std::sync::mpsc::channel::<HostEvent>();
@@ -667,6 +788,9 @@ impl PluginRuntime {
         drain_pending_jobs(&ctx);
 
         loop {
+            if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                break;
+            }
             let (done, pending_fetches, pending_timers) = {
                 let b = host.borrow();
                 (
@@ -681,9 +805,13 @@ impl PluginRuntime {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let ev = match rx.recv_timeout(remaining) {
+            // Wake regularly so a cancelled search stops even while it waits
+            // for a slow fetch or timer.
+            let wait = remaining.min(Duration::from_millis(100));
+            let ev = match rx.recv_timeout(wait) {
                 Ok(e) => e,
-                Err(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
 
             let mut batch = vec![ev];
@@ -864,7 +992,7 @@ fn register_host_functions<'js>(
         let f = Function::new(
             ctx.clone(),
             move |url: String, method: String, headers_json: String, body: String, redirect: String| -> f64 {
-                let (id, tx, tmdb_key, use_cache) = {
+                let (id, tx, tmdb_key, use_cache, cancel) = {
                     let mut b = h.borrow_mut();
                     let id = b.next_async_id;
                     b.next_async_id += 1;
@@ -874,19 +1002,39 @@ fn register_host_functions<'js>(
                         b.event_tx.clone(),
                         b.tmdb_api_key.clone(),
                         b.exec_opts.use_shared_tmdb_cache,
+                        b.exec_opts.cancel.clone(),
                     )
                 };
                 PLUGIN_HTTP_RT.spawn(async move {
-                    let payload_json = execute_http_async(
-                        &url,
-                        &method,
-                        &headers_json,
-                        &body,
-                        &redirect,
-                        &tmdb_key,
-                        use_cache,
-                    )
-                    .await;
+                    if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                        return;
+                    }
+                    let payload_json = match &cancel {
+                        Some(token) => tokio::select! {
+                            payload = execute_http_async(
+                                &url,
+                                &method,
+                                &headers_json,
+                                &body,
+                                &redirect,
+                                &tmdb_key,
+                                use_cache,
+                            ) => payload,
+                            _ = token.cancelled() => return,
+                        },
+                        None => {
+                            execute_http_async(
+                                &url,
+                                &method,
+                                &headers_json,
+                                &body,
+                                &redirect,
+                                &tmdb_key,
+                                use_cache,
+                            )
+                            .await
+                        }
+                    };
                     let _ = tx.send(HostEvent::FetchDone { id, payload_json });
                 });
                 id as f64
@@ -992,7 +1140,8 @@ pub async fn resolve_imdb_to_tmdb(
     found
 }
 
-/// Pre-warms TMDB metadata once in the shared single-flight cache before spawning concurrent plugins.
+/// Warms TMDB metadata in the shared single-flight cache so concurrent plugins share one lookup.
+/// Callers can run it concurrently with the plugins.
 pub async fn prefetch_tmdb_for_plugins(
     tmdb_id: &str,
     media_type: &str,
@@ -1140,63 +1289,63 @@ async fn execute_http_async(
             };
         }
 
-        {
-            let mut cache = TMDB_RESPONSE_CACHE.lock().expect("tmdb cache");
-            if let Some(entry) = cache.get(&cache_key) {
-                if Instant::now() < entry.expires_at {
-                    TMDB_SHARED_HITS.fetch_add(1, Ordering::Relaxed);
-                    let mut cloned = entry.payload_template.clone();
-                    if let Some(obj) = cloned.as_object_mut() {
-                        obj.insert("url".to_string(), serde_json::Value::String(url.to_string()));
-                    }
-                    return cloned.to_string();
-                }
-                cache.remove(&cache_key);
-            }
-        }
-
-        let (slot, is_leader) = {
-            let mut inflight = TMDB_INFLIGHT.lock().expect("tmdb inflight");
-            if let Some(existing) = inflight.get(&cache_key) {
-                (Arc::clone(existing), false)
-            } else {
-                let created = Arc::new(AsyncInFlightSlot {
-                    result: Mutex::new(None),
-                    notify: Notify::new(),
-                });
-                inflight.insert(cache_key.clone(), Arc::clone(&created));
-                (created, true)
-            }
-        };
-
-        if is_leader {
-            TMDB_UPSTREAM_CALLS.fetch_add(1, Ordering::Relaxed);
-            let res_val =
-                perform_raw_http_async(&fetch_url, method, headers_json, body, redirect).await;
-            let serialized = match &res_val {
-                Ok(v) => v.to_string(),
-                Err(err) => error_json(&fetch_url, err),
-            };
-            if let Ok(v) = res_val
-                && v.get("ok").and_then(|o| o.as_bool()) == Some(true)
-            {
-                cache_tmdb_payload(cache_key.clone(), v);
-            }
-            {
-                *slot.result.lock().expect("slot") = Some(serialized.clone());
-                slot.notify.notify_waiters();
-            }
-            TMDB_INFLIGHT.lock().expect("tmdb inflight").remove(&cache_key);
-            return serialized;
-        }
-
-        TMDB_SHARED_HITS.fetch_add(1, Ordering::Relaxed);
         loop {
-            let notified = slot.notify.notified();
-            if let Some(payload) = slot.result.lock().expect("slot").clone() {
+            {
+                let mut cache = TMDB_RESPONSE_CACHE.lock().expect("tmdb cache");
+                if let Some(entry) = cache.get(&cache_key) {
+                    if Instant::now() < entry.expires_at {
+                        TMDB_SHARED_HITS.fetch_add(1, Ordering::Relaxed);
+                        let mut cloned = entry.payload_template.clone();
+                        if let Some(obj) = cloned.as_object_mut() {
+                            obj.insert(
+                                "url".to_string(),
+                                serde_json::Value::String(url.to_string()),
+                            );
+                        }
+                        return cloned.to_string();
+                    }
+                    cache.remove(&cache_key);
+                }
+            }
+
+            let (slot, is_leader) = {
+                let mut inflight = TMDB_INFLIGHT.lock().expect("tmdb inflight");
+                if let Some(existing) = inflight.get(&cache_key) {
+                    (Arc::clone(existing), false)
+                } else {
+                    let created = Arc::new(AsyncInFlightSlot::new());
+                    inflight.insert(cache_key.clone(), Arc::clone(&created));
+                    (created, true)
+                }
+            };
+
+            if is_leader {
+                let _leader = TmdbLeaderGuard {
+                    cache_key: cache_key.clone(),
+                    slot: Arc::clone(&slot),
+                };
+                TMDB_UPSTREAM_CALLS.fetch_add(1, Ordering::Relaxed);
+                let res_val =
+                    perform_raw_http_async(&fetch_url, method, headers_json, body, redirect).await;
+                let serialized = match &res_val {
+                    Ok(v) => v.to_string(),
+                    Err(err) => error_json(&fetch_url, err),
+                };
+                if let Ok(v) = res_val
+                    && v.get("ok").and_then(|o| o.as_bool()) == Some(true)
+                {
+                    cache_tmdb_payload(cache_key.clone(), v);
+                }
+                *slot.result.lock().expect("slot") = Some(serialized.clone());
+                return serialized;
+            }
+
+            TMDB_SHARED_HITS.fetch_add(1, Ordering::Relaxed);
+            if let Some(payload) = wait_for_tmdb_slot(&slot).await {
                 return payload;
             }
-            notified.await;
+            // The leader was cancelled before it finished; retry the cache lookup
+            // and start a fresh upstream request.
         }
     }
 
@@ -1299,5 +1448,80 @@ mod tests {
         let streams = PluginRuntime::execute_sync(code, "demo", r#"{"quality":"4K"}"#, "", &args).unwrap();
         assert_eq!(streams[0].name.as_deref(), Some("demo:4K"));
         assert_eq!(streams[0].quality.as_deref(), Some("4K"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_plugin_stops_without_waiting_for_timer() {
+        let code = r#"
+            function getStreams() {
+                return new Promise(function(resolve) {
+                    setTimeout(function() {
+                        resolve([{ name: 'Late', url: 'https://cdn.example/late.m3u8' }]);
+                    }, 5000);
+                });
+            }
+        "#;
+        let cancel = Arc::new(CancelToken::new());
+        let cancel_task = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_task.cancel();
+        });
+        let args = PluginCallArgs {
+            tmdb_id: "603".into(),
+            media_type: "movie".into(),
+            season: None,
+            episode: None,
+        };
+        let started = Instant::now();
+        let streams = PluginRuntime::execute_plugin_with_options(
+            code.into(),
+            "cancel_test".into(),
+            "{}".into(),
+            String::new(),
+            args,
+            PluginExecOptions {
+                cancel: Some(cancel),
+                ..PluginExecOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(streams.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_tmdb_leader_releases_waiters() {
+        let cache_key = "/tv/999001?language=pt-BR".to_string();
+        let slot = Arc::new(AsyncInFlightSlot::new());
+        TMDB_INFLIGHT
+            .lock()
+            .expect("tmdb inflight")
+            .insert(cache_key.clone(), Arc::clone(&slot));
+        let leader = TmdbLeaderGuard {
+            cache_key: cache_key.clone(),
+            slot: Arc::clone(&slot),
+        };
+        let waiter_slot = Arc::clone(&slot);
+        let waiter = tokio::spawn(async move { wait_for_tmdb_slot(&waiter_slot).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(leader);
+        let waited = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should wake")
+            .expect("waiter join");
+        assert!(waited.is_none());
+        assert!(slot.aborted.load(Ordering::Acquire));
+        assert!(
+            !TMDB_INFLIGHT
+                .lock()
+                .expect("tmdb inflight")
+                .contains_key(&cache_key)
+        );
     }
 }

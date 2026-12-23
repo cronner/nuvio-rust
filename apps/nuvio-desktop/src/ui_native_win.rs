@@ -6,11 +6,10 @@
 #![allow(non_snake_case)]
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Msg, NavAction, VideoAction};
+use super::{Msg, NavAction, TrayAction, UiSender, VideoAction};
 
 pub type Hwnd = isize;
 
@@ -49,10 +48,10 @@ struct MinMaxInfo {
     max_track_size: [i32; 2],
 }
 
-// Smallest usable main window (logical pixels, scaled by the window DPI):
-// below this the video and the player bar get unrealistically small.
-const MIN_MAIN_W: i32 = 640;
-const MIN_MAIN_H: i32 = 440;
+// Smallest usable main window (logical pixels, scaled by the window DPI).
+// 960x620 keeps the sidebar plus every page layout usable without clipping.
+const MIN_MAIN_W: i32 = 960;
+const MIN_MAIN_H: i32 = 620;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -92,6 +91,29 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn SetWindowRgn(hwnd: Hwnd, rgn: isize, redraw: i32) -> i32;
     fn GetLocalTime(st: *mut WinSystemTime);
+    fn LoadImageW(
+        hinst: isize,
+        name: *const u16,
+        type_: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> isize;
+    fn LoadIconW(hinst: isize, name: *const u16) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+    fn DestroyMenu(menu: isize) -> i32;
+    fn TrackPopupMenu(
+        menu: isize,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: Hwnd,
+        rect: *const Rect,
+    ) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -104,6 +126,21 @@ unsafe extern "system" {
         w: i32,
         h: i32,
     ) -> isize;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+    fn SystemTimeToTzSpecificLocalTime(
+        time_zone: *const core::ffi::c_void,
+        universal: *const WinSystemTime,
+        local: *mut WinSystemTime,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
 }
 
 const GWLP_WNDPROC: i32 = -4;
@@ -141,6 +178,36 @@ const HTBOTTOM: isize = 15;
 const HTBOTTOMLEFT: isize = 16;
 const HTBOTTOMRIGHT: isize = 17;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_MINIMIZE: usize = 0xF020;
+const SC_MASK: usize = 0xFFF0;
+const WM_NULL: u32 = 0;
+const WM_CONTEXTMENU: u32 = 0x007B;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_APP: u32 = 0x8000;
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const TRAY_ICON_ID: u32 = 1;
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIF_MESSAGE: u32 = 1;
+const NIF_ICON: u32 = 2;
+const NIF_TIP: u32 = 4;
+const IMAGE_ICON: u32 = 1;
+const LR_SHARED: u32 = 0x8000;
+const SM_CXSMICON: i32 = 49;
+const SM_CYSMICON: i32 = 50;
+const IDI_APPLICATION: usize = 32512;
+const TRAY_RESOURCE_ICON: usize = 1;
+const MF_STRING: u32 = 0;
+const MF_SEPARATOR: u32 = 0x0800;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_BOTTOMALIGN: u32 = 0x0020;
+const TPM_RETURNCMD: u32 = 0x0100;
+const TRAY_MENU_OPEN: u32 = 1;
+const TRAY_MENU_EXIT: u32 = 2;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_APPCOMMAND: u32 = 0x0319;
 const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
@@ -149,6 +216,7 @@ const XBUTTON1: u16 = 1;
 const XBUTTON2: u16 = 2;
 const SW_RESTORE: i32 = 9;
 const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
 const SW_SHOWNA: i32 = 8;
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
@@ -174,9 +242,64 @@ struct Hook {
     kind: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    hwnd: Hwnd,
+    u_id: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: isize,
+    sz_tip: [u16; 128],
+    dw_state: u32,
+    dw_state_mask: u32,
+    sz_info: [u16; 256],
+    u_timeout_or_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: Guid,
+    h_balloon_icon: isize,
+}
+
+impl NotifyIconDataW {
+    fn new(hwnd: Hwnd) -> Self {
+        Self {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            hwnd,
+            u_id: TRAY_ICON_ID,
+            u_flags: 0,
+            u_callback_message: 0,
+            h_icon: 0,
+            sz_tip: [0; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0; 64],
+            dw_info_flags: 0,
+            guid_item: Guid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            },
+            h_balloon_icon: 0,
+        }
+    }
+}
+
 static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
-static SENDER: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+static SENDER: Mutex<Option<UiSender>> = Mutex::new(None);
 static PLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BAR_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 // Wheel delta left over from high-resolution wheels / touchpads (one notch = 120).
@@ -196,6 +319,21 @@ static BANNER_W: AtomicU32 = AtomicU32::new(0);
 static BANNER_H: AtomicU32 = AtomicU32::new(0);
 static VIDEO_HOST: AtomicIsize = AtomicIsize::new(0);
 static MPV_CHILD: AtomicIsize = AtomicIsize::new(0);
+// Tray icon state. The icon is registered on the main window's hook, so the
+// tray callback (WM_TRAY_CALLBACK) arrives in the same wndproc.
+static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+static TRAY_LANG_EN: AtomicBool = AtomicBool::new(false);
+static TRAY_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// True only when the tray setting is on AND the icon is actually registered.
+/// Minimize/close may never hide the window without a tray icon to restore it.
+fn tray_armed() -> bool {
+    TRAY_ENABLED.load(Ordering::SeqCst) && TRAY_ADDED.load(Ordering::SeqCst)
+}
 
 pub fn epoch_ms() -> u64 {
     SystemTime::now()
@@ -225,6 +363,40 @@ pub fn local_date() -> Option<(i32, i32, i32)> {
     Some((st.year as i32, st.month as i32, st.day as i32))
 }
 
+/// Local calendar date for a UTC Unix timestamp in milliseconds, using the
+/// Windows time-zone rules (including daylight saving) for that moment.
+pub fn local_date_at(epoch_ms: i64) -> Option<(i32, i32, i32)> {
+    let secs = epoch_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = super::civil_from_days(days);
+    let utc = WinSystemTime {
+        year: year as u16,
+        month: month as u16,
+        day_of_week: 0,
+        day: day as u16,
+        hour: (rem / 3600) as u16,
+        minute: ((rem % 3600) / 60) as u16,
+        second: (rem % 60) as u16,
+        milliseconds: 0,
+    };
+    let mut local = WinSystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    if ok == 0 || local.year == 0 || local.month == 0 || local.day == 0 {
+        return Some((year, month, day));
+    }
+    Some((local.year as i32, local.month as i32, local.day as i32))
+}
+
 /// Marks new user activity (click, wheel, key, resize, move, or real mouse
 /// movement sampled in `tick_player`). Resets the idle timer of the bar.
 pub fn touch() {
@@ -250,19 +422,19 @@ pub fn hwnd_from_window(window: &slint::Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = window.window_handle();
     match handle.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as isize,
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
         _ => 0,
     }
 }
 
-fn hook(hwnd: Hwnd, kind: u8, tx: Sender<Msg>) {
+fn hook(hwnd: Hwnd, kind: u8, tx: UiSender) {
     if hwnd == 0 {
         return;
     }
-    if let Ok(mut guard) = SENDER.lock() {
-        if guard.is_none() {
-            *guard = Some(tx);
-        }
+    if let Ok(mut guard) = SENDER.lock()
+        && guard.is_none()
+    {
+        *guard = Some(tx);
     }
     {
         let hooks = match HOOKS.lock() {
@@ -276,21 +448,21 @@ fn hook(hwnd: Hwnd, kind: u8, tx: Sender<Msg>) {
     unsafe {
         let proc_ptr: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize = wndproc;
         let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ptr as usize as isize);
-        if prev != 0 {
-            if let Ok(mut hooks) = HOOKS.lock() {
-                hooks.push(Hook {
-                    hwnd,
-                    old: prev,
-                    kind,
-                });
-            }
+        if prev != 0
+            && let Ok(mut hooks) = HOOKS.lock()
+        {
+            hooks.push(Hook {
+                hwnd,
+                old: prev,
+                kind,
+            });
         }
     }
 }
 
 /// Main app window: mouse back/forward buttons, and wheel = volume while a
 /// video plays. All other messages go to winit/Slint as before.
-pub fn install_shell_hook(hwnd: Hwnd, tx: Sender<Msg>) {
+pub fn install_shell_hook(hwnd: Hwnd, tx: UiSender) {
     if hwnd != 0 {
         SHELL_HWND.store(hwnd, Ordering::SeqCst);
     }
@@ -299,7 +471,7 @@ pub fn install_shell_hook(hwnd: Hwnd, tx: Sender<Msg>) {
 
 /// Player bar window: mouse back/forward, and wheel = volume (unless the menu
 /// is open, then the wheel scrolls the menu list).
-pub fn hook_bar_window(hwnd: Hwnd, tx: Sender<Msg>) {
+pub fn hook_bar_window(hwnd: Hwnd, tx: UiSender) {
     // The bar belongs to the player, not a separate app window: it is an owned
     // window of the main window (so it minimizes, hides and moves with it and
     // never floats over other apps), stays out of the taskbar and Alt+Tab, and
@@ -347,7 +519,7 @@ pub fn release_bar() {
 /// Next-episode card window: owned by the main window like the bar (no
 /// taskbar button, never topmost) and hooked like the bar, so keys, wheel and
 /// back/forward keep working while the card has focus.
-pub fn hook_banner_window(hwnd: Hwnd, tx: Sender<Msg>) {
+pub fn hook_banner_window(hwnd: Hwnd, tx: UiSender) {
     if hwnd != 0 {
         BANNER_HWND.store(hwnd, Ordering::SeqCst);
         unsafe {
@@ -434,7 +606,7 @@ pub fn release_banner() {
 }
 
 /// mpv host child window: clicks, keys, wheel and mouse back/forward.
-pub fn install_subclass(hwnd: Hwnd, tx: Sender<Msg>) {
+pub fn install_subclass(hwnd: Hwnd, tx: UiSender) {
     touch();
     VIDEO_HOST.store(hwnd, Ordering::SeqCst);
     MPV_CHILD.store(0, Ordering::SeqCst);
@@ -443,12 +615,12 @@ pub fn install_subclass(hwnd: Hwnd, tx: Sender<Msg>) {
 
 /// All child windows (mpv's own drawing window) get wheel = volume and
 /// back/forward, without touching clicks or keys that mpv may forward itself.
-pub fn hook_child_windows(parent: Hwnd, tx: Sender<Msg>) {
+pub fn hook_child_windows(parent: Hwnd, tx: UiSender) {
     if parent == 0 {
         return;
     }
     unsafe extern "system" fn collect(h: Hwnd, lparam: isize) -> i32 {
-        let tx = unsafe { &*(lparam as *const Sender<Msg>) };
+        let tx = unsafe { &*(lparam as *const UiSender) };
         let known = match HOOKS.lock() {
             Ok(hooks) => hooks.iter().any(|e| e.hwnd == h),
             Err(_) => true,
@@ -461,7 +633,7 @@ pub fn hook_child_windows(parent: Hwnd, tx: Sender<Msg>) {
     }
     let tx = tx.clone();
     unsafe {
-        EnumChildWindows(parent, Some(collect), &tx as *const Sender<Msg> as isize);
+        EnumChildWindows(parent, Some(collect), &tx as *const UiSender as isize);
     }
 }
 
@@ -774,17 +946,24 @@ unsafe extern "system" fn wndproc_inner(
         }
     };
     let send_video = |action: VideoAction| {
-        if let Ok(guard) = SENDER.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(Msg::Video(action));
-            }
+        if let Ok(guard) = SENDER.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(Msg::Video(action));
         }
     };
     let send_nav = |action: NavAction| {
-        if let Ok(guard) = SENDER.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(Msg::Nav(action));
-            }
+        if let Ok(guard) = SENDER.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(Msg::Nav(action));
+        }
+    };
+    let send_tray = |action: TrayAction| {
+        if let Ok(guard) = SENDER.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(Msg::Tray(action));
         }
     };
     // Minimum size of the main window, like other desktop players enforce a
@@ -798,7 +977,56 @@ unsafe extern "system" fn wndproc_inner(
         }
         return 0;
     }
+    if msg == WM_QUERYENDSESSION {
+        SESSION_ENDING.store(true, Ordering::SeqCst);
+    } else if msg == WM_ENDSESSION {
+        if wparam == 0 {
+            SESSION_ENDING.store(false, Ordering::SeqCst);
+        } else if kind == KIND_SHELL {
+            tray_remove(hwnd);
+        }
+    }
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
+    if taskbar_created != 0 && msg == taskbar_created {
+        // Explorer restarted: register the icon again.
+        if kind == KIND_SHELL && TRAY_ENABLED.load(Ordering::SeqCst) {
+            TRAY_ADDED.store(false, Ordering::SeqCst);
+            tray_add(hwnd);
+        }
+        return 0;
+    }
     match msg {
+        // Minimize and close can hide the window in the tray instead of
+        // going to the taskbar or ending the app.
+        WM_SYSCOMMAND
+            if kind == KIND_SHELL
+                && (wparam & SC_MASK) == SC_MINIMIZE
+                && tray_armed() =>
+        {
+            send_tray(TrayAction::Hide);
+            return 0;
+        }
+        WM_CLOSE
+            if kind == KIND_SHELL
+                && tray_armed()
+                && CLOSE_TO_TRAY.load(Ordering::SeqCst)
+                && !SESSION_ENDING.load(Ordering::SeqCst) =>
+        {
+            send_tray(TrayAction::Hide);
+            return 0;
+        }
+        // Classic tray callback: lParam is the mouse message. Left click
+        // opens the window; right click opens the tray menu.
+        WM_TRAY_CALLBACK if kind == KIND_SHELL => {
+            if !TRAY_MENU_ACTIVE.load(Ordering::SeqCst) {
+                match (lparam as usize & 0xFFFF) as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => send_tray(TrayAction::Show),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                    _ => {}
+                }
+            }
+            return 0;
+        }
         // Mouse side buttons: XBUTTON1 = Back, XBUTTON2 = Forward.
         WM_XBUTTONDOWN => {
             let button = ((wparam >> 16) & 0xFFFF) as u16;
@@ -1073,4 +1301,196 @@ pub fn focus_raw(hwnd: Hwnd) {
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
     }
+}
+
+/// Hides the main window in the tray with Win32 directly, so Slint does not
+/// treat the last window as closed and end the event loop.
+pub fn hide_main(hwnd: Hwnd) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Brings a hidden or minimized main window back without changing a maximized
+/// window to normal size. Used when the tray icon opens the app.
+pub fn show_and_focus(hwnd: Hwnd) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn copy_wide(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    let cap = dst.len().saturating_sub(1);
+    for (slot, unit) in dst.iter_mut().take(cap).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+fn send_tray(action: TrayAction) {
+    if let Ok(guard) = SENDER.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(Msg::Tray(action));
+    }
+}
+
+/// Loads the small Nuvio icon embedded in the exe (resource id 1). Falls back
+/// to the stock application icon when the resource is missing.
+unsafe fn tray_icon() -> isize {
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    let icon = unsafe {
+        LoadImageW(
+            hinst,
+            TRAY_RESOURCE_ICON as *const u16,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+    };
+    if icon != 0 {
+        icon
+    } else {
+        unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) }
+    }
+}
+
+fn tray_add(hwnd: Hwnd) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        if TASKBAR_CREATED.load(Ordering::SeqCst) == 0 {
+            let name = wide("TaskbarCreated");
+            let msg = RegisterWindowMessageW(name.as_ptr());
+            if msg != 0 {
+                TASKBAR_CREATED.store(msg, Ordering::SeqCst);
+            }
+        }
+        let mut nid = NotifyIconDataW::new(hwnd);
+        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.u_callback_message = WM_TRAY_CALLBACK;
+        nid.h_icon = tray_icon();
+        copy_wide(&mut nid.sz_tip, "Nuvio-rust");
+        if TRAY_ADDED.load(Ordering::SeqCst) && Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+            return true;
+        }
+        TRAY_ADDED.store(false, Ordering::SeqCst);
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            TRAY_ADDED.store(true, Ordering::SeqCst);
+        }
+        TRAY_ADDED.load(Ordering::SeqCst)
+    }
+}
+
+pub fn tray_remove(hwnd: Hwnd) {
+    let hwnd = if hwnd != 0 {
+        hwnd
+    } else {
+        SHELL_HWND.load(Ordering::SeqCst)
+    };
+    if hwnd == 0 || !TRAY_ADDED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let nid = NotifyIconDataW::new(hwnd);
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// Shows or removes the tray icon. While on, minimizing hides the main window
+/// in the tray instead of the taskbar. Returns false when the icon could not be
+/// registered; then the setting is left off so the window is never hidden
+/// without an icon to restore it.
+pub fn set_tray_enabled(hwnd: Hwnd, on: bool) -> bool {
+    if on {
+        let hwnd = if hwnd != 0 {
+            hwnd
+        } else {
+            SHELL_HWND.load(Ordering::SeqCst)
+        };
+        TRAY_ENABLED.store(true, Ordering::SeqCst);
+        let added = tray_add(hwnd);
+        if !added {
+            TRAY_ENABLED.store(false, Ordering::SeqCst);
+        }
+        added
+    } else {
+        TRAY_ENABLED.store(false, Ordering::SeqCst);
+        tray_remove(hwnd);
+        true
+    }
+}
+
+pub fn set_close_to_tray(on: bool) {
+    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
+}
+
+pub fn set_tray_lang(en: bool) {
+    TRAY_LANG_EN.store(en, Ordering::SeqCst);
+}
+
+fn show_tray_menu(hwnd: Hwnd) {
+    if TRAY_MENU_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let en = TRAY_LANG_EN.load(Ordering::SeqCst);
+    let open = wide(if en {
+        "Open Nuvio-rust"
+    } else {
+        "Åbn Nuvio-rust"
+    });
+    let exit = wide(if en { "Exit" } else { "Afslut" });
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu != 0 {
+            AppendMenuW(menu, MF_STRING, TRAY_MENU_OPEN as usize, open.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_STRING, TRAY_MENU_EXIT as usize, exit.as_ptr());
+            let mut pt = Point { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            // The menu needs the owning window in front so it closes when the
+            // user clicks outside it.
+            SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            match cmd as u32 {
+                TRAY_MENU_OPEN => send_tray(TrayAction::Show),
+                TRAY_MENU_EXIT => send_tray(TrayAction::Exit),
+                _ => {}
+            }
+        }
+    }
+    TRAY_MENU_ACTIVE.store(false, Ordering::SeqCst);
 }

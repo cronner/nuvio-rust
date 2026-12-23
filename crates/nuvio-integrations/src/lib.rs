@@ -1,5 +1,6 @@
 pub mod addons;
 pub mod debrid;
+pub mod floppy;
 pub mod mdblist;
 pub mod simkl;
 pub mod tmdb;

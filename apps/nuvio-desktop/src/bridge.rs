@@ -16,7 +16,7 @@ pub enum UiEvent {
     /// Player state from the mpv event thread (5 Hz while playing), passed as
     /// a typed value so it skips the `serde_json::to_value` / `from_value`
     /// round trip on every update.
-    PlayerState(crate::player::PlayerStatePayload),
+    PlayerState(Box<crate::player::PlayerStatePayload>),
 }
 
 /// Handle used by the backend to send events and reach the app state.
@@ -39,10 +39,16 @@ impl FromApp for crate::AppState {
 impl AppHandle {
     pub fn emit<S: Serialize>(&self, event: &str, payload: S) {
         if let Ok(payload) = serde_json::to_value(payload) {
-            let _ = self.tx.send(UiEvent::Json {
-                event: event.to_string(),
-                payload,
-            });
+            if self
+                .tx
+                .send(UiEvent::Json {
+                    event: event.to_string(),
+                    payload,
+                })
+                .is_ok()
+            {
+                crate::ui_native::wake_ui_from_any_thread();
+            }
         }
     }
 
@@ -52,7 +58,13 @@ impl AppHandle {
         &self,
         payload: crate::player::PlayerStatePayload,
     ) {
-        let _ = self.tx.send(UiEvent::PlayerState(payload));
+        if self
+            .tx
+            .send(UiEvent::PlayerState(Box::new(payload)))
+            .is_ok()
+        {
+            crate::ui_native::wake_ui_from_any_thread();
+        }
     }
 
     pub fn state<T: FromApp>(&self) -> &'static T {
@@ -127,6 +139,8 @@ pub fn app_handle() -> AppHandle {
 pub fn run_on_main_thread(f: impl FnOnce() + Send + 'static) {
     if let Ok(mut queue) = MAIN_TASKS.lock() {
         queue.push(Box::new(f));
+        drop(queue);
+        crate::ui_native::wake_ui_from_any_thread();
     }
 }
 
@@ -138,12 +152,4 @@ pub fn drain_main_tasks() {
     for task in tasks {
         task();
     }
-}
-
-// Keep the state accessible to modules that expect `Arc<AppState>` ownership.
-pub fn state_arc() -> Arc<crate::AppState> {
-    STATE
-        .get()
-        .cloned()
-        .expect("AppState is not initialised before the UI starts")
 }

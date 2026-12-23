@@ -6,7 +6,7 @@ use crate::player_overlay_linux::{
 };
 use crate::skip::SkipChapter;
 use libloading::{Library, Symbol};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 use raw_window_handle::RawWindowHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -126,28 +126,11 @@ pub struct PlayerStatePayload {
     pub media_info: PlayerMediaInfo,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Serialize)]
 pub struct PlayerUiEventPayload {
     pub event_type: String,
     pub value: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlayerMetrics {
-    pub hwdec_current: String,
-    pub video_codec: String,
-    pub pixel_format: String,
-    pub audio_codec: String,
-    pub cache_secs: f64,
-    pub width: i64,
-    pub height: i64,
-    pub fps: f64,
-    pub dropped_frames: i64,
-    pub vo: String,
-    pub scale: String,
-    pub cscale: String,
-    pub sigmoid_upscaling: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -787,7 +770,6 @@ unsafe impl Send for ActiveSession {}
 
 pub struct EmbeddedPlayer {
     session: Arc<Mutex<Option<ActiveSession>>>,
-    party_locked: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -802,43 +784,6 @@ impl EmbeddedPlayer {
     pub fn new() -> Self {
         Self {
             session: Arc::new(Mutex::new(None)),
-            party_locked: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub fn set_party_locked(&self, locked: bool) {
-        self.party_locked.store(locked, Ordering::Relaxed);
-    }
-
-    pub fn handle_ui_action(&self, ev_type: &str, val: f64) {
-        if ev_type == "controlsReady" || ev_type == "back" {
-            return;
-        }
-        let blocked = self.party_locked.load(Ordering::Relaxed)
-            && matches!(
-                ev_type,
-                "setPlaybackState"
-                    | "setPlaybackStateQuiet"
-                    | "toggle"
-                    | "keyboardToggle"
-                    | "scrubFinish"
-                    | "seekBack"
-                    | "seekForward"
-                    | "setPlaybackSpeed"
-            );
-        if blocked {
-            return;
-        }
-        if let Ok(guard) = self.session.lock()
-            && let Some(sess) = guard.as_ref()
-        {
-            handle_low_latency_mpv_action(
-                &sess.api,
-                sess.handle,
-                &sess.ended_flag,
-                ev_type,
-                val,
-            );
         }
     }
 
@@ -944,7 +889,6 @@ impl EmbeddedPlayer {
             let handle_addr = handle as usize;
             let ended_cb = Arc::clone(&ended_flag);
             let shared_cb = Arc::clone(&overlay_shared);
-            let party_locked_cb = Arc::clone(&self.party_locked);
             LinuxOverlayHandle::attach(
                 (host_id, parent_id),
                 (String::new(), None),
@@ -953,19 +897,7 @@ impl EmbeddedPlayer {
                 api.command,
                 Arc::clone(&overlay_shared),
                 Box::new(move |ev_type, val| {
-                    let blocked = party_locked_cb.load(Ordering::Relaxed)
-                        && matches!(
-                            ev_type,
-                            "setPlaybackState"
-                                | "setPlaybackStateQuiet"
-                                | "toggle"
-                                | "keyboardToggle"
-                                | "scrubFinish"
-                                | "seekBack"
-                                | "seekForward"
-                                | "setPlaybackSpeed"
-                        );
-                    if !blocked && shared_cb.mpv_alive.load(Ordering::Relaxed) {
+                    if shared_cb.mpv_alive.load(Ordering::Relaxed) {
                         handle_low_latency_mpv_action(
                             &api_cb,
                             handle_addr as *mut c_void,
@@ -1164,19 +1096,21 @@ impl EmbeddedPlayer {
 
                     {
                         let guard = session_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        let Some(sess) = guard.as_ref() else {
+                        let Some(_sess) = guard.as_ref() else {
                             break;
                         };
 
                         #[cfg(target_os = "linux")]
                         {
-                            sess.overlay_shared
+                            _sess
+                                .overlay_shared
                                 .loading
                                 .store(payload.loading, Ordering::Relaxed);
-                            sess.overlay_shared
+                            _sess
+                                .overlay_shared
                                 .paused
                                 .store(payload.paused, Ordering::Relaxed);
-                            if let Some(ref ov) = sess.overlay_handle {
+                            if let Some(ref ov) = _sess.overlay_handle {
                                 ov.push_update_js(update_js);
                             }
                         }
@@ -1207,8 +1141,6 @@ impl EmbeddedPlayer {
 
         Ok(has_overlay)
     }
-
-    pub fn push_controls_json(&self, _controls_json: String) {}
 
     /// Opdaterer titel og undertitel i Windows' medieoverlay og mediemenu.
     pub fn set_media_metadata(&self, title: &str, artist: &str) {
@@ -1281,12 +1213,6 @@ impl EmbeddedPlayer {
         mpv_set_prop_async(&sess.api, sess.handle, "speed", &s)
     }
 
-    pub fn set_resize_mode(&self, mode: usize) -> Result<(), String> {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let sess = guard.as_ref().ok_or("No active player")?;
-        apply_resize_mode(&sess.api, sess.handle, mode)
-    }
-
     pub fn set_audio_track(&self, aid: &str) -> Result<(), String> {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.as_ref().ok_or("No active player")?;
@@ -1297,17 +1223,6 @@ impl EmbeddedPlayer {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.as_ref().ok_or("No active player")?;
         mpv_set_prop_async(&sess.api, sess.handle, "sid", sid)
-    }
-
-    pub fn set_reference_track(&self, sid: Option<i64>) -> Result<(), String> {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let sess = guard.as_ref().ok_or("No active player")?;
-        if sid.is_some() {
-            let _ = mpv_set_prop_async(&sess.api, sess.handle, "secondary-sub-visibility", "no");
-            let _ = mpv_set_prop_async(&sess.api, sess.handle, "secondary-sub-delay", "0");
-        }
-        let value = sid.map(|id| id.to_string()).unwrap_or_else(|| "no".into());
-        mpv_set_prop_async(&sess.api, sess.handle, "secondary-sid", &value)
     }
 
     pub fn add_subtitle_url(&self, url: &str) -> Result<(), String> {
@@ -1403,28 +1318,6 @@ impl EmbeddedPlayer {
             let _ = mpv_set_prop_async(a, h, "sub-font", "JetBrains Sans");
         }
         Ok(())
-    }
-
-    /// Runtime properties of the active mpv session, for the performance diagnostics.
-    pub fn metrics(&self) -> Option<PlayerMetrics> {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let sess = guard.as_ref()?;
-        let (api, handle) = (&sess.api, sess.handle);
-        Some(PlayerMetrics {
-            hwdec_current: get_prop_string(api, handle, "hwdec-current"),
-            video_codec: get_prop_string(api, handle, "video-codec"),
-            pixel_format: get_prop_string(api, handle, "video-format"),
-            audio_codec: get_prop_string(api, handle, "audio-codec-name"),
-            cache_secs: get_prop_double(api, handle, "demuxer-cache-time"),
-            width: get_prop_i64(api, handle, "width"),
-            height: get_prop_i64(api, handle, "height"),
-            fps: get_prop_double(api, handle, "estimated-vf-fps"),
-            dropped_frames: get_prop_i64(api, handle, "vo-drop-frame-count"),
-            vo: get_prop_string(api, handle, "current-vo"),
-            scale: get_prop_string(api, handle, "scale"),
-            cscale: get_prop_string(api, handle, "cscale"),
-            sigmoid_upscaling: get_prop_flag(api, handle, "sigmoid-upscaling"),
-        })
     }
 
     pub fn stop(&self) {
@@ -1537,23 +1430,6 @@ fn handle_low_latency_mpv_action(
             );
         }
         _ => {}
-    }
-}
-
-fn apply_resize_mode(api: &MpvApi, handle: *mut c_void, mode: usize) -> Result<(), String> {
-    match mode % 4 {
-        0 => {
-            let _ = mpv_set_prop_async(api, handle, "keepaspect", "yes");
-            mpv_set_prop_async(api, handle, "panscan", "0")
-        }
-        1 | 2 => {
-            let _ = mpv_set_prop_async(api, handle, "keepaspect", "yes");
-            mpv_set_prop_async(api, handle, "panscan", "1")
-        }
-        _ => {
-            let _ = mpv_set_prop_async(api, handle, "keepaspect", "no");
-            mpv_set_prop_async(api, handle, "panscan", "0")
-        }
     }
 }
 

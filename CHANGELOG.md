@@ -7,11 +7,107 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 
+### Tilføjet
+
+- "Fortsæt" viser nu også næste afsnit ("Næste") for serier, hvor man er
+  færdig med det seneste afsnit, og "Set" for serier, der er helt set eller
+  ajourført inden for de seneste 90 dage. Næste afsnit skal være udsendt; et
+  nyt afsnit i samme sæson vises også før premieren, og et sæsonskift vises
+  kun inden for 7 dage (samme regel som officiel Nuvio). Et klik på "Næste"
+  starter næste afsnit fra starten, og et klik på "Set" åbner seriens
+  detaljeside. Set-historikkens tidsstempler gemmes og synkroniseres med
+  Nuvio-kontoen (én fuld synkronisering første gang).
+- Hjem viser de første 9 kort i "Fortsæt"; siden Fortsæt viser hele listen.
+- Indstillinger → Hjem: vælg hvilke sektioner der vises på Hjem (Fortsæt og
+  addon-kataloger), skjul dem enkeltvis, flyt dem op og ned, og nulstil til
+  standardrækkefølgen. Hjem viser højst 18 katalogsektioner; rækker over
+  grænsen står som "Vises ikke (maks. 18)" i indstillingerne.
+- Cinemeta-kataloger har danske navne i dansk UI ("Populært", "Nyt",
+  "Udvalgte", "Seneste videoer", "Kalendervideoer"), og Hjem viser typen
+  efter navnet ("Populært · Film", "Populært · Serie"). Andre addons beholder
+  deres egne navne. Cinemeta selv har kun engelske navne.
+- Film- og seriebeskrivelser er nu også danske, når der ikke findes en dansk
+  Wikipedia-artikel: appen oversætter da den engelske beskrivelse automatisk
+  til dansk og gemmer oversættelsen i 30 dage. Afsnitsbeskrivelser
+  bliver også oversat til dansk, når en sæson vises.
+- "Fortsæt" læser nu også den officielle Nuvio desktop-apps lokale fremskridt
+  og set-historik på samme pc, når man er logget ind på samme konto og
+  server. Den
+  officielle app gemmer fremskridt lokalt, og de når ikke altid frem til
+  kontoen i skyen. Så viser Fortsæt de samme igangværende titler som den
+  officielle app.
+- Floppy-synkronisering: under Indstillinger → Floppy kan man forbinde
+  appen til en selvhostet Floppy-server med server-URL og app-token.
+  Afspilning sender start, pause og stop til Floppy og markerer titlen set
+  ved 90 %, og manuelle set-markeringer sendes også. Floppy sender
+  set-status og fremskridt tilbage til Fortsæt og hakket på plakater.
+  Kortet viser et tydeligt "Forbundet"-mærke, serveren og en grøn
+  synkroniseringsstatus, når forbindelsen er aktiv; Forbind-formularen
+  skjules, så man kun ser "Synkroniser nu" og "Afbryd". Ved fejl viser
+  mærket "Forbindelsesfejl", og statuslinjen bliver rød eller gul.
+  Forbindelsen viser antal forbindelser og eventuelle fejl; diagnosen hentes
+  også efter genstart og efter hver synkronisering. Set-status og
+  fremskridt fra Floppy bevares, når Nuvio-kontoen synkroniseres.
+  Automatisk synkronisering kører hvert minut, og "Synkroniser nu" henter
+  straks. Floppy-biblioteket synkroniseres ikke.
+- Systembakke (Windows): under Indstillinger → Systembakke kan man slå et ikon i
+  systembakken til. Så lægger Minimér appen i systembakken i stedet for
+  proceslinjen. En ekstra indstilling lader Luk skjule vinduet i
+  systembakken, så appen kører videre. Venstreklik på ikonet åbner vinduet
+  igen, og højreklik viser en menu med "Åbn Nuvio-rust" og "Afslut".
+- **Kalender**: nyt menupunkt i sidepanelet viser en månedskalender og en
+  liste for den valgte dag med kommende afsnit for de serier, man er i gang
+  med eller har i sit bibliotek. Under Indstillinger → Kalender vælger man,
+  om kalenderen skal vise Igangværende serier (slået til som standard),
+  Bibliotek (slået fra som standard) eller begge dele. Afsnittene kommer fra
+  addon'ernes /meta (fx Cinemeta) med
+  udsendelsesdato, sæson, afsnit og titel. Man kan skifte måned, trykke
+  "I dag", hoppe til næste afsnit og trykke "Opdater", som henter friske
+  data fra addon'et. Et klik på et afsnit åbner seriens detaljeside. Data
+  hentes igen, når serierne ændrer sig, eller efter 5 minutter. Serier, hvis
+  udsendelsesdatoer ikke kan hentes, tælles med i oversigten. På smalle
+  vinduer står dagslisten under kalenderen.
+
 ### Ændret
 
+- **UI**: fælles farver, radier og knapstørrelser ligger nu i
+  `ui-native/theme.slint`, og Konto/Floppy deler statusmærket `StatusBadge`.
+  Kalenderkortene bruger samme stil som Indstillingerne, og den dobbelte
+  indlæsningsspinner ved første indlæsning er væk. Addon-kortene viser kun
+  statusmærket ved kontakten, og flytrepilene er deaktiveret i hver sin ende.
+  Kontrasten på addon-URL'er og "Skjult" i Hjem-layoutet er forbedret.
+- Minimumsvinduet er hævet fra 640×440 til 960×620, så siderne ikke klippes.
+  Login-kortet og addon-kortene tilpasser sig den nye størrelse.
+- Billedindlæsning og UI-timeren er optimeret: ventende billeder ligger i en
+  kø, billedopdateringer slår direkte op på kortet i stedet for at gennemgå
+  alle sektioner, og timeren kører 33 ms ved aktivitet og ellers 200 ms.
+- Streamsøgning er gjort hurtigere: plugin-scrapere starter uden at vente på
+  TMDB-opslag, næste afsnit går i gang med nedtællingen, så snart en passende
+  stream er fundet, og streamlisten opdateres samlet i stedet for for hver
+  kilde. En sjælden fastlåsning i DNS- og TMDB-opslag er også rettet.
+- Når "Næste" ikke finder en stream i samme gruppe, åbner streamlisten nu
+  med de resultater, der allerede er fundet, og lader søgningen fortsætte i
+  stedet for at starte en ny. Gamle streamsøgninger stoppes, når en ny
+  begynder, eller når man forlader listen.
+- Et afsnit tæller som færdigt ved 90 % (før 95 %), som i officiel Nuvio.
+  Det nyeste afsnit af en serie bestemmer: er det færdigt, kommer ældre
+  delvist sete afsnit ikke tilbage i Fortsæt.
 - Versionsnumre bruger formatet `YYYY.M.PATCH`: første release i en måned
   ender på `.0`, og hver senere release i samme måned øger det sidste tal.
   Første dato-version er `2026.12.0`. Den forrige release var `0.1.13`.
+- **Konto**: Konto-kortet under Indstillinger viser et grønt "Forbundet"-mærke
+  og serveradressen, når man er logget ind på en Nuvio-konto. Som gæst viser
+  kortet "Ikke forbundet" og knappen "Log ind".
+
+### Rettet
+
+- **Login**: den ubrugte enheds-login (device flow) og ubrugte
+  oversættelser er fjernet.
+
+- **Kalender**: månedskalenderen strækkes ikke længere ud over hele højden i
+  maksimerede vinduer. Ugerne beholder deres højde, og kortet tilpasser sig
+  indholdet, mens dagslisten fortsat fylder panelet. Tomme dage og tomme
+  lister står øverst i panelet.
 
 ## [0.1.13] - 2026-12-22
 
