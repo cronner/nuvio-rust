@@ -12,9 +12,13 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 
 ![Hjem](docs/screenshots/home.png)
 
-| Detalje | Indstillinger |
+| Fortsæt | Kalender |
 | --- | --- |
-| ![Detalje](docs/screenshots/detail.png) | ![Indstillinger](docs/screenshots/settings.png) |
+| ![Fortsæt](docs/screenshots/continue.png) | ![Kalender](docs/screenshots/calendar.png) |
+| **Detalje** | **Søg** |
+| ![Detalje](docs/screenshots/detail.png) | ![Søg](docs/screenshots/search.png) |
+| **Bibliotek** | **Indstillinger** |
+| ![Bibliotek](docs/screenshots/library.png) | ![Indstillinger](docs/screenshots/settings.png) |
 | **Addons** | **Login** |
 | ![Addons](docs/screenshots/addons.png) | ![Login](docs/screenshots/login.png) |
 
