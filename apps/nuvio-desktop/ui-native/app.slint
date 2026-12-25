@@ -149,6 +149,12 @@ export struct TrackItem {
     selected: bool,
 }
 
+// One chapter row in the player's Chapters menu.
+export struct ChapterItem {
+    id: string,
+    label: string,
+}
+
 // One subtitle line shown in the Auto Sync list (time label + text).
 export struct CueItem {
     id: string,
@@ -214,6 +220,12 @@ export struct PlayerLabels {
     auto-sync: string,
     reload: string,
     capture: string,
+    chapters: string,
+    chapters-title: string,
+    still-watching-title: string,
+    still-watching-text: string,
+    still-watching-continue: string,
+    still-watching-exit: string,
 }
 
 // All labels for the main window. Set from Rust when the language changes.
@@ -323,6 +335,20 @@ export global L {
     in property <string> strip-sdh-note: "";
     in property <string> next-episode-label: "";
     in property <string> next-episode-note: "";
+    in property <string> auto-play-next-label: "";
+    in property <string> next-threshold-label: "";
+    in property <string> threshold-p99: "";
+    in property <string> threshold-min1: "";
+    in property <string> threshold-min2: "";
+    in property <string> threshold-min3: "";
+    in property <string> still-watching-label: "";
+    in property <string> still-watching-note: "";
+    in property <string> still-watching-after: "";
+    in property <string> skip-playback-label: "";
+    in property <string> skip-auto-intro-label: "";
+    in property <string> skip-auto-recap-label: "";
+    in property <string> skip-auto-outro-label: "";
+    in property <string> remember-audio-delay-label: "";
     in property <string> external-player-label: "";
     in property <string> external-player-note: "";
     in property <string> night-mode-label: "";
@@ -3119,6 +3145,15 @@ component SettingsView inherits Rectangle {
     in property <bool> auto-subtitle-select;
     in property <bool> subtitle-strip-sdh;
     in property <bool> next-episode-enabled;
+    in property <bool> auto-play-next-episode: true;
+    in property <string> episode-threshold: "0";
+    in property <bool> still-watching-enabled;
+    in property <string> still-watching-threshold: "3";
+    in property <bool> skip-intro-enabled: true;
+    in property <bool> auto-skip-intro;
+    in property <bool> auto-skip-recap;
+    in property <bool> auto-skip-outro;
+    in property <bool> remember-audio-delay: true;
     in property <bool> external-player-enabled;
     in property <string> night-mode;
     in property <string> subtitle-size: "20";
@@ -3174,6 +3209,12 @@ component SettingsView inherits Rectangle {
     callback auto-subtitle-toggle();
     callback subtitle-sdh-toggle();
     callback next-episode-toggle();
+    callback auto-play-next-toggle();
+    callback episode-threshold-picked(string);
+    callback still-watching-toggle();
+    callback still-watching-threshold-picked(string);
+    callback skip-playback-toggle(string);
+    callback remember-audio-delay-toggle();
     callback external-player-toggle();
     callback night-mode-picked(string);
     callback save-server(string);
@@ -3539,6 +3580,247 @@ component SettingsView inherits Rectangle {
                                 Switch {
                                     checked: root.next-episode-enabled;
                                     toggled => { root.next-episode-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.auto-play-next-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.auto-play-next-episode;
+                                    toggled => { root.auto-play-next-toggle(); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: L.next-threshold-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.threshold-p99;
+                                active: root.episode-threshold == "0";
+                                min-w: 92px;
+                                clicked => { root.episode-threshold-picked("0"); }
+                            }
+                            ChoiceChip {
+                                text: L.threshold-min1;
+                                active: root.episode-threshold == "60";
+                                min-w: 92px;
+                                clicked => { root.episode-threshold-picked("60"); }
+                            }
+                            ChoiceChip {
+                                text: L.threshold-min2;
+                                active: root.episode-threshold == "120";
+                                min-w: 92px;
+                                clicked => { root.episode-threshold-picked("120"); }
+                            }
+                            ChoiceChip {
+                                text: L.threshold-min3;
+                                active: root.episode-threshold == "180";
+                                min-w: 92px;
+                                clicked => { root.episode-threshold-picked("180"); }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.still-watching-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.still-watching-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.still-watching-enabled;
+                                    toggled => { root.still-watching-toggle(); }
+                                }
+                            }
+                        }
+                        if (root.still-watching-enabled) : Text {
+                            text: L.still-watching-after;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        if (root.still-watching-enabled) : FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: "2";
+                                active: root.still-watching-threshold == "2";
+                                min-w: 64px;
+                                clicked => { root.still-watching-threshold-picked("2"); }
+                            }
+                            ChoiceChip {
+                                text: "3";
+                                active: root.still-watching-threshold == "3";
+                                min-w: 64px;
+                                clicked => { root.still-watching-threshold-picked("3"); }
+                            }
+                            ChoiceChip {
+                                text: "4";
+                                active: root.still-watching-threshold == "4";
+                                min-w: 64px;
+                                clicked => { root.still-watching-threshold-picked("4"); }
+                            }
+                            ChoiceChip {
+                                text: "6";
+                                active: root.still-watching-threshold == "6";
+                                min-w: 64px;
+                                clicked => { root.still-watching-threshold-picked("6"); }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.remember-audio-delay-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.remember-audio-delay;
+                                    toggled => { root.remember-audio-delay-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.skip-playback-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.skip-intro-enabled;
+                                    toggled => { root.skip-playback-toggle("master"); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.skip-auto-intro-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.auto-skip-intro;
+                                    toggled => { root.skip-playback-toggle("intro"); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.skip-auto-recap-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.auto-skip-recap;
+                                    toggled => { root.skip-playback-toggle("recap"); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.skip-auto-outro-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.auto-skip-outro;
+                                    toggled => { root.skip-playback-toggle("outro"); }
                                 }
                             }
                         }
@@ -5050,6 +5332,15 @@ export component AppWindow inherits Window {
     in property <bool> auto-subtitle-select: true;
     in property <bool> subtitle-strip-sdh;
     in property <bool> next-episode-enabled: true;
+    in property <bool> auto-play-next-episode: true;
+    in property <string> episode-threshold: "0";
+    in property <bool> still-watching-enabled;
+    in property <string> still-watching-threshold: "3";
+    in property <bool> skip-intro-enabled: true;
+    in property <bool> auto-skip-intro;
+    in property <bool> auto-skip-recap;
+    in property <bool> auto-skip-outro;
+    in property <bool> remember-audio-delay: true;
     in property <bool> external-player-enabled;
     in property <string> night-mode;
     in property <string> subtitle-size: "20";
@@ -5158,6 +5449,12 @@ export component AppWindow inherits Window {
     callback auto-subtitle-toggle();
     callback subtitle-sdh-toggle();
     callback next-episode-toggle();
+    callback auto-play-next-toggle();
+    callback episode-threshold-picked(string);
+    callback still-watching-toggle();
+    callback still-watching-threshold-picked(string);
+    callback skip-playback-toggle(string);
+    callback remember-audio-delay-toggle();
     callback external-player-toggle();
     callback night-mode-picked(string);
     callback floppy-connect(string, string);
@@ -5506,6 +5803,15 @@ export component AppWindow inherits Window {
                     auto-subtitle-select: root.auto-subtitle-select;
                     subtitle-strip-sdh: root.subtitle-strip-sdh;
                     next-episode-enabled: root.next-episode-enabled;
+                    auto-play-next-episode: root.auto-play-next-episode;
+                    episode-threshold: root.episode-threshold;
+                    still-watching-enabled: root.still-watching-enabled;
+                    still-watching-threshold: root.still-watching-threshold;
+                    skip-intro-enabled: root.skip-intro-enabled;
+                    auto-skip-intro: root.auto-skip-intro;
+                    auto-skip-recap: root.auto-skip-recap;
+                    auto-skip-outro: root.auto-skip-outro;
+                    remember-audio-delay: root.remember-audio-delay;
                     external-player-enabled: root.external-player-enabled;
                     night-mode: root.night-mode;
                     subtitle-size: root.subtitle-size;
@@ -5522,6 +5828,12 @@ export component AppWindow inherits Window {
                     auto-subtitle-toggle => { root.auto-subtitle-toggle(); }
                     subtitle-sdh-toggle => { root.subtitle-sdh-toggle(); }
                     next-episode-toggle => { root.next-episode-toggle(); }
+                    auto-play-next-toggle => { root.auto-play-next-toggle(); }
+                    episode-threshold-picked(key) => { root.episode-threshold-picked(key); }
+                    still-watching-toggle => { root.still-watching-toggle(); }
+                    still-watching-threshold-picked(key) => { root.still-watching-threshold-picked(key); }
+                    skip-playback-toggle(which) => { root.skip-playback-toggle(which); }
+                    remember-audio-delay-toggle => { root.remember-audio-delay-toggle(); }
                     external-player-toggle => { root.external-player-toggle(); }
                     night-mode-picked(mode) => { root.night-mode-picked(mode); }
                     server-url <=> root.settings-server-url;
@@ -5803,6 +6115,11 @@ export component PlayerBar inherits Window {
     in-out property <float> buffered: 0.0;
     in-out property <float> duration;
     in-out property <string> sub-delay-text;
+    in-out property <string> audio-delay-text;
+    in-out property <string> skip-text;
+    in-out property <[ChapterItem]> chapters;
+    in-out property <bool> still-watching: false;
+    in-out property <string> still-watching-left;
     in-out property <length> win-w: 1080px;
     in-out property <length> win-h: 148px;
     in-out property <string> pos-text;
@@ -5868,6 +6185,12 @@ export component PlayerBar inherits Window {
     callback sources-reload();
     callback subtitle-delay(int);
     callback subtitle-delay-reset();
+    callback audio-delay(int);
+    callback audio-delay-reset();
+    callback skip-segment();
+    callback chapter-picked(string);
+    callback still-watching-continue();
+    callback still-watching-exit();
     callback sync-reload();
     callback sync-capture();
     callback sync-cue-picked(string);
@@ -5919,7 +6242,7 @@ export component PlayerBar inherits Window {
                             border-radius: 15px * root.bar-k;
                             background: rgba(255, 255, 255, 0.08);
                             Image {
-                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : (root.menu == 3 ? Ico.speed : Ico.sources));
+                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : (root.menu == 3 ? Ico.speed : (root.menu == 5 ? Ico.bookmark : Ico.sources)));
                                 width: 16px * root.bar-k;
                                 height: 16px * root.bar-k;
                                 x: (parent.width - self.width) / 2;
@@ -5928,7 +6251,7 @@ export component PlayerBar inherits Window {
                             }
                         }
                         Text {
-                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : (root.menu == 3 ? root.labels.speed-title : root.labels.sources-title));
+                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : (root.menu == 3 ? root.labels.speed-title : (root.menu == 5 ? root.labels.chapters-title : root.labels.sources-title)));
                             color: #FFFFFF;
                             font-size: 17px * root.bar-k;
                             font-weight: 700;
@@ -5947,6 +6270,41 @@ export component PlayerBar inherits Window {
                         color: Theme.muted;
                         font-size: 13px * root.bar-k;
                         horizontal-alignment: left;
+                    }
+                    if (root.menu == 1) : HorizontalLayout {
+                        spacing: 8px * root.bar-k;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.labels.delay + ": " + root.audio-delay-text;
+                            color: Theme.text;
+                            font-size: 13px * root.bar-k;
+                            vertical-alignment: center;
+                        }
+                        PillButton {
+                            text: "-0.5 s";
+                            has-icon: false;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.audio-delay(-500); }
+                        }
+                        PillButton {
+                            text: "+0.5 s";
+                            has-icon: false;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.audio-delay(500); }
+                        }
+                        PillButton {
+                            text: root.labels.reset;
+                            has-icon: false;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.audio-delay-reset(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                     if (root.menu == 2) : HorizontalLayout {
                         spacing: 8px * root.bar-k;
@@ -6124,6 +6482,14 @@ export component PlayerBar inherits Window {
                                     picked => { root.sources-picked(s.index); }
                                 }
                             }
+                            if (root.menu == 5) : VerticalLayout {
+                                spacing: 6px * root.bar-k;
+                                for c in root.chapters : TrackRow {
+                                    k: root.bar-k;
+                                    text: c.label;
+                                    picked => { root.chapter-picked(c.id); }
+                                }
+                            }
                             if (root.menu == 1) : VerticalLayout {
                                 spacing: 6px * root.bar-k;
                                 for t in root.audio-tracks : TrackRow {
@@ -6152,6 +6518,77 @@ export component PlayerBar inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // "Still watching?" prompt shown over the video above the bar after
+        // several auto-played episodes. Continue resumes; Exit or the 60 s
+        // countdown stops playback.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: root.win-w;
+            height: root.menu-h;
+            visible: root.still-watching;
+            background: #141519;
+            Rectangle {
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: rgba(255, 255, 255, 0.08);
+            }
+            VerticalLayout {
+                alignment: center;
+                padding-left: 22px * root.bar-k;
+                padding-right: 22px * root.bar-k;
+                spacing: 14px * root.bar-k;
+                Text {
+                    text: root.labels.still-watching-title;
+                    color: #FFFFFF;
+                    font-size: 22px * root.bar-k;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px * root.bar-k;
+                    Text {
+                        text: root.labels.still-watching-text;
+                        color: Theme.muted;
+                        font-size: 14px * root.bar-k;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.still-watching-left;
+                        color: #FFFFFF;
+                        font-size: 18px * root.bar-k;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 12px * root.bar-k;
+                    PillButton {
+                        text: root.labels.still-watching-continue;
+                        icon: Ico.play;
+                        active: true;
+                        k: root.bar-k;
+                        h: 40px * root.bar-k;
+                        fs: 13px * root.bar-k;
+                        icon-size: 15px * root.bar-k;
+                        clicked => { root.still-watching-continue(); }
+                    }
+                    PillButton {
+                        text: root.labels.still-watching-exit;
+                        icon: Ico.close;
+                        k: root.bar-k;
+                        h: 40px * root.bar-k;
+                        fs: 13px * root.bar-k;
+                        icon-size: 15px * root.bar-k;
+                        clicked => { root.still-watching-exit(); }
                     }
                 }
             }
@@ -6216,6 +6653,15 @@ export component PlayerBar inherits Window {
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
+                        }
+                        if (root.skip-text != "") : PillButton {
+                            text: root.skip-text;
+                            icon: Ico.skip-next;
+                            k: root.bar-k;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            icon-size: 14px * root.bar-k;
+                            clicked => { root.skip-segment(); }
                         }
                         if (root.has-next) : PillButton {
                             text: root.labels.next-episode;
@@ -6476,6 +6922,33 @@ export component PlayerBar inherits Window {
                                 size: 36px * root.bar-k;
                                 icon-size: 17px * root.bar-k;
                                 clicked => { root.toggle-menu(4); }
+                            }
+                            // Chapters: icon-only when the full pill row would
+                            // be too wide for the right cell (under 1320 px),
+                            // and a round icon button in the compact tier.
+                            if (!root.bar-compact && root.chapters.length > 0 && root.win-w < 1320px) : RoundButton {
+                                icon: Ico.bookmark;
+                                active: root.menu == 5;
+                                size: 36px * root.bar-k;
+                                icon-size: 16px * root.bar-k;
+                                clicked => { root.toggle-menu(5); }
+                            }
+                            if (!root.bar-compact && root.chapters.length > 0 && root.win-w >= 1320px) : PillButton {
+                                text: root.labels.chapters;
+                                icon: Ico.bookmark;
+                                k: root.bar-k;
+                                active: root.menu == 5;
+                                h: 36px * root.bar-k;
+                                fs: 12px * root.bar-k;
+                                icon-size: 15px * root.bar-k;
+                                clicked => { root.toggle-menu(5); }
+                            }
+                            if (root.bar-compact && root.chapters.length > 0) : RoundButton {
+                                icon: Ico.bookmark;
+                                active: root.menu == 5;
+                                size: 36px * root.bar-k;
+                                icon-size: 17px * root.bar-k;
+                                clicked => { root.toggle-menu(5); }
                             }
                             if (!root.bar-compact) : PillButton {
                                 text: root.fullscreen ? root.labels.exit-fullscreen : root.labels.fullscreen;

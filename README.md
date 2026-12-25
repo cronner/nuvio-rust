@@ -61,9 +61,15 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   "Atmos", når addon'et giver dem. Gentagne titel-, afsnits- og
   filnavnlinjer og emojis i info-linjerne skjules.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
-  hastighed, undertekstforsinkelse, Auto Sync (hent tekstlinjer og vælg den
-  linje der passer til tiden), Kilder, fuldskærm og en kontrolbar der kan
-  maksimeres med dobbeltklik. Kilder viser streamlisten for det afsnit eller
+  hastighed, undertekstforsinkelse, lydforsinkelse, Auto Sync (hent
+  tekstlinjer og vælg den linje der passer til tiden), Kilder, kapitler,
+  fuldskærm og en kontrolbar der kan maksimeres med dobbeltklik. En knap i
+  kontrolbaren springer intro, recap, outro og eftertekster over via
+  IntroDB (auto-skip kan slås til pr. type i Indstillinger → Afspilning).
+  Videoens kapitler ligger i en Kapitler-menu. Næste afsnit kan afspilles
+  automatisk ved 99 % eller 1-3 min før slut, og efter 2-6 automatisk
+  afspillede afsnit kan appen spørge "Husker du stadig ser du?" med pause
+  og 60 sekunders nedtælling. Kilder viser streamlisten for det afsnit eller
   den film, der spilles, med filter pr. addon, Genindlæs og markering af den
   kilde, der spiller. Et klik på en anden kilde skifter uden at miste
   afspilningspositionen. Listen huskes, når panelet åbnes igen, og ruller
@@ -99,7 +105,9 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   (fx "tysk", "german" eller "hr"). Valget gemmes straks og gælder næste
   afspilning.
   Her er også automatisk undertekstvalg, fjern SDH-markeringer, nattilstand
-  (fra, lav, mellem, høj), næste afsnit-kort og -knap samt ekstern mpv med
+  (fra, lav, mellem, høj), næste afsnit-kort og -knap, auto-afspilning af
+  næste afsnit med tærskel, "Husker du stadig ser du?" med antal afsnit,
+  auto-skip af intro/recap/outro, husk lydforsinkelse samt ekstern mpv med
   valgfri sti (feltet vises, når ekstern mpv er slået til, og gemmes med
   Gem). Under Undertekststil vælger du tekststørrelse
   (16/20/24/28), fed tekst, kant og skygge; det gemmes straks og slår igennem
@@ -153,6 +161,11 @@ GitHub Actions bygger og pakker automatisk en Windows-zip og en exe, når du
 pusher et tag `v<version>`. Workflowet ligger i `.github/workflows/release.yml`.
 Det tjekker, at tagget passer til versionen i `Cargo.toml`, og bruger afsnittet
 for versionen i `CHANGELOG.md` som release-tekst.
+
+Både release-workflowet og CI (`.github/workflows/ci.yml`) henter
+`libmpv-2.dll` fra [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake)
+og bygger med `NUVIO_EMBED_LIBMPV_PATH`. Derfor har exe-filen fra både main
+(CI-artefaktet) og en release den indbyggede afspiller.
 
 Versionsnumre følger udgivelsesdatoen som Sharkord-klienten og Home
 Assistant: `YYYY.M.PATCH`. Første release i en måned ender på `.0` (for

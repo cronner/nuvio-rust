@@ -189,6 +189,8 @@ const NEXT_EPISODE_THRESHOLD: f64 = 0.99;
 const NEXT_EPISODE_SEARCH_MS: u64 = 3000;
 // Next-episode countdown before the matching stream starts (official: 3 s).
 const NEXT_EPISODE_COUNTDOWN_SECS: u8 = 3;
+// "Still watching?" prompt: countdown before playback stops (official: 60 s).
+const STILL_WATCHING_COUNTDOWN_SECS: u8 = 60;
 // Next-episode stream events use their own generation range so they never
 // collide with the streams page search (which counts from 0).
 const NEXT_SEARCH_GEN_BASE: u64 = 1 << 40;
@@ -239,6 +241,12 @@ enum BarAct {
     SourcesReload,
     SubDelay(i64),
     SubDelayReset,
+    AudioDelay(i64),
+    AudioDelayReset,
+    SkipSegment,
+    ChapterPicked(String),
+    StillWatchingContinue,
+    StillWatchingExit,
     SyncReload,
     SyncCapture,
     SyncCuePicked(String),
@@ -288,6 +296,7 @@ enum Msg {
         result: Result<Vec<AddonSubDto>, String>,
     },
     SubtitleCues { generation: u64, result: Result<Vec<crate::player_assets::SubtitleCueItem>, String> },
+    SkipSegments { generation: u64, result: Result<Vec<crate::skip::SkipSegment>, String> },
     UpdateChecked(Result<crate::updater::AppUpdateInfo, String>),
     UpdateInstalled(Result<(), String>),
     Image { url: String, result: Result<ImgPayload, String> },
@@ -3144,6 +3153,38 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Vis kort og knap til næste afsnit sidst i et afsnit.",
         "Show the next-episode card and button at the end of an episode.",
     ));
+    l.set_auto_play_next_label(t(
+        "Afspil næste afsnit automatisk",
+        "Auto-play next episode",
+    ));
+    l.set_next_threshold_label(t("Start næste afsnit", "Start next episode"));
+    l.set_threshold_p99(t("Ved 99 %", "At 99%"));
+    l.set_threshold_min1(t("1 min før slut", "1 min before end"));
+    l.set_threshold_min2(t("2 min før slut", "2 min before end"));
+    l.set_threshold_min3(t("3 min før slut", "3 min before end"));
+    l.set_still_watching_label(t("Husker du stadig ser du?", "Still watching?"));
+    l.set_still_watching_note(t(
+        "Spørg efter flere automatisk afspillede afsnit og stop, hvis du ikke svarer.",
+        "Ask after several auto-played episodes and stop if you do not answer.",
+    ));
+    l.set_still_watching_after(t("Efter antal afsnit", "After this many episodes"));
+    l.set_skip_playback_label(t(
+        "Spring intro og outro over",
+        "Skip intro and outro",
+    ));
+    l.set_skip_auto_intro_label(t(
+        "Spring intro over automatisk",
+        "Auto-skip intro",
+    ));
+    l.set_skip_auto_recap_label(t(
+        "Spring recap over automatisk",
+        "Auto-skip recap",
+    ));
+    l.set_skip_auto_outro_label(t(
+        "Spring outro over automatisk",
+        "Auto-skip outro",
+    ));
+    l.set_remember_audio_delay_label(t("Husk lydforsinkelse", "Remember audio delay"));
     l.set_external_player_label(t("Brug ekstern mpv", "Use external mpv"));
     l.set_external_player_note(t(
         "Åbn streams i mpv på computeren i stedet for den indbyggede afspiller.",
@@ -3265,6 +3306,12 @@ fn player_labels(en: bool) -> PlayerLabels {
         auto_sync: t("Auto-synk", "Auto Sync"),
         reload: t("Genindlæs", "Reload"),
         capture: t("Fang linje", "Capture"),
+        chapters: t("Kapitler", "Chapters"),
+        chapters_title: t("Kapitler", "Chapters"),
+        still_watching_title: t("Husker du stadig ser du?", "Are you still watching?"),
+        still_watching_text: t("Afspilningen stopper om", "Playback stops in"),
+        still_watching_continue: t("Fortsæt", "Continue"),
+        still_watching_exit: t("Afslut", "Exit"),
     }
 }
 
@@ -3455,6 +3502,31 @@ struct Ctl {
     subs_gen: u64,
     player_menu: i32,
     sub_delay_ms: i64,
+    audio_delay_ms: i64,
+    // IntroDB skip segments (intro/recap/outro) and the manual skip pill text
+    skip_gen: u64,
+    skip_segments: Vec<crate::skip::SkipSegment>,
+    skip_auto_done: Vec<bool>,
+    skip_text: String,
+    // Chapters of the video being played (from mpv's chapter-list)
+    player_chapters: Vec<crate::skip::SkipChapter>,
+    // Next-episode autoplay + still-watching prompt
+    next_auto_triggered: bool,
+    next_auto_pending: bool,
+    consecutive_auto_plays: u32,
+    still_watching_left: Option<u8>,
+    still_watching_at: u64,
+    // Cached playback settings used on the tick/bar hot path (see
+    // sync_playback_prefs), so DesktopSettings is not parsed every tick.
+    pref_skip_intro: bool,
+    pref_auto_skip_intro: bool,
+    pref_auto_skip_recap: bool,
+    pref_auto_skip_outro: bool,
+    pref_auto_play_next: bool,
+    pref_next_threshold_secs: u32,
+    pref_still_watching: bool,
+    pref_still_watching_threshold: u32,
+    pref_remember_audio_delay: bool,
     // Signatures of the player menu models (see sync_bar_models)
     audio_sig: u64,
     subs_sig: u64,
@@ -3564,8 +3636,8 @@ impl UiSender {
         (Self { inner }, rx)
     }
 
-    fn send(&self, msg: Msg) -> Result<(), std::sync::mpsc::SendError<Msg>> {
-        let result = self.inner.send(msg);
+    fn send(&self, msg: Msg) -> Result<(), ()> {
+        let result = self.inner.send(msg).map_err(|_| ());
         if result.is_ok() {
             wake_ui_from_any_thread();
         }
@@ -8089,6 +8161,8 @@ impl Ctl {
         forced_start: Option<f64>,
     ) {
         let switching = self.player_active;
+        // Settings read before the player switches (audio delay + next episode).
+        let delay_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
         // Switching episodes while the player is open: finish the old Floppy
         // playback session and drop the old mpv child hooks before
         // `player_play_native` destroys that child window.
@@ -8186,6 +8260,30 @@ impl Ctl {
                 self.sub_delay_ms = 0;
                 self.bar.set_sub_delay_text(shared("0.0 s"));
                 self.reset_sub_sync();
+                // Audio delay is restored from settings when "remember audio
+                // delay" is on; otherwise every playback starts at 0.
+                self.audio_delay_ms = if delay_settings.remember_audio_delay {
+                    delay_settings.audio_delay_ms.clamp(-60_000, 60_000)
+                } else {
+                    0
+                };
+                let _ = crate::player_set_audio_delay(
+                    crate::bridge::app_state(),
+                    self.audio_delay_ms,
+                );
+                self.bar
+                    .set_audio_delay_text(shared(&format_sub_delay(self.audio_delay_ms)));
+                // Fresh IntroDB lookup and chapter list for the new video.
+                self.skip_segments.clear();
+                self.skip_auto_done.clear();
+                self.skip_gen = self.skip_gen.wrapping_add(1);
+                self.skip_text.clear();
+                self.bar.set_skip_text(shared(""));
+                self.player_chapters.clear();
+                self.bar.set_chapters(model_rc(Vec::<ChapterItem>::new()));
+                self.next_auto_triggered = false;
+                self.next_auto_pending = false;
+                self.clear_still_watching();
                 self.player_menu = 0;
                 win::set_bar_menu_open(false);
                 self.bar_visible = false;
@@ -8229,6 +8327,7 @@ impl Ctl {
                 self.last_dur_secs = 0;
                 self.current_binge_group = choice.binge_group.clone();
                 self.init_next_episode(&target);
+                self.spawn_skip_segments(&target);
                 if let Some(child) = crate::player_child_hwnd() {
                     self.video_host_hwnd = child;
                     self.last_child_scan_ms = 0;
@@ -8337,6 +8436,7 @@ impl Ctl {
         if self.bar.get_speed_text().as_str() != speed_text.as_str() {
             self.bar.set_speed_text(shared(&speed_text));
         }
+        self.update_skip();
         self.sync_bar_models();
         self.update_banner();
     }
@@ -8372,8 +8472,35 @@ impl Ctl {
         if self.player_subs.iter().any(|t| t.selected && !t.external) {
             self.external_sub_selected = None;
         }
+        if st.chapters != self.player_chapters {
+            self.player_chapters = st.chapters.clone();
+            self.push_chapters_model();
+        }
         self.floppy_on_state();
         self.push_bar_state();
+    }
+
+    /// Pushes the mpv chapters as "time · title" rows for the Chapters menu.
+    fn push_chapters_model(&mut self) {
+        let items: Vec<ChapterItem> = self
+            .player_chapters
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let secs = (c.start_ms.max(0) as f64) / 1000.0;
+                let title = c.title.trim();
+                let label = if title.is_empty() {
+                    fmt_time(secs)
+                } else {
+                    format!("{} · {}", fmt_time(secs), title)
+                };
+                ChapterItem {
+                    id: shared(&i.to_string()),
+                    label: shared(&label),
+                }
+            })
+            .collect();
+        self.bar.set_chapters(model_rc(items));
     }
 
     fn tick_player(&mut self) {
@@ -8434,7 +8561,10 @@ impl Ctl {
         let active = win::app_is_active(self.main_hwnd);
         if active {
             self.inactive_bar = false;
-        } else if self.bar_visible && !self.inactive_bar {
+        } else if self.bar_visible
+            && !self.inactive_bar
+            && self.still_watching_left.is_none()
+        {
             self.hide_player_bar();
             self.hide_banner();
             return;
@@ -8460,11 +8590,20 @@ impl Ctl {
             self.update_banner();
         } else {
             self.hide_banner();
-            if self.bar_visible && self.inactive_bar && !pointer_on_player {
+            // The "Still watching?" prompt stays up and keeps counting even
+            // when another app is in front.
+            if self.bar_visible
+                && self.inactive_bar
+                && !pointer_on_player
+                && self.still_watching_left.is_none()
+            {
                 self.hide_player_bar();
                 return;
             }
-            if !self.bar_visible && !cursor_activity {
+            if !self.bar_visible
+                && !cursor_activity
+                && self.still_watching_left.is_none()
+            {
                 return;
             }
         }
@@ -8502,14 +8641,17 @@ impl Ctl {
             if player_bar_idle_hidden(
                 idle_ms,
                 cursor_over,
-                self.player_menu != 0,
+                self.player_menu != 0 || self.still_watching_left.is_some(),
                 self.player_loading,
                 self.bar.get_dragging(),
             ) {
                 self.hide_player_bar();
             }
-        } else if (self.player_loading || self.player_menu != 0) && active {
-            // Come back to a loading spinner or an open menu after Alt+Tab.
+        } else if ((self.player_loading || self.player_menu != 0) && active)
+            || self.still_watching_left.is_some()
+        {
+            // Come back to a loading spinner or an open menu after Alt+Tab;
+            // the "Still watching?" prompt is shown regardless of focus.
             self.show_bar();
         }
         let pos_secs = self.player_pos.max(0.0) as u64;
@@ -8567,7 +8709,7 @@ impl Ctl {
             return;
         }
         let scale = self.app.window().scale_factor().max(0.5);
-        let menu_open = self.player_menu != 0;
+        let menu_open = self.player_menu != 0 || self.still_watching_left.is_some();
         // Responsive bar like the official player's layout breakpoints: the bar
         // spans the video width, controls grow on big windows and shrink (with
         // icon-only buttons in a compact row) on narrow windows so nothing gets
@@ -8580,7 +8722,9 @@ impl Ctl {
             && !self.sync_cues.is_empty()
             && !self.sync_loading
             && !self.sync_error;
-        let base_h = if menu_open {
+        let base_h = if self.still_watching_left.is_some() {
+            360.0
+        } else if menu_open {
             if sync_list {
                 720.0
             } else if self.player_menu == 4 {
@@ -8851,6 +8995,8 @@ impl Ctl {
     /// pill (or N) starts the next-episode flow again.
     fn dismiss_next_banner(&mut self) {
         self.cancel_next_flow(true);
+        self.next_auto_pending = false;
+        self.next_auto_triggered = true;
         self.next_dismissed = true;
         self.update_banner();
     }
@@ -8893,10 +9039,20 @@ impl Ctl {
             return;
         }
         let Some(target) = self.next_ep.clone() else {
+            self.next_auto_pending = false;
             self.cancel_next_flow(true);
             return;
         };
+        let was_auto = self.next_auto_pending;
+        self.next_auto_pending = false;
         let candidates = std::mem::take(&mut self.next_candidates);
+        if was_auto {
+            // Autoplay found no stream from the same binge group: keep the
+            // episode playing and leave the up-next card for a manual pick.
+            self.cancel_next_flow(true);
+            self.update_banner();
+            return;
+        }
         self.cancel_next_flow(false);
         self.open_next_streams_from_search(target, search_gen, candidates, search_done);
     }
@@ -8905,6 +9061,20 @@ impl Ctl {
     /// tick while the player is active, also when another window is in front.
     fn tick_next_episode(&mut self) {
         let now = win::epoch_ms();
+        if let Some(left) = self.still_watching_left {
+            if now >= self.still_watching_at {
+                if left <= 1 {
+                    // No answer: stop playback and return to the app.
+                    self.clear_still_watching();
+                    self.close_player();
+                    return;
+                }
+                self.still_watching_left = Some(left - 1);
+                self.still_watching_at = now + 1000;
+                self.push_still_watching_text();
+            }
+            return;
+        }
         if self.next_searching && now >= self.next_search_deadline {
             self.decide_next_episode(false);
             return;
@@ -8934,6 +9104,8 @@ impl Ctl {
             self.cancel_next_flow(true);
             return;
         };
+        let is_auto = self.next_auto_pending;
+        self.next_auto_pending = false;
         target.start_secs =
             self.resume_secs(&target.content_id, target.season, target.episode);
         self.next_searching = false;
@@ -8947,6 +9119,16 @@ impl Ctl {
         crate::cancel_stream_search(old_search_gen);
         self.save_progress(true);
         self.start_play(target, picked);
+        // Count episodes that started on their own; any manual switch resets
+        // the streak. The "Still watching?" prompt pauses the new episode.
+        self.consecutive_auto_plays = if is_auto {
+            self.consecutive_auto_plays.saturating_add(1)
+        } else {
+            0
+        };
+        if is_auto && self.player_active && self.should_prompt_still_watching() {
+            self.enter_still_watching_prompt();
+        }
     }
 
     /// Next-episode button/card (official `playNextEpisode`): the current
@@ -8955,7 +9137,7 @@ impl Ctl {
     /// stream list for the next episode opens. Ignored while a search or
     /// countdown runs and for an episode that has not aired.
     fn request_next_episode(&mut self) {
-        if !self.player_active || !self.next_aired {
+        if !self.player_active || !self.next_aired || self.still_watching_left.is_some() {
             return;
         }
         if self.next_searching || self.next_countdown.is_some() {
@@ -9013,7 +9195,13 @@ impl Ctl {
             return;
         }
         if res.is_err() {
+            let was_auto = self.next_auto_pending;
+            self.next_auto_pending = false;
             self.cancel_next_flow(true);
+            if was_auto {
+                self.update_banner();
+                return;
+            }
             if let Some(target) = self.next_ep.clone() {
                 self.open_next_streams(target);
             }
@@ -9051,10 +9239,35 @@ impl Ctl {
     /// the next episode. Hidden while a menu is open or the player is not the
     /// active window.
     fn update_banner(&mut self) {
+        let threshold_secs = self.pref_next_threshold_secs;
         let at_end = self.player_dur > 60.0
             && (self.player_ended
-                || self.player_pos / self.player_dur >= NEXT_EPISODE_THRESHOLD);
+                || if threshold_secs == 0 {
+                    self.player_pos / self.player_dur >= NEXT_EPISODE_THRESHOLD
+                } else {
+                    self.player_pos >= self.player_dur - threshold_secs as f64
+                });
         let flow = self.next_searching || self.next_countdown.is_some();
+        // Auto-play: start the next-episode flow once when the threshold is
+        // reached. Without a stream from the same binge group the flow stops
+        // and the card stays up for a manual choice (see decide_next_episode).
+        if self.player_active
+            && at_end
+            && !self.player_paused
+            && !flow
+            && !self.next_auto_triggered
+            && self.pref_auto_play_next
+            && self.banner_enabled
+            && self.next_ep.is_some()
+            && self.next_aired
+            && !self.next_dismissed
+            && self.still_watching_left.is_none()
+        {
+            self.next_auto_triggered = true;
+            self.next_auto_pending = true;
+            self.request_next_episode();
+            return;
+        }
         let show = self.player_active
             && self.main_hwnd != 0
             && self.next_ep.is_some()
@@ -9166,6 +9379,10 @@ impl Ctl {
             self.player_buffered = 0.0;
         } else {
             let target = !self.player_paused;
+            if !target && self.still_watching_left.is_some() {
+                self.clear_still_watching();
+                self.consecutive_auto_plays = 0;
+            }
             let _ = crate::player_set_paused(state, target);
             self.player_paused = target;
             if !target {
@@ -9248,10 +9465,206 @@ impl Ctl {
                 self.bar.set_vol_text(shared(&format!("{:.0}%", target)));
                 self.show_bar();
             }
-            VideoAction::NextEpisode => self.request_next_episode(),
+            VideoAction::NextEpisode => {
+                self.next_auto_pending = false;
+                self.next_auto_triggered = true;
+                self.request_next_episode();
+            }
             VideoAction::DismissNext => self.dismiss_next_banner(),
             VideoAction::Close => self.close_player(),
         }
+    }
+
+    /// Sets the audio delay (mpv `audio-delay`) and stores it when "remember
+    /// audio delay" is on.
+    fn set_audio_delay(&mut self, ms: i64) {
+        self.audio_delay_ms = ms.clamp(-60_000, 60_000);
+        let state = crate::bridge::app_state();
+        let _ = crate::player_set_audio_delay(state, self.audio_delay_ms);
+        self.bar
+            .set_audio_delay_text(shared(&format_sub_delay(self.audio_delay_ms)));
+        if self.pref_remember_audio_delay {
+            let ms = self.audio_delay_ms;
+            let _ = self.save_playback_pref_edit(|s| s.audio_delay_ms = ms);
+        }
+    }
+
+    /// Shows the manual skip pill for an active IntroDB segment and seeks past
+    /// it at once when the segment kind's auto-skip flag is on. Each segment
+    /// is auto-skipped at most once per playback, and a manual skip hides the
+    /// pill for that segment.
+    fn update_skip(&mut self) {
+        if !self.player_active {
+            return;
+        }
+        let mut pill = String::new();
+        if self.player_dur > 0.0 && !self.skip_segments.is_empty() && self.pref_skip_intro {
+            {
+                let mut pos = self.player_pos;
+                for _ in 0..2 {
+                    let Some((idx, seg)) = crate::skip::active_skip(&self.skip_segments, pos)
+                    else {
+                        break;
+                    };
+                    let seg = seg.clone();
+                    if self.skip_auto_done.get(idx).copied().unwrap_or(true) {
+                        break;
+                    }
+                    let auto = seg.kind.auto_enabled(
+                        self.pref_auto_skip_intro,
+                        self.pref_auto_skip_recap,
+                        self.pref_auto_skip_outro,
+                    );
+                    if !auto {
+                        pill = self.t(seg.kind.label_da(), seg.kind.label_en());
+                        break;
+                    }
+                    if let Some(slot) = self.skip_auto_done.get_mut(idx) {
+                        *slot = true;
+                    }
+                    let target = (seg.end + 0.05).min(self.player_dur);
+                    let _ = crate::player_seek(crate::bridge::app_state(), target);
+                    self.player_pos = target;
+                    self.last_pos_secs = target.max(0.0) as u64;
+                    if !self.bar.get_dragging() {
+                        self.bar.set_position(target as f32);
+                        self.bar.set_pos_text(shared(&fmt_time(target)));
+                    }
+                    pos = target;
+                }
+            }
+        }
+        if self.skip_text != pill {
+            self.skip_text = pill;
+            self.bar.set_skip_text(shared(&self.skip_text));
+        }
+    }
+
+    /// Manual skip: jumps to the end of the segment under the playhead and
+    /// hides the pill for the rest of this playback.
+    fn skip_active_segment(&mut self) {
+        let Some((idx, seg)) = crate::skip::active_skip(&self.skip_segments, self.player_pos)
+        else {
+            return;
+        };
+        let seg = seg.clone();
+        if let Some(slot) = self.skip_auto_done.get_mut(idx) {
+            *slot = true;
+        }
+        let end = seg.end + 0.05;
+        let target = if self.player_dur > 0.0 {
+            end.min(self.player_dur)
+        } else {
+            end
+        };
+        let _ = crate::player_seek(crate::bridge::app_state(), target);
+        self.player_pos = target;
+        self.push_bar_state();
+    }
+
+    /// Starts the IntroDB segments lookup for the title being played. Only
+    /// IMDb ids (tt...) can be looked up; other ids skip the request.
+    fn spawn_skip_segments(&mut self, target: &PlayTarget) {
+        let state = crate::bridge::app_state();
+        let settings = crate::load_settings_inner(&state.kv);
+        if !settings.skip_intro_enabled {
+            return;
+        }
+        let Some(imdb) = [target.content_id.as_str(), target.play_id.as_str()]
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| s.starts_with("tt") && s.len() > 2)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        // Episodes use the series lookup; titles without a season/episode
+        // (movies) use the movie lookup.
+        let (season, episode) = match (target.season, target.episode) {
+            (Some(s), Some(e)) => (Some(s), Some(e)),
+            _ => (None, None),
+        };
+        let base_url = settings.introdb_url.clone();
+        let generation = self.skip_gen;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(result) =
+                crate::skip::fetch_introdb_segments(&base_url, &imdb, season, episode).await
+            {
+                let _ = tx.send(Msg::SkipSegments {
+                    generation,
+                    result: Ok(result),
+                });
+            }
+        });
+    }
+
+    fn push_still_watching_text(&mut self) {
+        let left = self.still_watching_left.unwrap_or(0);
+        self.bar
+            .set_still_watching_left(shared(&format!("{left}s")));
+    }
+
+    fn clear_still_watching(&mut self) {
+        if self.still_watching_left.take().is_some() {
+            self.bar.set_still_watching(false);
+            self.layout_bar(true, None);
+        }
+    }
+
+    /// Official `shouldEnterStillWatchingPrompt`: only after several
+    /// auto-played episodes in a row.
+    fn should_prompt_still_watching(&self) -> bool {
+        let threshold = self.pref_still_watching_threshold.clamp(2, 6);
+        self.pref_still_watching && self.consecutive_auto_plays >= threshold
+    }
+
+    /// Refreshes the cached playback settings after Settings → Playback saved
+    /// a change (and when the settings page is (re)filled).
+    fn sync_playback_prefs(&mut self) {
+        let state = crate::bridge::app_state();
+        let s = crate::load_settings_inner(&state.kv);
+        self.pref_skip_intro = s.skip_intro_enabled;
+        self.pref_auto_skip_intro = s.auto_skip_intro;
+        self.pref_auto_skip_recap = s.auto_skip_recap;
+        self.pref_auto_skip_outro = s.auto_skip_outro;
+        self.pref_auto_play_next = s.auto_play_next_episode;
+        self.pref_next_threshold_secs = s.next_episode_threshold_secs;
+        self.pref_still_watching = s.still_watching_enabled;
+        self.pref_still_watching_threshold = s.still_watching_threshold;
+        self.pref_remember_audio_delay = s.remember_audio_delay;
+    }
+
+    /// Pauses the new episode and asks "Still watching?" with a 60 s
+    /// countdown; no answer closes the player (official behaviour).
+    fn enter_still_watching_prompt(&mut self) {
+        if self.still_watching_left.is_some() {
+            return;
+        }
+        let _ = crate::player_set_paused(crate::bridge::app_state(), true);
+        self.player_paused = true;
+        self.bar.set_paused(true);
+        self.cancel_next_flow(true);
+        self.player_menu = 0;
+        self.bar.set_menu(0);
+        win::set_bar_menu_open(false);
+        self.still_watching_left = Some(STILL_WATCHING_COUNTDOWN_SECS);
+        self.still_watching_at = win::epoch_ms() + 1000;
+        self.bar.set_still_watching(true);
+        self.push_still_watching_text();
+        self.show_bar();
+    }
+
+    fn still_watching_continue(&mut self) {
+        if self.still_watching_left.is_none() {
+            return;
+        }
+        self.clear_still_watching();
+        self.consecutive_auto_plays = 0;
+        let _ = crate::player_set_paused(crate::bridge::app_state(), false);
+        self.player_paused = false;
+        self.push_bar_state();
+        self.show_bar();
     }
 
     fn set_sub_delay(&mut self, ms: i64) {
@@ -9441,6 +9854,19 @@ impl Ctl {
         if !self.player_active {
             return;
         }
+        // The "Still watching?" prompt owns the controls: no menus or next
+        // episode flow may open on top of it.
+        if self.still_watching_left.is_some()
+            && !matches!(
+                act,
+                BarAct::PlayPause
+                    | BarAct::StillWatchingContinue
+                    | BarAct::StillWatchingExit
+                    | BarAct::Close
+            )
+        {
+            return;
+        }
         let state = crate::bridge::app_state();
         let refocus = !matches!(
             &act,
@@ -9448,6 +9874,12 @@ impl Ctl {
                 | BarAct::SeekPreview(_)
                 | BarAct::NextEpisode
                 | BarAct::Close
+                | BarAct::AudioDelay(_)
+                | BarAct::AudioDelayReset
+                | BarAct::SkipSegment
+                | BarAct::ChapterPicked(_)
+                | BarAct::StillWatchingContinue
+                | BarAct::StillWatchingExit
                 | BarAct::SyncReload
                 | BarAct::SyncCapture
                 | BarAct::SyncCuePicked(_)
@@ -9552,6 +9984,35 @@ impl Ctl {
                 self.clear_sync_pick();
                 self.show_bar();
             }
+            BarAct::AudioDelay(delta) => {
+                let v = (self.audio_delay_ms + delta).clamp(-60_000, 60_000);
+                self.set_audio_delay(v);
+                self.show_bar();
+            }
+            BarAct::AudioDelayReset => {
+                self.set_audio_delay(0);
+                self.show_bar();
+            }
+            BarAct::SkipSegment => {
+                self.skip_active_segment();
+                self.show_bar();
+            }
+            BarAct::ChapterPicked(id) => {
+                if let Ok(idx) = id.parse::<usize>()
+                    && let Some(ch) = self.player_chapters.get(idx)
+                {
+                    let target = (ch.start_ms.max(0) as f64) / 1000.0;
+                    let _ = crate::player_seek(state, target);
+                    self.player_pos = target;
+                    self.push_bar_state();
+                }
+                self.show_bar();
+            }
+            BarAct::StillWatchingContinue => self.still_watching_continue(),
+            BarAct::StillWatchingExit => {
+                self.clear_still_watching();
+                self.close_player_inner(true);
+            }
             BarAct::SyncReload => {
                 self.sub_sync_load(true);
                 self.show_bar();
@@ -9566,7 +10027,11 @@ impl Ctl {
             }
             BarAct::ToggleFullscreen => self.toggle_fullscreen(),
             BarAct::ToggleMaximize => self.toggle_maximize(),
-            BarAct::NextEpisode => self.request_next_episode(),
+            BarAct::NextEpisode => {
+                self.next_auto_pending = false;
+                self.next_auto_triggered = true;
+                self.request_next_episode();
+            }
             BarAct::Close => self.close_player(),
         }
         if self.player_active {
@@ -9669,6 +10134,17 @@ impl Ctl {
         self.bar.set_menu(0);
         self.bar.set_dragging(false);
         self.hide_banner();
+        self.clear_still_watching();
+        self.skip_segments.clear();
+        self.skip_auto_done.clear();
+        self.skip_gen = self.skip_gen.wrapping_add(1);
+        self.skip_text.clear();
+        self.bar.set_skip_text(shared(""));
+        self.player_chapters.clear();
+        self.bar.set_chapters(model_rc(Vec::<ChapterItem>::new()));
+        self.next_auto_triggered = false;
+        self.next_auto_pending = false;
+        self.consecutive_auto_plays = 0;
         self.next_ep = None;
         self.next_thumb_url = None;
         self.next_released = None;
@@ -9764,6 +10240,28 @@ impl Ctl {
         self.app.set_auto_subtitle_select(settings.auto_subtitle_select);
         self.app.set_subtitle_strip_sdh(settings.subtitle_strip_sdh);
         self.app.set_next_episode_enabled(settings.next_episode_enabled);
+        self.app.set_skip_intro_enabled(settings.skip_intro_enabled);
+        self.app.set_auto_skip_intro(settings.auto_skip_intro);
+        self.app.set_auto_skip_recap(settings.auto_skip_recap);
+        self.app.set_auto_skip_outro(settings.auto_skip_outro);
+        self.app
+            .set_auto_play_next_episode(settings.auto_play_next_episode);
+        self.app
+            .set_episode_threshold(shared(&settings.next_episode_threshold_secs.to_string()));
+        self.app.set_still_watching_enabled(settings.still_watching_enabled);
+        self.app
+            .set_still_watching_threshold(shared(&settings.still_watching_threshold.to_string()));
+        self.app
+            .set_remember_audio_delay(settings.remember_audio_delay);
+        self.pref_skip_intro = settings.skip_intro_enabled;
+        self.pref_auto_skip_intro = settings.auto_skip_intro;
+        self.pref_auto_skip_recap = settings.auto_skip_recap;
+        self.pref_auto_skip_outro = settings.auto_skip_outro;
+        self.pref_auto_play_next = settings.auto_play_next_episode;
+        self.pref_next_threshold_secs = settings.next_episode_threshold_secs;
+        self.pref_still_watching = settings.still_watching_enabled;
+        self.pref_still_watching_threshold = settings.still_watching_threshold;
+        self.pref_remember_audio_delay = settings.remember_audio_delay;
         self.app.set_external_player_enabled(settings.external_player_enabled);
         let night = match settings.night_mode.trim().to_lowercase().as_str() {
             "low" => "low",
@@ -10706,6 +11204,101 @@ impl Ctl {
         }
     }
 
+    fn toggle_skip_playback(&mut self, which: &str) {
+        let state = crate::bridge::app_state();
+        let s = crate::load_settings_inner(&state.kv);
+        let (value, apply): (bool, fn(&mut crate::DesktopSettings, bool)) = match which {
+            "master" => (!s.skip_intro_enabled, |s, v| s.skip_intro_enabled = v),
+            "intro" => (!s.auto_skip_intro, |s, v| s.auto_skip_intro = v),
+            "recap" => (!s.auto_skip_recap, |s, v| s.auto_skip_recap = v),
+            _ => (!s.auto_skip_outro, |s, v| s.auto_skip_outro = v),
+        };
+        if self.save_playback_pref_edit(|s| apply(s, value)) {
+            let s = crate::load_settings_inner(&state.kv);
+            self.app.set_skip_intro_enabled(s.skip_intro_enabled);
+            self.app.set_auto_skip_intro(s.auto_skip_intro);
+            self.app.set_auto_skip_recap(s.auto_skip_recap);
+            self.app.set_auto_skip_outro(s.auto_skip_outro);
+            self.sync_playback_prefs();
+            if !s.skip_intro_enabled {
+                self.skip_segments.clear();
+                self.skip_auto_done.clear();
+                self.skip_text.clear();
+                self.bar.set_skip_text(shared(""));
+            } else if self.player_active
+                && self.skip_segments.is_empty()
+                && let Some(target) = self.play_target.clone()
+            {
+                self.spawn_skip_segments(&target);
+            }
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_auto_play_next(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).auto_play_next_episode;
+        if self.save_playback_pref_edit(|s| s.auto_play_next_episode = value) {
+            self.app.set_auto_play_next_episode(value);
+            self.sync_playback_prefs();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_next_episode_threshold(&mut self, key: &str) {
+        let secs: u32 = match key.trim() {
+            "60" => 60,
+            "120" => 120,
+            "180" => 180,
+            _ => 0,
+        };
+        if self.save_playback_pref_edit(|s| s.next_episode_threshold_secs = secs) {
+            self.app.set_episode_threshold(shared(&secs.to_string()));
+            self.sync_playback_prefs();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_still_watching(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).still_watching_enabled;
+        if self.save_playback_pref_edit(|s| s.still_watching_enabled = value) {
+            self.app.set_still_watching_enabled(value);
+            self.sync_playback_prefs();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_still_watching_threshold(&mut self, key: &str) {
+        let threshold: u32 = match key.trim() {
+            "2" => 2,
+            "4" => 4,
+            "6" => 6,
+            _ => 3,
+        };
+        if self.save_playback_pref_edit(|s| s.still_watching_threshold = threshold) {
+            self.app
+                .set_still_watching_threshold(shared(&threshold.to_string()));
+            self.sync_playback_prefs();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_remember_audio_delay(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).remember_audio_delay;
+        if self.save_playback_pref_edit(|s| {
+            s.remember_audio_delay = value;
+            if !value {
+                s.audio_delay_ms = 0;
+            }
+        }) {
+            self.app.set_remember_audio_delay(value);
+            self.sync_playback_prefs();
+            self.mark_playback_saved();
+        }
+    }
+
     fn toggle_external_player(&mut self) {
         let state = crate::bridge::app_state();
         let value = !crate::load_settings_inner(&state.kv).external_player_enabled;
@@ -11391,6 +11984,16 @@ impl Ctl {
                 self.push_sync_state();
                 self.layout_bar(true, None);
             }
+            Msg::SkipSegments { generation, result } => {
+                if self.player_active
+                    && generation == self.skip_gen
+                    && let Ok(segs) = result
+                {
+                    self.skip_auto_done = vec![false; segs.len()];
+                    self.skip_segments = segs;
+                    self.push_bar_state();
+                }
+            }
             Msg::UpdateChecked(res) => self.on_update_checked(res),
             Msg::UpdateInstalled(res) => self.on_update_installed(res),
             Msg::Image { url, result } => self.on_image(&url, result),
@@ -11624,6 +12227,30 @@ pub fn run() {
             let _ = t.send(Msg::Bar(BarAct::SubDelayReset));
         });
         let t = tx.clone();
+        bar.on_audio_delay(move |delta| {
+            let _ = t.send(Msg::Bar(BarAct::AudioDelay(delta as i64)));
+        });
+        let t = tx.clone();
+        bar.on_audio_delay_reset(move || {
+            let _ = t.send(Msg::Bar(BarAct::AudioDelayReset));
+        });
+        let t = tx.clone();
+        bar.on_skip_segment(move || {
+            let _ = t.send(Msg::Bar(BarAct::SkipSegment));
+        });
+        let t = tx.clone();
+        bar.on_chapter_picked(move |id| {
+            let _ = t.send(Msg::Bar(BarAct::ChapterPicked(id.to_string())));
+        });
+        let t = tx.clone();
+        bar.on_still_watching_continue(move || {
+            let _ = t.send(Msg::Bar(BarAct::StillWatchingContinue));
+        });
+        let t = tx.clone();
+        bar.on_still_watching_exit(move || {
+            let _ = t.send(Msg::Bar(BarAct::StillWatchingExit));
+        });
+        let t = tx.clone();
         bar.on_sync_reload(move || {
             let _ = t.send(Msg::Bar(BarAct::SyncReload));
         });
@@ -11852,6 +12479,26 @@ pub fn run() {
         subs_gen: 0,
         player_menu: 0,
         sub_delay_ms: 0,
+        audio_delay_ms: 0,
+        skip_gen: 0,
+        skip_segments: Vec::new(),
+        skip_auto_done: Vec::new(),
+        skip_text: String::new(),
+        player_chapters: Vec::new(),
+        next_auto_triggered: false,
+        next_auto_pending: false,
+        consecutive_auto_plays: 0,
+        still_watching_left: None,
+        still_watching_at: 0,
+        pref_skip_intro: true,
+        pref_auto_skip_intro: false,
+        pref_auto_skip_recap: false,
+        pref_auto_skip_outro: false,
+        pref_auto_play_next: true,
+        pref_next_threshold_secs: 0,
+        pref_still_watching: false,
+        pref_still_watching_threshold: 3,
+        pref_remember_audio_delay: true,
         audio_sig: u64::MAX,
         subs_sig: u64::MAX,
         speed_sig: u64::MAX,
@@ -12171,6 +12818,30 @@ pub fn run() {
         let c = ctl.clone();
         app.on_next_episode_toggle(move || {
             guard(|| c.borrow_mut().toggle_next_episode());
+        });
+        let c = ctl.clone();
+        app.on_auto_play_next_toggle(move || {
+            guard(|| c.borrow_mut().toggle_auto_play_next());
+        });
+        let c = ctl.clone();
+        app.on_episode_threshold_picked(move |key| {
+            guard(|| c.borrow_mut().pick_next_episode_threshold(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_still_watching_toggle(move || {
+            guard(|| c.borrow_mut().toggle_still_watching());
+        });
+        let c = ctl.clone();
+        app.on_still_watching_threshold_picked(move |key| {
+            guard(|| c.borrow_mut().pick_still_watching_threshold(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_skip_playback_toggle(move |which| {
+            guard(|| c.borrow_mut().toggle_skip_playback(which.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_remember_audio_delay_toggle(move || {
+            guard(|| c.borrow_mut().toggle_remember_audio_delay());
         });
         let c = ctl.clone();
         app.on_external_player_toggle(move || {

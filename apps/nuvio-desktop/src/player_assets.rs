@@ -318,7 +318,7 @@ fn strip_tags_and_ass(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
-        let Some(pos) = rest.find(|c| matches!(c, '<' | '{' | '\\')) else {
+        let Some(pos) = rest.find(['<', '{', '\\']) else {
             out.push_str(rest);
             break;
         };

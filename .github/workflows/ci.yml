@@ -16,9 +16,47 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Build without libmpv here: the embedded DLL is only needed for
-      # playback, and build.rs emits a warning when it is missing.
+      # Download the same libmpv runtime as release.yml, so the CI artifact
+      # also has the embedded player. build.rs only warns when it is missing.
+      - name: Fetch Windows libmpv runtime
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          $headers = @{ "User-Agent" = "nuvio-rust-ci" }
+          if ($env:GITHUB_TOKEN) {
+            $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+          }
+          $downloadUrl = $null
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+            $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+            if (-not $asset) {
+              $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-.*\.7z$' } | Select-Object -First 1
+            }
+            if ($asset) { $downloadUrl = $asset.browser_download_url }
+          } catch {
+            Write-Warning "GitHub API request failed ($($_.Exception.Message)); falling back to release web page."
+            $latestResp = Invoke-WebRequest -Uri "https://github.com/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "nuvio-rust-ci" }
+            $finalUri = $latestResp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
+            $tag = ($finalUri.TrimEnd('/') -split '/')[-1]
+            $assetsHtml = (Invoke-WebRequest -Uri "https://github.com/shinchiro/mpv-winbuild-cmake/releases/expanded_assets/$tag" -Headers @{ "User-Agent" = "nuvio-rust-ci" }).Content
+            $paths = [regex]::Matches($assetsHtml, '/shinchiro/mpv-winbuild-cmake/releases/download/[^"''\s]+') | ForEach-Object { $_.Value } | Select-Object -Unique
+            $matchPath = $paths | Where-Object { ($_ -split '/')[-1] -match '^mpv-dev-x86_64-\d+.*\.7z$' -and ($_ -split '/')[-1] -notmatch 'v3' } | Select-Object -First 1
+            if (-not $matchPath) {
+              $matchPath = $paths | Where-Object { ($_ -split '/')[-1] -match '^mpv-dev-x86_64-.*\.7z$' } | Select-Object -First 1
+            }
+            if ($matchPath) { $downloadUrl = "https://github.com$matchPath" }
+          }
+          if (-not $downloadUrl) { throw "Could not find mpv-dev-x86_64 archive in shinchiro/mpv-winbuild-cmake releases" }
+          Invoke-WebRequest -Uri $downloadUrl -OutFile "$env:TEMP\mpv-dev.7z"
+          7z e "$env:TEMP\mpv-dev.7z" "libmpv-2.dll" -o"dist-win" -r -y
+          if (-not (Test-Path "dist-win\libmpv-2.dll")) { throw "libmpv-2.dll extraction failed" }
+
       - name: Build
+        env:
+          NUVIO_EMBED_LIBMPV_PATH: ${{ github.workspace }}\dist-win\libmpv-2.dll
         run: cargo build --release -p nuvio-desktop
 
       - uses: actions/upload-artifact@v4

@@ -43,9 +43,11 @@ cargo build --release -p nuvio-desktop
 - `libs/libmpv-2.dll` must exist for a full build; override the path with the
   env var `NUVIO_EMBED_LIBMPV_PATH`. Without the DLL the build still succeeds
   with a cargo warning, but playback does not work. The DLL is not in git
-  (`libs/*.dll` is ignored). The release workflow downloads it from
-  [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake);
-  `ci.yml` builds without it (warning only).
+  (`libs/*.dll` is ignored). Both `ci.yml` and the release workflow download
+  it from
+  [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake)
+  and build with `NUVIO_EMBED_LIBMPV_PATH`, so the exe from CI and from a
+  release has the embedded player.
 - `build.rs` also embeds `icons/icon.ico` with `rc.exe` from the Windows SDK
   (override with `RC_EXE`).
 - The release build should have no compiler warnings (the build script only
@@ -58,7 +60,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 172 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 177 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-integrations floppy   # Floppy client
@@ -82,7 +84,7 @@ cargo test --release -p nuvio-desktop floppy         # Floppy sync/queue
 | --- | --- |
 | `Cargo.toml` / `Cargo.lock` | Workspace members, version, shared dependencies; lockfile is committed |
 | `rust-toolchain.toml` | Pinned MSVC toolchain |
-| `.github/workflows/ci.yml` | Release build on push/PR, uploads `nuvio-rust.exe` |
+| `.github/workflows/ci.yml` | Release build on push/PR, fetches libmpv, uploads `nuvio-rust.exe` |
 | `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, creates GitHub Release with CHANGELOG notes |
 | `apps/nuvio-desktop/Cargo.toml` | App package; `[[bin]] name = "nuvio-rust"`, `[lib] name = "nuvio_desktop_lib"` |
 | `apps/nuvio-desktop/build.rs` | Embeds libmpv (gzip), compiles `ui-native/app.slint`, embeds the Windows icon |
@@ -1094,9 +1096,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   are `v<version>` (`v2026.12.0`); the app version text, asset names and
   release tag all come from the same workspace version.
 - `.github/workflows/ci.yml`: on pushes to `main`/`master`, on pull requests
-  and on manual dispatch, runs `cargo build --release -p nuvio-desktop` on
-  `windows-latest` (without libmpv; the build only warns) and uploads
-  `target/release/nuvio-rust.exe` as artifact `nuvio-rust-windows-x64`.
+  and on manual dispatch, downloads `mpv-dev-x86_64-*.7z` from
+  `shinchiro/mpv-winbuild-cmake`, extracts `libmpv-2.dll` to `dist-win/`,
+  builds with `NUVIO_EMBED_LIBMPV_PATH` on `windows-latest` so the artifact
+  has the embedded player, and uploads `target/release/nuvio-rust.exe` as
+  artifact `nuvio-rust-windows-x64`.
 - `.github/workflows/release.yml`: on tag `v*` (or manual dispatch) it
   downloads `mpv-dev-x86_64-*.7z` from `shinchiro/mpv-winbuild-cmake`, extracts
   `libmpv-2.dll`, builds with `NUVIO_EMBED_LIBMPV_PATH`, creates

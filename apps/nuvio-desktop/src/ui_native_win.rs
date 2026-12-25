@@ -513,9 +513,11 @@ fn dark_mode_procs() -> Option<&'static DarkModeProcs> {
                 return None;
             }
             Some(DarkModeProcs {
-                allow_window: std::mem::transmute(allow_window),
-                set_app_mode: std::mem::transmute(set_app_mode),
-                flush_menu_themes: std::mem::transmute(flush_menu_themes),
+                allow_window: std::mem::transmute::<isize, AllowDarkModeForWindowFn>(allow_window),
+                set_app_mode: std::mem::transmute::<isize, SetPreferredAppModeFn>(set_app_mode),
+                flush_menu_themes: std::mem::transmute::<isize, FlushMenuThemesFn>(
+                    flush_menu_themes,
+                ),
             })
         })
         .as_ref()

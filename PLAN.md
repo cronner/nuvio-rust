@@ -15,6 +15,12 @@
   SDH-markeringer, nattilstand,
   næste afsnit-kort og -knap, ekstern mpv, undertekststil (størrelse, fed,
   kant, skygge) og Auto Sync til undertekster.
+- Afspiller: IntroDB springer intro, recap, outro og eftertekster over
+  (knap i kontrolbaren og auto-skip pr. type), kapitler fra videoen i en
+  Kapitler-menu, lydforsinkelse i Lyd-menuen (huskes mellem afspilninger),
+  auto-afspilning af næste afsnit ved 99 % eller 1-3 min før slut og
+  "Husker du stadig ser du?" efter 2-6 auto-afspillede afsnit med 60 s
+  nedtælling.
 - Kilder i afspilleren: listen over streams til det, der spilles, med
   markering af den aktive kilde, filtre pr. addon, genindlæsning og skift
   uden at miste positionen.
@@ -36,21 +42,26 @@
 ## Næste skridt (idéer)
 
 - Flere tastaturgenveje i hovedvinduet (fokus på søgning, navigation).
-- Baggrundsfarve til undertekster i Indstillinger (skriftstørrelse, fed,
-  kant og skygge er allerede bygget).
-- Flere temaer (fx de officielle Nuvio-temaer: Gold, Jade, ArcticBlue).
-- Ryd op i gamle Tauri-rester (`apps/nuvio-desktop/ui`, `gen`,
-  `capabilities`, `tauri*.json`).
-- Skip intro/outro/recap (IntroDB/AniSkip): indstillingsfelterne findes i
-  `lib.rs`, men `skip.rs` er kun en stub uden UI eller opslag.
-- Kapitel-panel i afspilleren: `player.rs` læser mpvs kapitelliste, men den
-  vises ikke i UI.
+- Flere undertekstvalg i Indstillinger: baggrundsfarve, tekstfarve,
+  kantfarve, lodret placering og skrifttype (mpv-delen findes allerede i
+  `apply_subtitle_style`).
+- Flere temaer (fx de officielle Nuvio-temaer: Gold, Jade, ArcticBlue) og
+  AMOLED-sort, app-ikon, sidepanel/topbar-navigation, hover-forhåndsvisning
+  og plakat-tilpasning.
+- Profiler: flere profiler, avatar, PIN, baggrund og husk sidste profil.
+- Samlinger: egne samlinger/mapper fastgjort på Hjem.
+- Downloads: offline, pause/genoptag og åbn mappe.
+- Trakt og Simkl: log ind og synkronisering (klienterne ligger i
+  `crates/nuvio-integrations`).
+- Plugins-side i Indstillinger: QuickJS-runtime og `plugins_repo` virker,
+  men der er ingen UI til at slå plugins til/fra eller konfigurere dem.
+- Discord Rich Presence.
+- Trailere i appen (pt. åbnes de i browseren).
+- Flere videoindstillinger: hold-for-hastighed, forældrevejledning,
+  hardware decoding, video output, RTX-skalering/HDR, DV7→HEVC og downmix.
 - Auto-valg/genbrug/fallback af kilder: felterne `reuse_last_stream`,
   `auto_select_stream`, `stream_select_regex`, `fallback_*` og
   `source_start_timeout_secs` findes i `DesktopSettings`, men bruges ikke.
-- Lydforsinkelse i afspilleren og “husker du stadig ser?”-prompt.
-- Plugins-side i Indstillinger: QuickJS-runtime og `plugins_repo` virker,
-  men der er ingen UI til at slå plugins til/fra eller konfigurere dem.
-- Større huller fra den officielle desktop-app: Trakt/Simkl, Debrid
-  (Real-Debrid/TorBox/Premiumize), Discord Rich Presence, medieservere
-  (Jellyfin/Plex/Emby/Silo), Usenet, P2P/torrent, Downloads og Live TV.
+  Stream-timeout og genbrug af sidste binge group hører også her.
+- Ryd op i gamle Tauri-rester (`apps/nuvio-desktop/ui`, `gen`,
+  `capabilities`, `tauri*.json`).

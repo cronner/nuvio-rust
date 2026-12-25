@@ -38,17 +38,16 @@ impl FromApp for crate::AppState {
 
 impl AppHandle {
     pub fn emit<S: Serialize>(&self, event: &str, payload: S) {
-        if let Ok(payload) = serde_json::to_value(payload) {
-            if self
+        if let Ok(payload) = serde_json::to_value(payload)
+            && self
                 .tx
                 .send(UiEvent::Json {
                     event: event.to_string(),
                     payload,
                 })
                 .is_ok()
-            {
-                crate::ui_native::wake_ui_from_any_thread();
-            }
+        {
+            crate::ui_native::wake_ui_from_any_thread();
         }
     }
 

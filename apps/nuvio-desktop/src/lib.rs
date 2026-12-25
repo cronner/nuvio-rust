@@ -171,6 +171,10 @@ struct ProgressPendingOp {
     at: i64,
 }
 
+fn default_still_watching_threshold() -> u32 {
+    3
+}
+
 fn default_true_val() -> bool {
     true
 }
@@ -420,7 +424,8 @@ struct DesktopSettings {
     /// Normalização de volume (modo noturno): off | low | medium | high.
     #[serde(default)]
     night_mode: String,
-    /// Legacy skip/intro fields kept so existing configs still load and save unchanged.
+    /// Skip segments (IntroDB): master switch, auto-skip per segment type and
+    /// the optional IntroDB base URL/API key.
     #[serde(default = "default_true_val")]
     skip_intro_enabled: bool,
     #[serde(default)]
@@ -443,6 +448,23 @@ struct DesktopSettings {
     pause_overlay_enabled: bool,
     #[serde(default = "default_true_val")]
     next_episode_enabled: bool,
+    /// Auto-play the next episode when the current one reaches the threshold.
+    #[serde(default = "default_true_val")]
+    auto_play_next_episode: bool,
+    /// Next-episode trigger: 0 = 99 % of the duration, otherwise seconds
+    /// before the end (60, 120 or 180).
+    #[serde(default)]
+    next_episode_threshold_secs: u32,
+    /// Pause and ask "Still watching?" after this many auto-played episodes.
+    #[serde(default)]
+    still_watching_enabled: bool,
+    #[serde(default = "default_still_watching_threshold")]
+    still_watching_threshold: u32,
+    /// Remember the audio delay between playback sessions.
+    #[serde(default = "default_true_val")]
+    remember_audio_delay: bool,
+    #[serde(default)]
+    audio_delay_ms: i64,
     /// Kalender: include series the user is watching (Continue cards and
     /// in-progress playback).
     #[serde(default = "default_true_val")]
@@ -536,6 +558,12 @@ impl Default for DesktopSettings {
             hold_to_speed_value: 2.0,
             pause_overlay_enabled: true,
             next_episode_enabled: true,
+            auto_play_next_episode: true,
+            next_episode_threshold_secs: 0,
+            still_watching_enabled: false,
+            still_watching_threshold: 3,
+            remember_audio_delay: true,
+            audio_delay_ms: 0,
             calendar_include_watching: true,
             calendar_include_library: false,
             tray_enabled: false,
@@ -681,7 +709,7 @@ struct ProgressOutcome {
 /// same as a resolved "no card": a failure must keep whatever the snapshot
 /// already shows and must not overwrite the cached seed.
 enum SeedLookup {
-    Resolved(Option<ResolvedSeed>),
+    Resolved(Option<Box<ResolvedSeed>>),
     Failed,
 }
 
@@ -696,13 +724,16 @@ struct SeedOutcome {
 fn apply_seed_outcome(results: &mut [Option<ResolvedSeed>], outcome: SeedOutcome) -> bool {
     match outcome.result {
         SeedLookup::Failed => false,
-        SeedLookup::Resolved(resolution) => match results.get_mut(outcome.idx) {
-            Some(slot) if *slot != resolution => {
-                *slot = resolution;
-                true
+        SeedLookup::Resolved(resolution) => {
+            let resolution = resolution.map(|r| *r);
+            match results.get_mut(outcome.idx) {
+                Some(slot) if *slot != resolution => {
+                    *slot = resolution;
+                    true
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
     }
 }
 
@@ -2508,7 +2539,7 @@ async fn resolve_continue_seed(
     {
         set_cw_artwork(&mut resolved.card, None);
     }
-    SeedLookup::Resolved(Some(resolved))
+    SeedLookup::Resolved(Some(Box::new(resolved)))
 }
 
 /// Local fields of an in-progress Continue card; used for the instant snapshot
@@ -3130,7 +3161,7 @@ async fn start_continue_watching(
                 )
                 .await;
                 if let SeedLookup::Resolved(resolution) = &result {
-                    save_cached_seed(&cache, &seed, resolution.as_ref(), now_unix_secs());
+                    save_cached_seed(&cache, &seed, resolution.as_deref(), now_unix_secs());
                 }
                 SeedOutcome { idx, result }
             });
@@ -5653,6 +5684,10 @@ fn player_set_subtitle_delay(state: State<'_, AppState>, delay_ms: i64) -> Resul
     state.player.set_subtitle_delay_ms(delay_ms)
 }
 
+fn player_set_audio_delay(state: State<'_, AppState>, delay_ms: i64) -> Result<(), String> {
+    state.player.set_audio_delay_ms(delay_ms)
+}
+
 /// Everything known about the chosen stream that helps subtitle matching.
 #[derive(Clone, Default)]
 pub(crate) struct SubtitleSource {
@@ -5742,13 +5777,12 @@ async fn player_fetch_addon_subtitles(
     }
     // Built-in OpenSubtitles v3 fallback, like official Nuvio. Skipped when
     // installed addons already produced tracks so the list has no duplicates.
-    if out.is_empty() {
-        if let Ok(subs) = http
+    if out.is_empty()
+        && let Ok(subs) = http
             .fetch_opensubtitles(&media_type, &id, extra.as_deref())
             .await
-        {
-            out.extend(subs);
-        }
+    {
+        out.extend(subs);
     }
     Ok(out)
 }
@@ -9029,14 +9063,14 @@ mod continue_tests {
             &mut results,
             SeedOutcome {
                 idx: 1,
-                result: SeedLookup::Resolved(Some(b.clone())),
+                result: SeedLookup::Resolved(Some(Box::new(b.clone()))),
             }
         ));
         assert!(apply_seed_outcome(
             &mut results,
             SeedOutcome {
                 idx: 2,
-                result: SeedLookup::Resolved(Some(a.clone())),
+                result: SeedLookup::Resolved(Some(Box::new(a.clone()))),
             }
         ));
         assert_eq!(results[2], Some(a));
@@ -9045,7 +9079,7 @@ mod continue_tests {
             &mut results,
             SeedOutcome {
                 idx: 99,
-                result: SeedLookup::Resolved(Some(b)),
+                result: SeedLookup::Resolved(Some(Box::new(b))),
             }
         ));
     }

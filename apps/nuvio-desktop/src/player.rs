@@ -1257,6 +1257,13 @@ impl EmbeddedPlayer {
         mpv_set_prop_async(&sess.api, sess.handle, "sub-delay", &format!("{secs:.3}"))
     }
 
+    pub fn set_audio_delay_ms(&self, delay_ms: i64) -> Result<(), String> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let sess = guard.as_ref().ok_or("No active player")?;
+        let secs = (delay_ms as f64) / 1000.0;
+        mpv_set_prop_async(&sess.api, sess.handle, "audio-delay", &format!("{secs:.3}"))
+    }
+
     pub fn apply_subtitle_style(&self, style: &SubtitleStylePayload) -> Result<(), String> {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.as_ref().ok_or("No active player")?;

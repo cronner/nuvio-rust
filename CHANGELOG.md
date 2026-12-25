@@ -9,6 +9,19 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 
 ### Tilføjet
 
+- **Afspiller – intro/outro, kapitler, lydforsinkelse og næste afsnit**:
+  IntroDB slår intro, recap, outro og eftertekster op, og en knap i
+  kontrolbaren springer over ("Spring intro over", "Spring recap over",
+  "Spring outro over", "Spring eftertekster over"). Under Indstillinger →
+  Afspilning slås auto-skip til for intro, recap og outro hver for sig.
+  Videoens kapitler vises i en Kapitler-menu, og et klik hopper til
+  kapitlet. Lydforsinkelse (-0,5/+0,5 s og Nulstil) ligger i Lyd-menuen og
+  huskes mellem afspilninger (kan slås fra). Næste afsnit kan afspilles
+  automatisk ved 99 %, 1, 2 eller 3 min før slut; findes ingen stream i
+  samme gruppe, bliver afsnittet i gang, og kortet står klar. Efter 2-6
+  automatisk afspillede afsnit kan appen spørge "Husker du stadig ser
+  du?" med pause og 60 sekunders nedtælling. Alt findes på dansk og
+  engelsk.
 - **Højreklik-menuer**: højreklik på et plakatkort (Hjem, Søg,
   Bibliotek, "Mere som dette" og filmserien) for at tilføje eller fjerne
   titlen fra biblioteket og markere den som set eller uset. Højreklik på
