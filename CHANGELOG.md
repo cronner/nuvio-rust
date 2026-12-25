@@ -31,10 +31,11 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
   "Viser 3 af 24"), der følger søgningen. Kortene viser ★ rating og årstal
   under titlen, så sorteringen kan ses.
 - **Søg**: fjern en enkelt søgning fra historikken med ×-knappen på kortet.
-- **Indstillinger → Afspilning**: lydsprog og undertekstsprog (første valg),
-  automatisk undertekstvalg, fjern SDH-markeringer, nattilstand (fra, lav,
-  mellem, høj), næste afsnit-kort og -knap samt ekstern mpv med valgfri sti.
-  Skifter og nattilstand gemmes straks; sprogfelter og mpv-sti gemmes med Gem.
+- **Indstillinger → Afspilning**: lydsprog og undertekstsprog (første valg)
+  vælges i lister med sprognavne, automatisk undertekstvalg, fjern
+  SDH-markeringer, nattilstand (fra, lav, mellem, høj), næste afsnit-kort og
+  -knap samt ekstern mpv med valgfri sti. Skifter og nattilstand gemmes
+  straks; mpv-stien (vises, når ekstern mpv er slået til) gemmes med Gem.
   Alt gælder næste afspilning.
 - **Søgning og sortering i Bibliotek**: filtrér titler mens du skriver, og
   vælg mellem standardrækkefølgen og A-Å.
@@ -130,6 +131,25 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 ### Ændret
 
 - **Fortsæt-badges**: kortene viser nu status øverst til højre som den officielle app. I gang-kort viser tiden tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"; hele timer vises som "1 t 0 min tilbage"), og når varigheden er ukendt, vises intet mærke (ikke en procent). Når næste afsnit er udkommet efter det sete afsnit inden for 60 dage, vises "Nyt afsnit" på blå baggrund (#1D4ED8) eller "Ny sæson" på ravfarvet (#B45309). Kommende afsnit viser "Udsendes 21. jan. 2027" (i dag, i morgen eller om N dage inden for en uge), og ellers vises "Næste" eller "Set". Alt findes på både dansk og engelsk.
+- **Sprogvalg i Afspilning**: lydsprog og undertekstsprog (første og andet
+  valg) vælges nu i en vælger med sprognavne i stedet for at skrive mpv-koder
+  som `por` og `pt-br`. Vælgeren har alle 79 sprog fra undertekstlisten (fx
+  dansk, engelsk, kroatisk, persisk og kantonesisk). Før man søger, vises de
+  mest brugte sprog plus det valgte sprog, og knappen "Vis alle sprog" viser
+  hele listen. Et søgefelt viser straks de sprog, der matcher, mens man
+  skriver; søgningen virker på både det danske og det engelske navn samt
+  koder og ældre aliaser (fx "tysk", "german", "hr" og "pob"), og æ kan
+  skrives som ae.
+  "Automatisk"/"Ingen" står øverst. Valget gemmes straks og vises med
+  sprognavn; gamle værdier og aliaser som `pob`, `en` og `pt` markeres
+  stadig korrekt. Kun mpv-stien (som nu kun vises, når ekstern mpv er slået
+  til) gemmes med Gem. Alt gælder næste afspilning.
+- **Streamlisten**: hvert stream-kort viser nu kun den relevante info i
+  stedet for addon'ens rå linjer, der gentog titel, afsnit og filnavn.
+  Gentagne linjer fjernes, og udgivelseslinjer vises som korte tekniske
+  mærker (fx "Blu-ray · REMUX · HEVC · HDR · Atmos"). Korte noter fra
+  addon'et beholdes, og emojis i info-linjerne erstattes af ren tekst, fx
+  "2.74 GB · English". Det gælder også Kilder-panelet i afspilleren.
 - **UI**: fælles farver, radier og knapstørrelser ligger nu i
   `ui-native/theme.slint`, og Konto/Floppy deler statusmærket `StatusBadge`.
   Kalenderkortene bruger samme stil som Indstillingerne, og den dobbelte

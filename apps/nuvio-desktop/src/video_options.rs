@@ -136,6 +136,8 @@ fn expand_single_lang_token(token: &str) -> Vec<String> {
         "zh-cn" => &["zh-cn", "zho", "chi", "zh"],
         "zh-tw" => &["zh-tw", "zho", "chi", "zh"],
         "zh" | "zho" | "chi" | "chinese" | "chines" => &["zho", "chi", "zh"],
+        "zhc" | "yue" | "cantonese" => &["yue", "zhc", "zho", "chi", "zh"],
+        "azb" => &["azb", "aze", "az"],
         "ru" | "rus" | "russian" | "russo" => &["rus", "ru"],
         _ => {
             let mut list = vec![token.to_string()];
@@ -425,6 +427,14 @@ mod tests {
         assert_eq!(
             expand_mpv_lang_list("ja").as_deref(),
             Some("jpn,ja,jp")
+        );
+        assert_eq!(
+            expand_mpv_lang_list("zhc").as_deref(),
+            Some("yue,zhc,zho,chi,zh")
+        );
+        assert_eq!(
+            expand_mpv_lang_list("azb").as_deref(),
+            Some("azb,aze,az")
         );
     }
 }

@@ -186,6 +186,12 @@ export struct HomeLayoutItem {
     last: bool,
 }
 
+// One language choice in the playback language pickers.
+export struct LangOption {
+    code: string,
+    name: string,
+}
+
 export struct PlayerLabels {
     audio: string,
     subtitles: string,
@@ -302,9 +308,13 @@ export global L {
     in property <string> settings-playback: "";
     in property <string> playback-note: "";
     in property <string> pref-audio-label: "";
-    in property <string> pref-audio-placeholder: "";
     in property <string> pref-sub-label: "";
-    in property <string> pref-sub-placeholder: "";
+    in property <string> pref-auto-label: "";
+    in property <string> pref-none-label: "";
+    in property <string> pref-lang-search-placeholder: "";
+    in property <string> pref-lang-no-results: "";
+    in property <string> pref-lang-search-hint: "";
+    in property <string> pref-lang-show-all: "";
     in property <string> mpv-path-label: "";
     in property <string> mpv-path-placeholder: "";
     in property <string> auto-subtitle-label: "";
@@ -322,9 +332,7 @@ export global L {
     in property <string> night-medium: "";
     in property <string> night-high: "";
     in property <string> pref-audio-2-label: "";
-    in property <string> pref-audio-2-placeholder: "";
     in property <string> pref-sub-2-label: "";
-    in property <string> pref-sub-2-placeholder: "";
     in property <string> sub-style-label: "";
     in property <string> sub-style-note: "";
     in property <string> sub-size-label: "";
@@ -603,6 +611,7 @@ component ChoiceChip inherits Rectangle {
     in property <length> min-w: 0px;
     in property <length> h: 38px;
     in property <length> fs: 13px;
+    in property <length> pad: 16px;
     callback clicked();
     height: root.h;
     min-width: root.min-w;
@@ -612,8 +621,8 @@ component ChoiceChip inherits Rectangle {
     HorizontalLayout {
         alignment: center;
         cross-axis-alignment: center;
-        padding-left: 16px;
-        padding-right: 16px;
+        padding-left: root.pad;
+        padding-right: root.pad;
         spacing: root.count != "" ? 5px : 0px;
         Text {
             text: root.text;
@@ -634,6 +643,145 @@ component ChoiceChip inherits Rectangle {
         }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// Language picker used in Settings → Playback. The closed state shows the
+// human-readable language name. Opening it shows a search field and chips:
+// the common languages (plus the selected one) before typing, or every
+// matching language while searching. Rust supplies the localized names and
+// filters the list for the search text.
+component LangPicker inherits VerticalLayout {
+    in property <string> display;
+    in property <string> selected;
+    in property <[LangOption]> options;
+    in property <string> empty-label;
+    in property <string> search-placeholder;
+    in property <string> search-hint-label;
+    in property <string> no-results-label;
+    in property <string> show-all-label;
+    in property <bool> open: false;
+    property <string> query: "";
+    property <bool> show-all: false;
+    callback toggled();
+    callback picked(string);
+    callback query-changed(string, string, bool);
+    spacing: 6px;
+    changed open => {
+        if (root.open) {
+            root.query = "";
+            root.show-all = false;
+            root.query-changed("", root.selected, false);
+        }
+    }
+    Rectangle {
+        height: Theme.control;
+        border-radius: Theme.radius-control;
+        background: root.open ? #222227 : (ta.has-hover ? #24242A : Theme.surface-alt);
+        border-width: 1px;
+        border-color: root.open ? rgba(255, 255, 255, 0.24) : (ta.has-hover ? rgba(255, 255, 255, 0.16) : rgba(255, 255, 255, 0.10));
+        animate background { duration: 120ms; easing: ease-out; }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Text {
+                text: root.display;
+                color: Theme.text;
+                font-size: 14px;
+                horizontal-alignment: left;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Image {
+                source: Ico.chevron-right;
+                width: 14px;
+                height: 14px;
+                image-fit: contain;
+                transform-rotation: root.open ? 270deg : 90deg;
+                opacity: 0.65;
+                vertical-alignment: center;
+            }
+        }
+        ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+    }
+    if (root.open) : Rectangle {
+        border-radius: Theme.radius-control;
+        background: #131316;
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.09);
+        VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+            HorizontalLayout {
+                padding-left: 2px;
+                padding-right: 2px;
+                spacing: 6px;
+                ChoiceChip {
+                    text: root.empty-label;
+                    active: root.selected == "";
+                    h: 30px;
+                    fs: 12px;
+                    pad: 10px;
+                    clicked => { root.picked(""); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            LineEdit {
+                text <=> root.query;
+                placeholder-text: root.search-placeholder;
+                height: Theme.control-compact;
+                font-size: 13px;
+                edited(text) => { root.query-changed(text, root.selected, root.show-all); }
+            }
+            if (root.query == "" && !root.show-all) : Text {
+                text: root.search-hint-label;
+                color: Theme.muted;
+                font-size: 12px;
+                horizontal-alignment: left;
+                wrap: word-wrap;
+                width: 100%;
+            }
+            if (root.query == "" && !root.show-all) : HorizontalLayout {
+                padding-left: 2px;
+                padding-right: 2px;
+                spacing: 6px;
+                ChoiceChip {
+                    text: root.show-all-label;
+                    h: 30px;
+                    fs: 12px;
+                    pad: 10px;
+                    clicked => {
+                        root.show-all = true;
+                        root.query-changed("", root.selected, true);
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if (root.options.length > 0) : FlexboxLayout {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
+                spacing: 6px;
+                flex-wrap: FlexboxLayoutWrap.wrap;
+                for o in root.options : ChoiceChip {
+                    text: o.name;
+                    active: root.selected == o.code;
+                    h: 30px;
+                    fs: 12px;
+                    pad: 10px;
+                    clicked => { root.picked(o.code); }
+                }
+            }
+            if (root.options.length == 0) : Text {
+                text: root.no-results-label;
+                color: Theme.muted;
+                font-size: 12px;
+                horizontal-alignment: left;
+            }
+        }
+    }
 }
 
 // Rotating loading spinner (the SVG arc spins with the animation clock).
@@ -2827,17 +2975,17 @@ component StreamsView inherits Rectangle {
                                 alignment: center;
                                 spacing: 3px;
                                 horizontal-stretch: 1;
-                                Text {
+                                if (st.detail != "") : Text {
                                     text: st.detail;
                                     color: #B0B0BC;
                                     font-size: 12.5px;
                                     wrap: word-wrap;
-                                    max-lines: 4;
+                                    max-lines: 2;
                                     overflow: elide;
                                     horizontal-alignment: left;
                                     width: 100%;
                                 }
-                                Text {
+                                if (st.meta != "") : Text {
                                     text: st.meta;
                                     color: Theme.muted;
                                     font-size: 11.5px;
@@ -2956,11 +3104,17 @@ component SettingsView inherits Rectangle {
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching;
     in property <bool> calendar-include-library;
-    in-out property <string> pref-audio;
-    in-out property <string> pref-sub;
-    in-out property <string> pref-audio-2;
-    in-out property <string> pref-sub-2;
+    in property <[LangOption]> lang-options;
+    in property <string> pref-audio-display;
+    in property <string> pref-audio-sel;
+    in property <string> pref-sub-display;
+    in property <string> pref-sub-sel;
+    in property <string> pref-audio-2-display;
+    in property <string> pref-audio-2-sel;
+    in property <string> pref-sub-2-display;
+    in property <string> pref-sub-2-sel;
     in-out property <string> mpv-path;
+    property <string> open-pref: "";
     in property <string> playback-status;
     in property <bool> auto-subtitle-select;
     in property <bool> subtitle-strip-sdh;
@@ -3010,7 +3164,9 @@ component SettingsView inherits Rectangle {
     callback close-to-tray-toggle();
     callback calendar-include-watching-toggle();
     callback calendar-include-library-toggle();
-    callback save-playback(string, string, string, string, string);
+    callback save-playback(string);
+    callback pref-picked(string, string);
+    callback lang-search(string, string, bool);
     callback subtitle-size-picked(string);
     callback subtitle-bold-toggle();
     callback subtitle-outline-toggle();
@@ -3071,13 +3227,13 @@ component SettingsView inherits Rectangle {
                                 text: root.lang-da-label;
                                 active: root.current-lang == "da";
                                 min-w: 126px;
-                                clicked => { root.lang-picked("da"); }
+                                clicked => { root.open-pref = ""; root.lang-picked("da"); }
                             }
                             ChoiceChip {
                                 text: root.lang-en-label;
                                 active: root.current-lang == "en";
                                 min-w: 126px;
-                                clicked => { root.lang-picked("en"); }
+                                clicked => { root.open-pref = ""; root.lang-picked("en"); }
                             }
                         }
                     }
@@ -3151,6 +3307,7 @@ component SettingsView inherits Rectangle {
                             spacing: 10px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: L.pref-audio-label;
@@ -3158,15 +3315,24 @@ component SettingsView inherits Rectangle {
                                     font-size: 13px;
                                     horizontal-alignment: left;
                                 }
-                                LineEdit {
-                                    text <=> root.pref-audio;
-                                    placeholder-text: L.pref-audio-placeholder;
-                                    height: Theme.control;
-                                    font-size: 14px;
+                                LangPicker {
+                                    display: root.pref-audio-display;
+                                    selected: root.pref-audio-sel;
+                                    options: root.lang-options;
+                                    empty-label: L.pref-auto-label;
+                                    search-placeholder: L.pref-lang-search-placeholder;
+                                    no-results-label: L.pref-lang-no-results;
+                                    search-hint-label: L.pref-lang-search-hint;
+                                    show-all-label: L.pref-lang-show-all;
+                                    open: root.open-pref == "audio";
+                                    toggled => { root.open-pref = root.open-pref == "audio" ? "" : "audio"; }
+                                    picked(code) => { root.open-pref = ""; root.pref-picked("audio", code); }
+                                    query-changed(text, sel, all) => { root.lang-search(text, sel, all); }
                                 }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: L.pref-sub-label;
@@ -3174,11 +3340,19 @@ component SettingsView inherits Rectangle {
                                     font-size: 13px;
                                     horizontal-alignment: left;
                                 }
-                                LineEdit {
-                                    text <=> root.pref-sub;
-                                    placeholder-text: L.pref-sub-placeholder;
-                                    height: Theme.control;
-                                    font-size: 14px;
+                                LangPicker {
+                                    display: root.pref-sub-display;
+                                    selected: root.pref-sub-sel;
+                                    options: root.lang-options;
+                                    empty-label: L.pref-auto-label;
+                                    search-placeholder: L.pref-lang-search-placeholder;
+                                    no-results-label: L.pref-lang-no-results;
+                                    search-hint-label: L.pref-lang-search-hint;
+                                    show-all-label: L.pref-lang-show-all;
+                                    open: root.open-pref == "sub";
+                                    toggled => { root.open-pref = root.open-pref == "sub" ? "" : "sub"; }
+                                    picked(code) => { root.open-pref = ""; root.pref-picked("sub", code); }
+                                    query-changed(text, sel, all) => { root.lang-search(text, sel, all); }
                                 }
                             }
                         }
@@ -3186,6 +3360,7 @@ component SettingsView inherits Rectangle {
                             spacing: 10px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: L.pref-audio-2-label;
@@ -3193,15 +3368,24 @@ component SettingsView inherits Rectangle {
                                     font-size: 13px;
                                     horizontal-alignment: left;
                                 }
-                                LineEdit {
-                                    text <=> root.pref-audio-2;
-                                    placeholder-text: L.pref-audio-2-placeholder;
-                                    height: Theme.control;
-                                    font-size: 14px;
+                                LangPicker {
+                                    display: root.pref-audio-2-display;
+                                    selected: root.pref-audio-2-sel;
+                                    options: root.lang-options;
+                                    empty-label: L.pref-none-label;
+                                    search-placeholder: L.pref-lang-search-placeholder;
+                                    no-results-label: L.pref-lang-no-results;
+                                    search-hint-label: L.pref-lang-search-hint;
+                                    show-all-label: L.pref-lang-show-all;
+                                    open: root.open-pref == "audio2";
+                                    toggled => { root.open-pref = root.open-pref == "audio2" ? "" : "audio2"; }
+                                    picked(code) => { root.open-pref = ""; root.pref-picked("audio2", code); }
+                                    query-changed(text, sel, all) => { root.lang-search(text, sel, all); }
                                 }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
+                                alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: L.pref-sub-2-label;
@@ -3209,41 +3393,48 @@ component SettingsView inherits Rectangle {
                                     font-size: 13px;
                                     horizontal-alignment: left;
                                 }
-                                LineEdit {
-                                    text <=> root.pref-sub-2;
-                                    placeholder-text: L.pref-sub-2-placeholder;
-                                    height: Theme.control;
-                                    font-size: 14px;
+                                LangPicker {
+                                    display: root.pref-sub-2-display;
+                                    selected: root.pref-sub-2-sel;
+                                    options: root.lang-options;
+                                    empty-label: L.pref-none-label;
+                                    search-placeholder: L.pref-lang-search-placeholder;
+                                    no-results-label: L.pref-lang-no-results;
+                                    search-hint-label: L.pref-lang-search-hint;
+                                    show-all-label: L.pref-lang-show-all;
+                                    open: root.open-pref == "sub2";
+                                    toggled => { root.open-pref = root.open-pref == "sub2" ? "" : "sub2"; }
+                                    picked(code) => { root.open-pref = ""; root.pref-picked("sub2", code); }
+                                    query-changed(text, sel, all) => { root.lang-search(text, sel, all); }
                                 }
                             }
                         }
-                        Text {
-                            text: L.mpv-path-label;
-                            color: Theme.text;
-                            font-size: 13px;
-                            horizontal-alignment: left;
-                        }
-                        LineEdit {
-                            text <=> root.mpv-path;
-                            placeholder-text: L.mpv-path-placeholder;
-                            height: Theme.control;
-                            font-size: 14px;
-                        }
-                        HorizontalLayout {
+                        if (root.external-player-enabled) : VerticalLayout {
                             spacing: 10px;
-                            cross-axis-alignment: center;
+                            Text {
+                                text: L.mpv-path-label;
+                                color: Theme.text;
+                                font-size: 13px;
+                                horizontal-alignment: left;
+                            }
+                            LineEdit {
+                                text <=> root.mpv-path;
+                                placeholder-text: L.mpv-path-placeholder;
+                                height: Theme.control;
+                                font-size: 14px;
+                            }
                             GhostButton {
                                 text: L.btn-save-server;
                                 width: 96px;
-                                clicked => { root.save-playback(root.pref-audio, root.pref-sub, root.pref-audio-2, root.pref-sub-2, root.mpv-path); }
+                                clicked => { root.save-playback(root.mpv-path); }
                             }
-                            Text {
-                                text: root.playback-status;
-                                color: Theme.accent;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
+                        }
+                        Text {
+                            text: root.playback-status;
+                            color: Theme.accent;
+                            font-size: 12px;
+                            horizontal-alignment: left;
+                            visible: root.playback-status != "";
                         }
                         Rectangle { height: 1px; background: rgba(255, 255, 255, 0.06); }
                         Rectangle {
@@ -4845,10 +5036,15 @@ export component AppWindow inherits Window {
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching: true;
     in property <bool> calendar-include-library;
-    in-out property <string> settings-pref-audio;
-    in-out property <string> settings-pref-sub;
-    in-out property <string> settings-pref-audio-2;
-    in-out property <string> settings-pref-sub-2;
+    in property <[LangOption]> lang-options;
+    in property <string> settings-pref-audio-display;
+    in property <string> settings-pref-audio-sel;
+    in property <string> settings-pref-sub-display;
+    in property <string> settings-pref-sub-sel;
+    in property <string> settings-pref-audio-2-display;
+    in property <string> settings-pref-audio-2-sel;
+    in property <string> settings-pref-sub-2-display;
+    in property <string> settings-pref-sub-2-sel;
     in-out property <string> settings-mpv-path;
     in property <string> settings-playback-status;
     in property <bool> auto-subtitle-select: true;
@@ -4952,7 +5148,9 @@ export component AppWindow inherits Window {
     callback settings-save-server(string);
     callback settings-reset-server();
     callback settings-save-services(string, string);
-    callback settings-save-playback(string, string, string, string, string);
+    callback settings-save-playback(string);
+    callback settings-pref-picked(string, string);
+    callback settings-pref-search(string, string, bool);
     callback subtitle-size-picked(string);
     callback subtitle-bold-toggle();
     callback subtitle-outline-toggle();
@@ -5294,10 +5492,15 @@ export component AppWindow inherits Window {
                     calendar-include-library: root.calendar-include-library;
                     calendar-include-watching-toggle => { root.calendar-include-watching-toggle(); }
                     calendar-include-library-toggle => { root.calendar-include-library-toggle(); }
-                    pref-audio <=> root.settings-pref-audio;
-                    pref-sub <=> root.settings-pref-sub;
-                    pref-audio-2 <=> root.settings-pref-audio-2;
-                    pref-sub-2 <=> root.settings-pref-sub-2;
+                    lang-options: root.lang-options;
+                    pref-audio-display: root.settings-pref-audio-display;
+                    pref-audio-sel: root.settings-pref-audio-sel;
+                    pref-sub-display: root.settings-pref-sub-display;
+                    pref-sub-sel: root.settings-pref-sub-sel;
+                    pref-audio-2-display: root.settings-pref-audio-2-display;
+                    pref-audio-2-sel: root.settings-pref-audio-2-sel;
+                    pref-sub-2-display: root.settings-pref-sub-2-display;
+                    pref-sub-2-sel: root.settings-pref-sub-2-sel;
                     mpv-path <=> root.settings-mpv-path;
                     playback-status: root.settings-playback-status;
                     auto-subtitle-select: root.auto-subtitle-select;
@@ -5309,7 +5512,9 @@ export component AppWindow inherits Window {
                     subtitle-bold: root.subtitle-bold;
                     subtitle-outline: root.subtitle-outline;
                     subtitle-shadow: root.subtitle-shadow;
-                    save-playback(audio, sub, audio2, sub2, path) => { root.settings-save-playback(audio, sub, audio2, sub2, path); }
+                    save-playback(path) => { root.settings-save-playback(path); }
+                    pref-picked(kind, code) => { root.settings-pref-picked(kind, code); }
+                    lang-search(query, selected, all) => { root.settings-pref-search(query, selected, all); }
                     subtitle-size-picked(size) => { root.subtitle-size-picked(size); }
                     subtitle-bold-toggle => { root.subtitle-bold-toggle(); }
                     subtitle-outline-toggle => { root.subtitle-outline-toggle(); }

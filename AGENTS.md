@@ -58,7 +58,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 157 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 172 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-integrations floppy   # Floppy client
@@ -609,12 +609,26 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   "4K (5)", so it cannot be read as part of the quality). `pick_stream_quality`
   sets `streams_filter` (key "" = all, reset in `open_streams`); cards keep
   their index in `streams`, so `pick_stream`
-  still works under a filter. `split_stream_detail` splits the raw lines
-  into the text block (`detail`, word-wrapped, max 4 lines) and the short
-  emoji-prefixed info lines (size, language flag) shown on the muted `meta`
-  line. The name column is 240 px preferred (shrinks to 160 px) and wraps to
-  two lines; the per-row `quality` pill is hidden for "other" and below
-  700 px view width.
+  still works under a filter. `split_stream_detail` splits the raw lines:
+  plain lines go into `detail` and short emoji-prefixed info lines (size,
+  language flag) are split at their emojis (`stream_emoji_segments`) into
+  the muted `meta` line; an emoji-led line with several emoji-separated
+  facts (for example "📦 2.74 GB ⚡ 12 Mbps 🎞️ HEVC") counts as info too,
+  even when it is longer than 32 characters. `display_stream_detail` turns
+  raw release lines into a short card text: lines that repeat the
+  page/episode title (`streams_ctx` or `play_target`), carry an episode code
+  or file extension, or look like "Title (year)" are reduced to technical
+  tags from `stream_word_tag` / `stream_pair_tag` (codec, source, HDR,
+  audio; max 6, tags already in the stream name are skipped; "DV", "HDR10+"
+  and "HDR 10" are recognized); short notes are kept (max 2).
+  `rebuild_streams_model` and `rebuild_sources_model` use it for the shown
+  text. `StreamChoice.detail` and `StreamChoice.meta` keep the split raw
+  parts, and `current_source_index` compares both so sources that differ only
+  in size or language stay distinct. Stream cards hide an empty `detail`
+  (max 2 lines) or `meta` line. The name column is 240 px preferred (shrinks
+  to 160 px) and wraps to two lines; the per-row `quality` pill is hidden
+  for "other" and below 700 px view width. Tests live in
+  `stream_display_tests`.
 - Colors: background `#0D0D0D`, surfaces `#111112` (sidebar) / `#161619` /
   `#1B1B1F`, borders `rgba(255, 255, 255, 0.06–0.10)`, primary text `#F5F7F8`,
   muted `#969CA3`, accent yellow `#F0C75E`, positive green `#6FE3A1`. Keep the
@@ -849,6 +863,40 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `external_player_enabled` and `mpv_path`. `video_options_for` in `lib.rs`
   already maps these to mpv options (`alang`/`slang`, `sub-auto=no`,
   `sub-filter-sdh`, `af=dynaudnorm=…`); changes apply to the next playback.
+  The four language fields are `LangPicker`s in Slint instead of text fields:
+  they show human names (`playback_lang_display`) and open a panel with the
+  Automatisk/Ingen chip, a search field and a wrapped chip cloud (no nested
+  scroll view: the wheel always scrolls the settings page). Rust owns the
+  choices in `PLAYBACK_LANGUAGES` (every language `subtitle_language_label`
+  knows, as `(code, English name, Danish name)`); `playback_lang_options`
+  returns all of them sorted by the shown name (`lang-options` prop).
+  `filter_playback_lang_options` keeps the open panel short: an empty query
+  shows the common languages (`PLAYBACK_COMMON_CODES`) plus the currently
+  selected one, a non-empty query lists every match, and the "Vis alle
+  sprog"/"Show all languages" chip (`all = true`) lists all of them via
+  `playback_lang_options`. Each search word must match the code, the English
+  name, the Danish name (`lang_search_fold` spells out æ/ø/å) or an alias
+  via `playback_lang_selected`, so "tysk", "german", "hr" and "pob" all
+  work. `LangPicker` keeps its own `query` text and a `show-all` flag, and
+  calls `query-changed(query, selected, all)` on open and on edits ->
+  `SettingsView.lang-search` -> `AppWindow.settings-pref-search` ->
+  `search_pref_langs`, which sets the filtered `lang-options`; opening a
+  picker clears the query and the show-all flag. The chip cloud is a
+  `FlexboxLayout` with `min-width: 0px; preferred-width: 0px;
+  horizontal-stretch: 1` so it wraps inside its column and never widens it.
+  `fill_settings` does not set `lang-options` (only an open picker shows
+  options, and opening it requests the list), and picking the UI language
+  closes any open picker (`open-pref = ""`) so the next open refills it in
+  the new language. `playback_lang_selected` maps stored values and
+  older aliases (`pob`, `en`, `pt`, `hr`, `pt-pt`, `zh-hant`, ...) to the
+  picker code through `subtitle_language_label`, and marks the active chip.
+  Picking a chip calls `pick_pref_lang` through `settings-pref-picked(kind,
+  code)` (kind `audio`, `sub`, `audio2` or `sub2`) and saves at once; an empty
+  code means Automatisk/Ingen. `video_options::expand_single_lang_token` adds
+  mpv fallbacks for `zhc`/`yue` and `azb`. The mpv path field is shown only while
+  `external-player-enabled` is on and saves through
+  `settings-save-playback(path)` -> `save_mpv_path` (Gem button). The Gem
+  path no longer writes any language fields.
   The same card edits `subtitle_style` (preset `font_size_sp`
   16/20/24/28 via `pick_subtitle_size`/`normalize_subtitle_size`, `bold`,
   `outline_enabled`, `shadow_enabled`); those handlers also push the style to
@@ -873,9 +921,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   mpv mapping helpers are tested in `playback_language_tests` in `lib.rs`.
   Other unit-test modules: in `ui_native.rs` `calendar_tests`,
   `cw_badge_tests`, `home_grid_tests`, `account_tests`, `floppy_status_tests`,
-  `subtitle_label_tests`, `progress_tests`, `player_sources_tests`,
+  `subtitle_label_tests`, `stream_display_tests`, `progress_tests`,
+  `player_sources_tests`,
   `player_bar_tests`, `auto_sync_tests`, `context_menu_tests`,
-  `detail_extras_tests`, `playback_library_tests`; in `lib.rs`
+  `detail_extras_tests`, `playback_library_tests`, `playback_lang_tests`; in
+  `lib.rs`
   `insights_tests`, `tray_settings_tests`, `descriptions_tests`, `sync_tests`,
   `continue_tests`, `home_layout_tests`, `calendar_tests`,
   `subtitle_source_tests`, `playback_language_tests`; plus `mod tests` in

@@ -1713,6 +1713,235 @@ fn auto_sync_delay_ms(captured_ms: i64, cue_start_ms: i64) -> i64 {
     (captured_ms - cue_start_ms - SUB_AUTO_SYNC_COMPENSATION_MS).clamp(-60_000, 60_000)
 }
 
+/// All playback language choices as `(canonical code, English name, Danish
+/// name)`. Covers every language `subtitle_language_label` knows; the
+/// pickers sort the list by the shown name.
+const PLAYBACK_LANGUAGES: &[(&str, &str, &str)] = &[
+    ("dan", "Danish", "Dansk"),
+    ("eng", "English", "Engelsk"),
+    ("nor", "Norwegian", "Norsk"),
+    ("swe", "Swedish", "Svensk"),
+    ("fin", "Finnish", "Finsk"),
+    ("isl", "Icelandic", "Islandsk"),
+    ("deu", "German", "Tysk"),
+    ("nld", "Dutch", "Hollandsk"),
+    ("fra", "French", "Fransk"),
+    ("spa", "Spanish", "Spansk"),
+    ("es-la", "Spanish (Latin America)", "Spansk (Latinamerika)"),
+    ("por", "Portuguese", "Portugisisk"),
+    ("pt-br", "Portuguese (BR)", "Portugisisk (BR)"),
+    ("ita", "Italian", "Italiensk"),
+    ("pol", "Polish", "Polsk"),
+    ("ces", "Czech", "Tjekkisk"),
+    ("slk", "Slovak", "Slovakisk"),
+    ("hun", "Hungarian", "Ungarsk"),
+    ("ron", "Romanian", "Rumænsk"),
+    ("bul", "Bulgarian", "Bulgarsk"),
+    ("hrv", "Croatian", "Kroatisk"),
+    ("srp", "Serbian", "Serbisk"),
+    ("slv", "Slovenian", "Slovensk"),
+    ("bos", "Bosnian", "Bosnisk"),
+    ("mkd", "Macedonian", "Makedonsk"),
+    ("sqi", "Albanian", "Albansk"),
+    ("ell", "Greek", "Græsk"),
+    ("tur", "Turkish", "Tyrkisk"),
+    ("rus", "Russian", "Russisk"),
+    ("ukr", "Ukrainian", "Ukrainsk"),
+    ("bel", "Belarusian", "Hviderussisk"),
+    ("est", "Estonian", "Estisk"),
+    ("lav", "Latvian", "Lettisk"),
+    ("lit", "Lithuanian", "Litauisk"),
+    ("ara", "Arabic", "Arabisk"),
+    ("heb", "Hebrew", "Hebraisk"),
+    ("fas", "Persian", "Persisk"),
+    ("kur", "Kurdish", "Kurdisk"),
+    ("aze", "Azerbaijani", "Aserbajdsjansk"),
+    ("azb", "South Azerbaijani", "Sydaserbajdsjansk"),
+    ("hin", "Hindi", "Hindi"),
+    ("ben", "Bengali", "Bengalsk"),
+    ("tam", "Tamil", "Tamil"),
+    ("tel", "Telugu", "Telugu"),
+    ("mal", "Malayalam", "Malayalam"),
+    ("kan", "Kannada", "Kannada"),
+    ("mar", "Marathi", "Marathi"),
+    ("guj", "Gujarati", "Gujarati"),
+    ("pan", "Punjabi", "Punjabi"),
+    ("urd", "Urdu", "Urdu"),
+    ("ind", "Indonesian", "Indonesisk"),
+    ("msa", "Malay", "Malajisk"),
+    ("tha", "Thai", "Thai"),
+    ("vie", "Vietnamese", "Vietnamesisk"),
+    ("jpn", "Japanese", "Japansk"),
+    ("kor", "Korean", "Koreansk"),
+    ("zho", "Chinese (Simplified)", "Kinesisk (forenklet)"),
+    ("zh-tw", "Chinese (Traditional)", "Kinesisk (traditionelt)"),
+    ("zhc", "Chinese (Cantonese)", "Kinesisk (kantonesisk)"),
+    ("cat", "Catalan", "Catalansk"),
+    ("eus", "Basque", "Baskisk"),
+    ("glg", "Galician", "Galicisk"),
+    ("cym", "Welsh", "Walisisk"),
+    ("gle", "Irish", "Irsk"),
+    ("afr", "Afrikaans", "Afrikaans"),
+    ("swa", "Swahili", "Swahili"),
+    ("zul", "Zulu", "Zulu"),
+    ("hye", "Armenian", "Armensk"),
+    ("kat", "Georgian", "Georgisk"),
+    ("kaz", "Kazakh", "Kasakhisk"),
+    ("uzb", "Uzbek", "Usbekisk"),
+    ("kir", "Kyrgyz", "Kirgisisk"),
+    ("tgk", "Tajik", "Tadsjikisk"),
+    ("tuk", "Turkmen", "Turkmensk"),
+    ("khm", "Khmer", "Khmer"),
+    ("lao", "Lao", "Lao"),
+    ("mya", "Burmese", "Burmesisk"),
+    ("nep", "Nepali", "Nepalesisk"),
+    ("sin", "Sinhala", "Singalesisk"),
+];
+
+/// Languages shown in a picker before the user types a search: the languages
+/// most viewers pick from. Every other language is found by searching for its
+/// name or code.
+const PLAYBACK_COMMON_CODES: &[&str] = &[
+    "dan", "eng", "nor", "swe", "deu", "nld", "fra", "spa", "por", "pt-br", "ita", "pol",
+    "ces", "ell", "tur", "rus", "ara", "hin", "jpn", "kor", "zho", "zh-tw", "vie", "tha",
+];
+
+/// Maps language table entries to picker options with localized names, sorted
+/// by the shown name.
+fn playback_lang_options_sorted(
+    en: bool,
+    mut langs: Vec<&'static (&'static str, &'static str, &'static str)>,
+) -> Vec<LangOption> {
+    langs.sort_by_key(|lang| pick(en, lang.1, lang.2).to_lowercase());
+    langs
+        .into_iter()
+        .map(|lang| LangOption {
+            code: shared(lang.0),
+            name: shared(pick(en, lang.1, lang.2)),
+        })
+        .collect()
+}
+
+/// Options for the playback language pickers with localized names, sorted by
+/// the shown name. Covers every language; the open picker uses the searchable
+/// filter below to keep its chip list short.
+fn playback_lang_options(en: bool) -> Vec<LangOption> {
+    playback_lang_options_sorted(en, PLAYBACK_LANGUAGES.iter().collect())
+}
+
+/// Turns lowercase text into a forgiving search key: Danish and a few common
+/// accented letters are spelled out so "graesk" matches "Græsk".
+fn lang_search_fold(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'æ' => out.push_str("ae"),
+            'ø' | 'ö' | 'ó' => out.push('o'),
+            'å' | 'ä' | 'á' => out.push('a'),
+            'ü' | 'ú' => out.push('u'),
+            'é' | 'è' | 'ê' => out.push('e'),
+            'í' => out.push('i'),
+            'ñ' => out.push('n'),
+            'ç' => out.push('c'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Playback languages shown in a picker for a search query. An empty query
+/// lists the common languages (see `PLAYBACK_COMMON_CODES`) plus the currently
+/// selected language, so opening a picker stays short while every language is
+/// one search away; with `all` set (the "show all languages" chip) and an
+/// empty query every language is listed. Otherwise every word must appear in
+/// the code, the English name or the Danish name (so both "tysk" and
+/// "german" work), or be an alias of the language ("pob", "hr", "pt-pt").
+/// The result is sorted by the shown name.
+fn filter_playback_lang_options(
+    en: bool,
+    query: &str,
+    selected_code: &str,
+    all: bool,
+) -> Vec<LangOption> {
+    let words: Vec<String> = lang_search_fold(query)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() && all {
+        return playback_lang_options(en);
+    }
+    let selected_key = playback_lang_selected(selected_code);
+    let matched: Vec<(&str, String)> = words
+        .iter()
+        .map(|w| (w.as_str(), playback_lang_selected(w)))
+        .collect();
+    let langs: Vec<&'static (&'static str, &'static str, &'static str)> = PLAYBACK_LANGUAGES
+        .iter()
+        .filter(|lang| {
+            if matched.is_empty() {
+                return PLAYBACK_COMMON_CODES.contains(&lang.0)
+                    || lang.0 == selected_key.as_str();
+            }
+            let hay = lang_search_fold(&format!("{} {} {}", lang.0, lang.1, lang.2));
+            matched
+                .iter()
+                .all(|(word, code)| hay.contains(*word) || code.as_str() == lang.0)
+        })
+        .collect();
+    playback_lang_options_sorted(en, langs)
+}
+
+/// Maps a stored language preference (including older aliases such as `pob`
+/// or `en`, and 2-letter codes such as `hr`) to the matching picker code, so
+/// the right row is marked active. Unknown codes are returned normalized.
+fn playback_lang_selected(raw: &str) -> String {
+    let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if key.is_empty() {
+        return String::new();
+    }
+    let key = match key.as_str() {
+        "pt-pt" => "por",
+        "ptb" | "ptbr" => "pt-br",
+        "iw" => "heb",
+        "zh-hant" => "zh-tw",
+        _ => key.as_str(),
+    };
+    // `subtitle_language_label` knows the aliases and 2-letter codes, so its
+    // English label leads to the table entry; Danish names work as typed text.
+    let label = subtitle_language_label(key, true);
+    if let Some(lang) = PLAYBACK_LANGUAGES
+        .iter()
+        .find(|l| l.1.eq_ignore_ascii_case(&label))
+    {
+        return lang.0.to_string();
+    }
+    let trimmed = raw.trim();
+    if let Some(lang) = PLAYBACK_LANGUAGES
+        .iter()
+        .find(|l| l.2.eq_ignore_ascii_case(trimmed) || l.1.eq_ignore_ascii_case(trimmed))
+    {
+        return lang.0.to_string();
+    }
+    key.to_string()
+}
+
+/// Human-readable text for a playback language preference. Handles empty
+/// values and older comma-separated lists.
+fn playback_lang_display(raw: &str, en: bool, empty_label: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let name = subtitle_language_label(&playback_lang_selected(part), en);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        empty_label.to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
 /// Human-readable language name for subtitle rows. Accepts ISO 639-1/2 codes
 /// and the 3-letter codes OpenSubtitles returns (`eng`, `pob`, `deu`, ...).
 fn subtitle_language_label(raw: &str, en: bool) -> String {
@@ -1786,7 +2015,7 @@ fn subtitle_language_label(raw: &str, en: bool) -> String {
         "zh-tw" | "zh-hk" | "zht" | "chi-tw" => {
             pick(en, "Chinese (Traditional)", "Kinesisk (traditionelt)")
         }
-        "zhc" => pick(en, "Chinese (Cantonese)", "Kinesisk (kantonesisk)"),
+        "zhc" | "yue" => pick(en, "Chinese (Cantonese)", "Kinesisk (kantonesisk)"),
         "ca" | "cat" => pick(en, "Catalan", "Catalansk"),
         "eu" | "eus" | "baq" => pick(en, "Basque", "Baskisk"),
         "gl" | "glg" => pick(en, "Galician", "Galicisk"),
@@ -1905,14 +2134,54 @@ fn stream_quality(text: &str) -> &'static str {
     out
 }
 
+/// True when a character is an emoji (or an emoji control) that add-ons put
+/// in front of short info lines, such as "📦 2.74 GB" or "🇬🇧 English".
+fn is_stream_emoji(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1F000}'..='\u{1FAFF}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '\u{FE0F}'
+            | '\u{200D}'
+            | '\u{20E3}'
+    )
+}
+
+/// Splits an emoji-led info line at its emojis: "🇬🇧 English" -> ["English"],
+/// "📦 2.74 GB ⚡ 12 Mbps" -> ["2.74 GB", "12 Mbps"].
+fn stream_emoji_segments(text: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, parts: &mut Vec<String>| {
+        let part = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !part.is_empty() {
+            parts.push(part);
+        }
+        cur.clear();
+    };
+    for c in text.chars() {
+        if is_stream_emoji(c) {
+            flush(&mut cur, &mut parts);
+        } else {
+            cur.push(c);
+        }
+    }
+    flush(&mut cur, &mut parts);
+    parts
+}
+
 /// Splits the raw stream lines into the long text lines (title, file name)
-/// and the short info lines marked with an emoji (size, language).
+/// and the short info lines marked with an emoji (size, language). Emojis are
+/// stripped from the info lines and repeated info is left out. An emoji-led
+/// line with several emoji-separated facts counts as info too, even when it
+/// is longer than 32 characters (for example "📦 2.74 GB ⚡ 12 Mbps 🎞️ HEVC").
 fn split_stream_detail(parts: &[String]) -> (String, String) {
     let is_meta = |l: &str| {
         l.chars()
             .next()
             .is_some_and(|c| !c.is_ascii() && !c.is_alphanumeric())
-            && l.chars().count() <= 32
+            && (l.chars().count() <= 32 || stream_emoji_segments(l).len() >= 2)
     };
     let lines: Vec<&str> = parts
         .iter()
@@ -1920,18 +2189,277 @@ fn split_stream_detail(parts: &[String]) -> (String, String) {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let all_meta = lines.iter().all(|l| is_meta(l));
-    let body: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|l| all_meta || !is_meta(l))
-        .collect();
-    let meta: Vec<&str> = if all_meta {
-        Vec::new()
-    } else {
-        lines.iter().copied().filter(|l| is_meta(l)).collect()
-    };
+    let body: Vec<&str> = lines.iter().copied().filter(|l| !is_meta(l)).collect();
+    let mut meta: Vec<String> = Vec::new();
+    for line in lines.iter().copied().filter(|l| is_meta(l)) {
+        for part in stream_emoji_segments(line) {
+            if !meta.iter().any(|m| m.eq_ignore_ascii_case(&part)) {
+                meta.push(part);
+            }
+        }
+    }
     (body.join("\n"), meta.join(" · "))
+}
+
+/// Maximum number of technical tags shown on a stream card.
+const STREAM_TAGS_MAX: usize = 6;
+/// Maximum number of free-text notes shown on a stream card.
+const STREAM_NOTES_MAX: usize = 2;
+/// File extensions that mark a line as a file name, not a note.
+const VIDEO_FILE_EXTS: [&str; 10] = [
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "wmv", "mpg",
+];
+
+/// Lowercase words of a text (letters and digits only).
+fn stream_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// True when the words hold an episode code such as "s02e08" or "2x08".
+fn has_episode_marker(words: &[String]) -> bool {
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    words.iter().any(|w| {
+        if let Some(rest) = w.strip_prefix('s')
+            && let Some((season, episode)) = rest.split_once('e')
+            && numeric(season)
+            && numeric(episode)
+        {
+            return true;
+        }
+        w.split_once('x')
+            .is_some_and(|(season, episode)| season.len() <= 2 && numeric(season) && numeric(episode))
+    })
+}
+
+/// True when the last word is a video file extension.
+fn has_video_extension(words: &[String]) -> bool {
+    words
+        .last()
+        .is_some_and(|w| VIDEO_FILE_EXTS.contains(&w.as_str()))
+}
+
+/// Technical tag for one lowercase word: `(key, label)`. The key removes
+/// duplicates, the label is what the card shows.
+fn stream_word_tag(word: &str) -> Option<(&'static str, &'static str)> {
+    // Audio tags often carry a channel suffix without a space ("DDP5.1", "AAC2.0").
+    if let Some(rest) = word.strip_prefix("ddp")
+        && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(("ddp", "DD+"));
+    }
+    if let Some(rest) = word.strip_prefix("aac")
+        && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(("aac", "AAC"));
+    }
+    match word {
+        "hevc" | "h265" | "x265" => Some(("hevc", "HEVC")),
+        "avc" | "h264" | "x264" => Some(("h264", "H.264")),
+        "av1" | "av01" => Some(("av1", "AV1")),
+        "vp9" => Some(("vp9", "VP9")),
+        "dv" => Some(("dv", "Dolby Vision")),
+        "remux" | "bdremux" => Some(("remux", "REMUX")),
+        "bluray" | "bdrip" | "brrip" => Some(("bluray", "Blu-ray")),
+        "webdl" => Some(("webdl", "WEB-DL")),
+        "webrip" => Some(("webrip", "WEBRip")),
+        "hdtv" => Some(("hdtv", "HDTV")),
+        "dvdrip" | "dvd" => Some(("dvd", "DVD")),
+        "hdr10" => Some(("hdr10", "HDR10")),
+        "hdr" => Some(("hdr", "HDR")),
+        "hlg" => Some(("hlg", "HLG")),
+        "atmos" => Some(("atmos", "Atmos")),
+        "truehd" => Some(("truehd", "TrueHD")),
+        "dtshd" | "dtsx" => Some(("dtshd", "DTS-HD")),
+        "dts" => Some(("dts", "DTS")),
+        "eac3" => Some(("ddp", "DD+")),
+        "ac3" => Some(("ac3", "AC3")),
+        "flac" => Some(("flac", "FLAC")),
+        "opus" => Some(("opus", "OPUS")),
+        "extended" => Some(("extended", "Extended")),
+        "unrated" => Some(("unrated", "Unrated")),
+        "remastered" => Some(("remastered", "Remastered")),
+        "proper" => Some(("proper", "PROPER")),
+        "repack" => Some(("repack", "REPACK")),
+        "3d" => Some(("3d", "3D")),
+        _ => None,
+    }
+}
+
+/// Technical tag written as two words ("Dolby Vision", "Blu-ray", "WEB-DL",
+/// "H.265", "DTS-HD", "TrueHD", "HDR 10"). Returns the tag and whether the
+/// next word belongs to it.
+fn stream_pair_tag(word: &str, next: Option<&str>) -> Option<((&'static str, &'static str), bool)> {
+    let pair = match (word, next) {
+        ("dolby", Some("vision")) => (("dv", "Dolby Vision"), true),
+        ("dovi", _) => (("dv", "Dolby Vision"), false),
+        ("blu", Some("ray")) => (("bluray", "Blu-ray"), true),
+        ("web", Some("dl")) => (("webdl", "WEB-DL"), true),
+        ("dts", Some("hd")) => (("dtshd", "DTS-HD"), true),
+        ("true", Some("hd")) => (("truehd", "TrueHD"), true),
+        ("h", Some("265")) => (("hevc", "HEVC"), true),
+        ("h", Some("264")) => (("h264", "H.264"), true),
+        ("hdr", Some("10")) => (("hdr10", "HDR10"), true),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Technical tags found in the words of one line, in reading order. The raw
+/// line lets "HDR10+" keep its plus sign (the words alone read "hdr10").
+fn stream_line_tags(line: &str, words: &[String]) -> Vec<(&'static str, &'static str)> {
+    let hdr10_plus = line.to_ascii_lowercase().contains("hdr10+");
+    let label = |tag: (&'static str, &'static str)| {
+        if hdr10_plus && tag.0 == "hdr10" {
+            ("hdr10", "HDR10+")
+        } else {
+            tag
+        }
+    };
+    let mut tags = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i].as_str();
+        let next = words.get(i + 1).map(String::as_str);
+        if let Some((tag, consumed_next)) = stream_pair_tag(word, next) {
+            tags.push(label(tag));
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        if let Some(tag) = stream_word_tag(word) {
+            tags.push(label(tag));
+        }
+        i += 1;
+    }
+    tags
+}
+
+/// Shortens a text to at most `max` characters, with an ellipsis when cut.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Makes a stream description short and useful for the stream cards. Add-ons
+/// often repeat the title, the episode and the file name in several lines;
+/// those release-style lines are reduced to their technical tags (codec,
+/// source, HDR, audio). Short notes with other information are kept.
+fn display_stream_detail(
+    detail: &str,
+    name: &str,
+    provider: &str,
+    title: &str,
+    episode_title: &str,
+) -> String {
+    let lines: Vec<&str> = detail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let title_words = stream_words(title);
+    let episode_words = stream_words(episode_title);
+    let name_words = stream_words(name);
+    let provider_words = stream_words(provider);
+    let line_words: Vec<Vec<String>> = lines.iter().map(|l| stream_words(l)).collect();
+
+    let title_match = |words: &[String]| {
+        title_words.len() >= 2 && title_words.iter().all(|t| words.contains(t))
+    };
+    let episode_only = |words: &[String]| {
+        !words.is_empty()
+            && episode_words.len() >= 2
+            && words.iter().all(|w| episode_words.contains(w))
+    };
+    let year_title = |line: &str, words: &[String]| {
+        words.len() <= 9
+            && line.contains('(')
+            && words.last().is_some_and(|w| {
+                w.len() == 4
+                    && w.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(w.parse::<u32>(), Ok(1900..=2099))
+            })
+    };
+    let same_as_identity = |words: &[String]| {
+        !words.is_empty() && (words == name_words.as_slice() || words == provider_words.as_slice())
+    };
+
+    let mut release: Vec<bool> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let words = &line_words[idx];
+        let mut is_release = words.is_empty()
+            || has_video_extension(words)
+            || has_episode_marker(words)
+            || title_match(words)
+            || episode_only(words)
+            || year_title(line, words)
+            || same_as_identity(words)
+            || (line.matches('.').count() >= 4 && !line.contains(char::is_whitespace));
+        // A line whose words all appear in a longer line adds nothing new.
+        if !is_release {
+            is_release = line_words.iter().enumerate().any(|(j, other)| {
+                j != idx && other.len() > words.len() && words.iter().all(|w| other.contains(w))
+            });
+        }
+        release.push(is_release);
+    }
+
+    let mut known: Vec<&'static str> = stream_line_tags(name, &name_words)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    known.extend(
+        stream_line_tags(provider, &provider_words)
+            .into_iter()
+            .map(|(key, _)| key),
+    );
+    let mut tags: Vec<(&'static str, &'static str)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if release[idx] {
+            for tag in stream_line_tags(line, &line_words[idx]) {
+                if !known.contains(&tag.0) && !tags.iter().any(|t| t.0 == tag.0) {
+                    tags.push(tag);
+                }
+            }
+            continue;
+        }
+        let note = truncate_chars(&line.split_whitespace().collect::<Vec<_>>().join(" "), 96);
+        if !notes.iter().any(|n| n.eq_ignore_ascii_case(&note)) {
+            notes.push(note);
+        }
+    }
+    // Plain HDR is implied by HDR10 and DTS by DTS-HD.
+    if tags.iter().any(|t| t.0 == "hdr10") {
+        tags.retain(|t| t.0 != "hdr");
+    }
+    if tags.iter().any(|t| t.0 == "dtshd") {
+        tags.retain(|t| t.0 != "dts");
+    }
+    tags.truncate(STREAM_TAGS_MAX);
+    notes.truncate(STREAM_NOTES_MAX);
+    let mut parts: Vec<String> = Vec::new();
+    if !tags.is_empty() {
+        parts.push(
+            tags.iter()
+                .map(|t| t.1)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+    }
+    if !notes.is_empty() {
+        parts.push(notes.join(" · "));
+    }
+    parts.join(" · ")
 }
 
 /// Groups meta `videos` into seasons with sorted, de-duplicated episodes.
@@ -2140,7 +2668,9 @@ fn source_provider_options(streams: &[StreamChoice]) -> Vec<(String, String)> {
 
 /// Index of the source now playing. Exact URL first; addons may issue a new
 /// URL per request, so a unique provider + name + description match is the
-/// fallback (mirrors the official player's current-source lookup).
+/// fallback (mirrors the official player's current-source lookup). Both the
+/// detail and the meta lines count as description, so sources that differ
+/// only in size or language stay distinct even when `detail` is empty.
 fn current_source_index(
     streams: &[StreamChoice],
     active: Option<&StreamChoice>,
@@ -2169,7 +2699,8 @@ fn current_source_index(
         (same_addon
             && same_provider
             && s.name.trim().eq_ignore_ascii_case(active_name)
-            && s.detail.trim() == active.detail.trim())
+            && s.detail.trim() == active.detail.trim()
+            && s.meta.trim() == active.meta.trim())
             .then_some(i)
     });
     let first = matches.next()?;
@@ -2568,17 +3099,22 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_services_mdblist_key_placeholder(t("MDBList API-nøgle", "MDBList API key"));
     l.set_settings_playback(t("Afspilning", "Playback"));
     l.set_playback_note(t(
-        "Sprog og adfærd i afspilleren. Ændringer gælder næste afspilning.",
-        "Language and behaviour in the player. Changes apply to the next playback.",
+        "Sprog og adfærd i afspilleren. Vælg sprog i listerne; de gemmes straks. Alt gælder næste afspilning.",
+        "Language and behaviour in the player. Choose languages in the lists; they save at once. Everything applies to the next playback.",
     ));
     l.set_pref_audio_label(t("Lydsprog (første valg)", "Audio language (first choice)"));
-    l.set_pref_audio_placeholder(t("fx en, ja (mpv-koder)", "e.g. en, ja (mpv codes)"));
     l.set_pref_sub_label(t("Undertekstsprog (første valg)", "Subtitle language (first choice)"));
-    l.set_pref_sub_placeholder(t("fx da, en (mpv-koder)", "e.g. en, da (mpv codes)"));
     l.set_pref_audio_2_label(t("Lydsprog (andet valg)", "Audio language (second choice)"));
-    l.set_pref_audio_2_placeholder(t("fx en, ja (mpv-koder)", "e.g. en, ja (mpv codes)"));
     l.set_pref_sub_2_label(t("Undertekstsprog (andet valg)", "Subtitle language (second choice)"));
-    l.set_pref_sub_2_placeholder(t("fx da, en (mpv-koder)", "e.g. en, da (mpv codes)"));
+    l.set_pref_auto_label(t("Automatisk", "Automatic"));
+    l.set_pref_none_label(t("Ingen", "None"));
+    l.set_pref_lang_search_placeholder(t("Søg sprog…", "Search languages…"));
+    l.set_pref_lang_no_results(t("Ingen sprog fundet", "No languages found"));
+    l.set_pref_lang_search_hint(t(
+        "Skriv for at søge blandt alle sprog",
+        "Type to search all languages",
+    ));
+    l.set_pref_lang_show_all(t("Vis alle sprog", "Show all languages"));
     l.set_sub_style_label(t("Undertekststil", "Subtitle style"));
     l.set_sub_style_note(t(
         "Størrelse og kant på undertekster i den indbyggede afspiller. Ændringer gemmes og slår igennem med det samme.",
@@ -6991,6 +7527,7 @@ impl Ctl {
             if q == "other" { other.clone() } else { q.to_string() }
         };
         let active = self.streams_filter;
+        let ctx = self.streams_ctx.clone();
         let mut cats = vec![StreamCat {
             key: shared(""),
             text: shared(&self.t("Alle", "All")),
@@ -7005,11 +7542,20 @@ impl Ctl {
                 if s.quality != q {
                     continue;
                 }
+                let detail = display_stream_detail(
+                    &s.detail,
+                    &s.name,
+                    &s.provider,
+                    ctx.as_ref().map(|t| t.title.as_str()).unwrap_or(""),
+                    ctx.as_ref()
+                        .map(|t| t.episode_title.as_str())
+                        .unwrap_or(""),
+                );
                 rows.push(StreamItem {
                     index: i as i32,
                     provider: shared(&s.provider),
                     name: shared(&s.name),
-                    detail: shared(&s.detail),
+                    detail: shared(&detail),
                     meta: shared(&s.meta),
                     quality: shared(pill),
                     header: shared(""),
@@ -7172,7 +7718,17 @@ impl Ctl {
             .map(|(i, s)| {
                 let provider = source_row_text(&s.provider);
                 let name = source_row_text(&s.name);
-                let detail = source_row_text(&s.detail);
+                let target = self.play_target.as_ref();
+                let cleaned = display_stream_detail(
+                    &s.detail,
+                    &s.name,
+                    &s.provider,
+                    target.map(|t| t.title.as_str()).unwrap_or(""),
+                    target
+                        .map(|t| t.episode_title.as_str())
+                        .unwrap_or(""),
+                );
+                let detail = source_row_text(&cleaned);
                 let meta = source_row_text(&s.meta);
                 SourceItem {
                     index: i as i32,
@@ -9202,8 +9758,7 @@ impl Ctl {
         );
         let desc_lang = crate::effective_description_lang(&settings);
         self.app.set_description_lang(shared(desc_lang));
-        self.app.set_settings_pref_audio(shared(&settings.preferred_audio_lang));
-        self.app.set_settings_pref_sub(shared(&settings.preferred_sub_lang));
+        self.apply_pref_lang_props(&settings);
         self.app.set_settings_mpv_path(shared(&settings.mpv_path));
         self.app.set_settings_playback_status(shared(""));
         self.app.set_auto_subtitle_select(settings.auto_subtitle_select);
@@ -9217,8 +9772,6 @@ impl Ctl {
             _ => "",
         };
         self.app.set_night_mode(shared(night));
-        self.app.set_settings_pref_audio_2(shared(&settings.secondary_preferred_audio_lang));
-        self.app.set_settings_pref_sub_2(shared(&settings.secondary_preferred_sub_lang));
         let sub_size = normalize_subtitle_size(settings.subtitle_style.font_size_sp);
         self.app.set_subtitle_size(shared(sub_size));
         self.app.set_subtitle_bold(settings.subtitle_style.bold);
@@ -10003,30 +10556,72 @@ impl Ctl {
         self.app.set_settings_playback_status(shared(&msg));
     }
 
-    fn save_playback_fields(
-        &mut self,
-        audio: &str,
-        sub: &str,
-        audio2: &str,
-        sub2: &str,
-        mpv_path: &str,
-    ) {
-        let audio = audio.trim().to_lowercase();
-        let sub = sub.trim().to_lowercase();
-        let audio2 = audio2.trim().to_lowercase();
-        let sub2 = sub2.trim().to_lowercase();
-        let path = mpv_path.trim().to_string();
-        if self.save_playback_pref_edit(|s| {
-            s.preferred_audio_lang = audio.clone();
-            s.preferred_sub_lang = sub.clone();
-            s.secondary_preferred_audio_lang = audio2.clone();
-            s.secondary_preferred_sub_lang = sub2.clone();
-            s.mpv_path = path.clone();
+    /// Pushes the four playback language preferences with human-readable
+    /// labels for the pickers.
+    fn apply_pref_lang_props(&self, settings: &crate::DesktopSettings) {
+        let en = self.lang_en;
+        let auto = pick(en, "Automatic", "Automatisk");
+        let none = pick(en, "None", "Ingen");
+        let audio = settings.preferred_audio_lang.as_str();
+        let sub = settings.preferred_sub_lang.as_str();
+        let audio2 = settings.secondary_preferred_audio_lang.as_str();
+        let sub2 = settings.secondary_preferred_sub_lang.as_str();
+        self.app.set_settings_pref_audio_sel(shared(&playback_lang_selected(audio)));
+        self.app.set_settings_pref_sub_sel(shared(&playback_lang_selected(sub)));
+        self.app
+            .set_settings_pref_audio_2_sel(shared(&playback_lang_selected(audio2)));
+        self.app
+            .set_settings_pref_sub_2_sel(shared(&playback_lang_selected(sub2)));
+        self.app
+            .set_settings_pref_audio_display(shared(&playback_lang_display(audio, en, auto)));
+        self.app
+            .set_settings_pref_sub_display(shared(&playback_lang_display(sub, en, auto)));
+        self.app
+            .set_settings_pref_audio_2_display(shared(&playback_lang_display(audio2, en, none)));
+        self.app
+            .set_settings_pref_sub_2_display(shared(&playback_lang_display(sub2, en, none)));
+    }
+
+    /// Saves one language picked in Settings → Playback right away. `kind` is
+    /// "audio", "sub", "audio2" or "sub2"; an empty code means automatic/none.
+    fn pick_pref_lang(&mut self, kind: &str, code: &str) {
+        if !matches!(kind, "audio" | "sub" | "audio2" | "sub2") {
+            return;
+        }
+        let code = code.trim().to_lowercase();
+        if !code.is_empty() && !PLAYBACK_LANGUAGES.iter().any(|l| l.0 == code) {
+            return;
+        }
+        if self.save_playback_pref_edit(|s| match kind {
+            "audio" => s.preferred_audio_lang = code.clone(),
+            "sub" => s.preferred_sub_lang = code.clone(),
+            "audio2" => s.secondary_preferred_audio_lang = code.clone(),
+            _ => s.secondary_preferred_sub_lang = code.clone(),
         }) {
-            self.app.set_settings_pref_audio(shared(&audio));
-            self.app.set_settings_pref_sub(shared(&sub));
-            self.app.set_settings_pref_audio_2(shared(&audio2));
-            self.app.set_settings_pref_sub_2(shared(&sub2));
+            let state = crate::bridge::app_state();
+            let settings = crate::load_settings_inner(&state.kv);
+            self.apply_pref_lang_props(&settings);
+            self.mark_playback_saved();
+        }
+    }
+
+    /// Filters the open language picker as the user types in its search
+    /// field. An empty query shows the common languages plus the selected one
+    /// again, or every language when `all` is set.
+    fn search_pref_langs(&mut self, query: &str, selected: &str, all: bool) {
+        self.app.set_lang_options(model_rc(filter_playback_lang_options(
+            self.lang_en,
+            query,
+            selected,
+            all,
+        )));
+    }
+
+    /// Saves the optional mpv path from Settings → Playback. Only shown (and
+    /// used) when the external mpv player is enabled.
+    fn save_mpv_path(&mut self, mpv_path: &str) {
+        let path = mpv_path.trim().to_string();
+        if self.save_playback_pref_edit(|s| s.mpv_path = path.clone()) {
             self.app.set_settings_mpv_path(shared(&path));
             self.mark_playback_saved();
         }
@@ -11538,11 +12133,16 @@ pub fn run() {
             guard(|| c.borrow_mut().save_services(&tmdb_key, &mdblist_key));
         });
         let c = ctl.clone();
-        app.on_settings_save_playback(move |audio, sub, audio2, sub2, path| {
-            guard(|| {
-                c.borrow_mut()
-                    .save_playback_fields(&audio, &sub, &audio2, &sub2, &path)
-            });
+        app.on_settings_save_playback(move |path| {
+            guard(|| c.borrow_mut().save_mpv_path(&path));
+        });
+        let c = ctl.clone();
+        app.on_settings_pref_picked(move |kind, code| {
+            guard(|| c.borrow_mut().pick_pref_lang(&kind, &code));
+        });
+        let c = ctl.clone();
+        app.on_settings_pref_search(move |query, selected, all| {
+            guard(|| c.borrow_mut().search_pref_langs(&query, &selected, all));
         });
         let c = ctl.clone();
         app.on_subtitle_size_picked(move |size| {
@@ -12163,6 +12763,174 @@ mod subtitle_label_tests {
 }
 
 #[cfg(test)]
+mod playback_lang_tests {
+    use super::{
+        PLAYBACK_COMMON_CODES, PLAYBACK_LANGUAGES, filter_playback_lang_options,
+        playback_lang_display, playback_lang_options, playback_lang_selected,
+        subtitle_language_label,
+    };
+
+    #[test]
+    fn lang_options_cover_all_languages_sorted_by_localized_name() {
+        let options = playback_lang_options(false);
+        assert_eq!(options.len(), PLAYBACK_LANGUAGES.len());
+        assert!(options.len() >= 75);
+        assert_eq!(options[0].name.as_str(), "Afrikaans");
+        for pair in options.windows(2) {
+            let a = pair[0].name.to_lowercase();
+            let b = pair[1].name.to_lowercase();
+            assert!(a <= b, "{a} should sort before {b}");
+        }
+        let hr = options.iter().find(|o| o.code.as_str() == "hrv").unwrap();
+        assert_eq!(hr.name.as_str(), "Kroatisk");
+        let pt = options
+            .iter()
+            .find(|o| o.code.as_str() == "pt-br")
+            .unwrap();
+        assert_eq!(pt.name.as_str(), "Portugisisk (BR)");
+        let en = playback_lang_options(true);
+        let hr_en = en.iter().find(|o| o.code.as_str() == "hrv").unwrap();
+        assert_eq!(hr_en.name.as_str(), "Croatian");
+        let pt_en = en.iter().find(|o| o.code.as_str() == "pt-br").unwrap();
+        assert_eq!(pt_en.name.as_str(), "Portuguese (BR)");
+    }
+
+    #[test]
+    fn every_language_name_matches_the_subtitle_labels() {
+        for lang in PLAYBACK_LANGUAGES {
+            assert_eq!(subtitle_language_label(lang.0, true), lang.1);
+            assert_eq!(subtitle_language_label(lang.0, false), lang.2);
+            assert_eq!(playback_lang_selected(lang.0), lang.0.to_string());
+        }
+    }
+
+    #[test]
+    fn stored_aliases_select_the_matching_picker_code() {
+        assert_eq!(playback_lang_selected(" ptx "), "ptx");
+        assert_eq!(playback_lang_selected("POB"), "pt-br");
+        assert_eq!(playback_lang_selected("pt_br"), "pt-br");
+        assert_eq!(playback_lang_selected("ptb"), "pt-br");
+        assert_eq!(playback_lang_selected("pt-pt"), "por");
+        assert_eq!(playback_lang_selected("en"), "eng");
+        assert_eq!(playback_lang_selected("da"), "dan");
+        assert_eq!(playback_lang_selected("nb"), "nor");
+        assert_eq!(playback_lang_selected("zh-cn"), "zho");
+        assert_eq!(playback_lang_selected("chi-tw"), "zh-tw");
+        assert_eq!(playback_lang_selected("zh-hant"), "zh-tw");
+        assert_eq!(playback_lang_selected("yue"), "zhc");
+        assert_eq!(playback_lang_selected("por"), "por");
+        assert_eq!(playback_lang_selected("pt"), "por");
+        assert_eq!(playback_lang_selected("hr"), "hrv");
+        assert_eq!(playback_lang_selected("sk"), "slk");
+        assert_eq!(playback_lang_selected("fa"), "fas");
+        assert_eq!(playback_lang_selected("ms"), "msa");
+        assert_eq!(playback_lang_selected("sl"), "slv");
+        assert_eq!(playback_lang_selected("bs"), "bos");
+        assert_eq!(playback_lang_selected("sq"), "sqi");
+        assert_eq!(playback_lang_selected("iw"), "heb");
+        assert_eq!(playback_lang_selected("Tysk"), "deu");
+        assert_eq!(playback_lang_selected("Kroatisk"), "hrv");
+        assert_eq!(playback_lang_selected("  "), "");
+    }
+
+    #[test]
+    fn empty_search_lists_common_languages_and_the_selected_one() {
+        let codes = |query: &str, selected: &str, all: bool| -> Vec<String> {
+            filter_playback_lang_options(false, query, selected, all)
+                .into_iter()
+                .map(|o| o.code.to_string())
+                .collect()
+        };
+        let common = codes("  ", "", false);
+        assert_eq!(common.len(), PLAYBACK_COMMON_CODES.len());
+        assert!(common.len() < PLAYBACK_LANGUAGES.len());
+        for code in ["dan", "eng", "deu", "por", "pt-br", "jpn"] {
+            assert!(common.contains(&code.to_string()), "{code} should be common");
+        }
+        assert!(!common.contains(&"zul".to_string()));
+        // A selected language outside the common set is still offered.
+        let with_zulu = codes("", "zul", false);
+        assert_eq!(with_zulu.len(), common.len() + 1);
+        assert!(with_zulu.contains(&"zul".to_string()));
+        // Stored aliases resolve before the check ("hr" is the Croatian row).
+        let with_croatian = codes("", "hr", false);
+        assert!(with_croatian.contains(&"hrv".to_string()));
+        // Unknown selections add nothing.
+        assert_eq!(codes("", "und", false).len(), common.len());
+        // The "show all languages" chip lists every language.
+        let every = codes("  ", "zul", true);
+        assert_eq!(every.len(), PLAYBACK_LANGUAGES.len());
+        assert!(every.contains(&"zul".to_string()));
+    }
+
+    #[test]
+    fn search_matches_localized_and_english_names_codes_and_aliases() {
+        let codes = |query: &str| -> Vec<String> {
+            filter_playback_lang_options(false, query, "", false)
+                .into_iter()
+                .map(|o| o.code.to_string())
+                .collect()
+        };
+        // Danish name, with æ typed as ae.
+        assert_eq!(codes("graesk"), vec!["ell"]);
+        // English name finds the Danish-named entry.
+        assert_eq!(codes("german"), vec!["deu"]);
+        // Older code and 2-letter code find the same language.
+        assert_eq!(codes("pob"), vec!["pt-br"]);
+        assert_eq!(codes("hr"), vec!["hrv"]);
+        // "pt" matches both Portuguese choices.
+        let pt = codes("pt");
+        assert!(pt.contains(&"por".to_string()));
+        assert!(pt.contains(&"pt-br".to_string()));
+        // Every word must match: "kinesisk traditionelt" finds one Chinese row.
+        assert_eq!(codes("kinesisk traditionelt"), vec!["zh-tw"]);
+        assert!(codes("zzzz").is_empty());
+    }
+
+    #[test]
+    fn display_names_cover_empty_lists_and_custom_codes() {
+        assert_eq!(
+            playback_lang_display("", false, "Automatisk"),
+            "Automatisk"
+        );
+        assert_eq!(playback_lang_display("  ; ", false, "Ingen"), "Ingen");
+        assert_eq!(
+            playback_lang_display("por", false, "Automatisk"),
+            "Portugisisk"
+        );
+        assert_eq!(
+            playback_lang_display("pt-br", true, "Automatic"),
+            "Portuguese (BR)"
+        );
+        assert_eq!(
+            playback_lang_display("en, ja", false, "Automatisk"),
+            "Engelsk, Japansk"
+        );
+        assert_eq!(
+            playback_lang_display("zh-hant", false, "Automatisk"),
+            "Kinesisk (traditionelt)"
+        );
+        assert_eq!(
+            playback_lang_display("pt-pt", false, "Automatisk"),
+            "Portugisisk"
+        );
+        assert_eq!(
+            playback_lang_display("ptb", true, "Automatic"),
+            "Portuguese (BR)"
+        );
+        assert_eq!(
+            playback_lang_display("iw", false, "Automatisk"),
+            "Hebraisk"
+        );
+        assert_eq!(
+            playback_lang_display("portuguese", false, "Automatisk"),
+            "Portugisisk"
+        );
+        assert_eq!(playback_lang_display("xx", false, "Automatisk"), "XX");
+    }
+}
+
+#[cfg(test)]
 mod progress_tests {
     use super::{progress_snapshot_changed, should_adopt_remote_progress};
     use crate::WatchProgressSyncEntry;
@@ -12261,6 +13029,22 @@ mod player_sources_tests {
     }
 
     #[test]
+    fn current_source_fallback_compares_meta_for_all_meta_descriptions() {
+        // Sources whose description is only info lines (size, language) have
+        // an empty detail; the meta line must still tell them apart.
+        let mut first = choice("a", "Alpha", "Same", "", "https://a/1");
+        first.meta = "2.74 GB · English".to_string();
+        let mut second = choice("a", "Alpha", "Same", "", "https://a/2");
+        second.meta = "3.35 GB · English".to_string();
+        let streams = vec![first, second];
+        let mut fresh = choice("a", "Alpha", "Same", "", "https://a/new");
+        fresh.meta = "3.35 GB · English".to_string();
+        assert_eq!(current_source_index(&streams, Some(&fresh)), Some(1));
+        fresh.meta.clear();
+        assert_eq!(current_source_index(&streams, Some(&fresh)), None);
+    }
+
+    #[test]
     fn source_provider_options_are_distinct_in_list_order() {
         let streams = vec![
             choice("p2", "Provider Two", "A", "", "u1"),
@@ -12320,6 +13104,148 @@ mod player_sources_tests {
         // Switching source keeps the exact current position, even near the end.
         assert_eq!(resolved_play_start(Some(0.0), Some(30.0), Some(120.0)), Some(120.0));
         assert_eq!(resolved_play_start(None, Some(30.0), Some(0.4)), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_display_tests {
+    use super::{display_stream_detail, split_stream_detail};
+
+    fn koms_parts() -> Vec<String> {
+        vec![
+            "Dexter - Resurrection (2025)\nDexter - Resurrection (2025) (US) - S02E08 - Règle numéro un\nDexter - Resurrection (2025).S02E08.2160p.mkv\n📦 2.74 GB\n🇬🇧 English".to_string(),
+        ]
+    }
+
+    #[test]
+    fn split_stream_detail_strips_emojis_and_keeps_clean_meta() {
+        let (detail, meta) = split_stream_detail(&koms_parts());
+        assert_eq!(
+            detail,
+            "Dexter - Resurrection (2025)\nDexter - Resurrection (2025) (US) - S02E08 - Règle numéro un\nDexter - Resurrection (2025).S02E08.2160p.mkv"
+        );
+        assert_eq!(meta, "2.74 GB · English");
+    }
+
+    #[test]
+    fn split_stream_detail_puts_short_emoji_lines_in_meta_only() {
+        let parts = vec!["📦 2.74 GB\n⚡ 12 Mbps\n📦 2.74 GB".to_string()];
+        let (detail, meta) = split_stream_detail(&parts);
+        assert_eq!(detail, "");
+        assert_eq!(meta, "2.74 GB · 12 Mbps");
+    }
+
+    #[test]
+    fn split_stream_detail_splits_one_line_emoji_facts() {
+        // A single long description line with several emoji facts is info too.
+        let parts = vec!["📦 2.74 GB ⚡ 12 Mbps 🎞️ HEVC 📺 HDR".to_string()];
+        let (detail, meta) = split_stream_detail(&parts);
+        assert_eq!(detail, "");
+        assert_eq!(meta, "2.74 GB · 12 Mbps · HEVC · HDR");
+        // A long warning with one leading emoji stays body text.
+        let warning = vec![
+            "⚠️ This torrent is not cached and may buffer on slow connections".to_string(),
+        ];
+        let (detail, meta) = split_stream_detail(&warning);
+        assert_eq!(
+            detail,
+            "⚠️ This torrent is not cached and may buffer on slow connections"
+        );
+        assert_eq!(meta, "");
+    }
+
+    #[test]
+    fn koms_streams_show_no_repeated_title_episode_or_file_name() {
+        let (detail, _) = split_stream_detail(&koms_parts());
+        assert_eq!(
+            display_stream_detail(
+                &detail,
+                "Koms VOD · English · 4K / UHD",
+                "Koms VOD",
+                "Dexter: Resurrection",
+                "Rule Number One"
+            ),
+            ""
+        );
+        let german = "Dexter - Wiedererwachen (2025)\nS02E08 - Rule Number One\nDexter - Wiedererwachen (2025).S02E08.2160p.mkv";
+        assert_eq!(
+            display_stream_detail(
+                german,
+                "Koms VOD · Tysk · 4K / UHD",
+                "Koms VOD",
+                "Dexter: Resurrection",
+                "Rule Number One"
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn release_names_become_short_technical_tags() {
+        let detail = "Blade Runner 2049 (2017)\nBlade.Runner.2049.2017.2160p.UHD.BluRay.REMUX.HEVC.HDR.TrueHD.7.1.Atmos-GROUP.mkv";
+        assert_eq!(
+            display_stream_detail(
+                detail,
+                "Torrentio · 4K",
+                "Torrentio",
+                "Blade Runner 2049",
+                ""
+            ),
+            "Blu-ray · REMUX · HEVC · HDR · TrueHD · Atmos"
+        );
+    }
+
+    #[test]
+    fn tags_already_in_the_stream_name_are_not_repeated() {
+        let detail = "Movie.Name.2024.1080p.WEB-DL.x265.HDR10.DDP5.1-GROUP.mkv";
+        assert_eq!(
+            display_stream_detail(detail, "Addon · HEVC · 1080p", "Addon", "Movie Name", ""),
+            "WEB-DL · HDR10 · DD+"
+        );
+        let pairs = "Some.Movie.2024.1080p.H.265.Dolby.Vision.DTS-HD.mkv";
+        assert_eq!(
+            display_stream_detail(pairs, "Addon · 1080p", "Addon", "Some Movie", ""),
+            "HEVC · Dolby Vision · DTS-HD"
+        );
+        let short = "Some.Movie.2024.2160p.HDR10+.DV.HEVC.mkv";
+        assert_eq!(
+            display_stream_detail(short, "Addon · 4K", "Addon", "Some Movie", ""),
+            "HDR10+ · Dolby Vision · HEVC"
+        );
+    }
+
+    #[test]
+    fn useful_notes_stay_and_duplicates_are_dropped() {
+        let detail = "Multi audio: English and German\nMulti audio: English and German\nSingle link\nAlso on mobile";
+        assert_eq!(
+            display_stream_detail(
+                detail,
+                "Addon · 1080p",
+                "Addon",
+                "Dexter: Resurrection",
+                "Rule Number One"
+            ),
+            "Multi audio: English and German · Single link"
+        );
+    }
+
+    #[test]
+    fn episode_title_and_identity_lines_are_dropped() {
+        let detail = "Rule Number One\nKoms VOD · English · 1080p\nDirect stream";
+        assert_eq!(
+            display_stream_detail(
+                detail,
+                "Koms VOD · English · 1080p",
+                "Koms VOD",
+                "Dexter: Resurrection",
+                "Rule Number One"
+            ),
+            "Direct stream"
+        );
+        assert_eq!(
+            display_stream_detail("", "Addon · 1080p", "Addon", "Dexter: Resurrection", ""),
+            ""
+        );
     }
 }
 

@@ -9,10 +9,12 @@
 - UI findes på dansk og engelsk. Dansk er standard.
 - GPU til video vælges i Indstillinger → GPU til video (`d3d11-adapter`).
   Buffer og forspring vælges i Indstillinger → Buffer.
-- Afspilning: lyd- og undertekstsprog (første og andet valg), automatisk
-  undertekstvalg, fjern SDH-markeringer, nattilstand, næste afsnit-kort og
-  -knap, ekstern mpv, undertekststil (størrelse, fed, kant, skygge) og
-  Auto Sync til undertekster.
+- Afspilning: lyd- og undertekstsprog (første og andet valg) i vælgere med
+  alle 79 sprog, sprognavne, de mest brugte sprog først og søgefelt,
+  automatisk undertekstvalg, fjern
+  SDH-markeringer, nattilstand,
+  næste afsnit-kort og -knap, ekstern mpv, undertekststil (størrelse, fed,
+  kant, skygge) og Auto Sync til undertekster.
 - Kilder i afspilleren: listen over streams til det, der spilles, med
   markering af den aktive kilde, filtre pr. addon, genindlæsning og skift
   uden at miste positionen.

@@ -56,7 +56,10 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - Set-markerede film og serier har et hak i øverste højre hjørne af
   plakaten.
 - **Streams**: streams fra addons, klar til afspilning i den indbyggede
-  libmpv-afspiller.
+  libmpv-afspiller. Hvert kort viser kun den relevante info: navn, kvalitet,
+  størrelse og sprog samt korte tekniske mærker som "Blu-ray", "HEVC" og
+  "Atmos", når addon'et giver dem. Gentagne titel-, afsnits- og
+  filnavnlinjer og emojis i info-linjerne skjules.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
   hastighed, undertekstforsinkelse, Auto Sync (hent tekstlinjer og vælg den
   linje der passer til tiden), Kilder, fuldskærm og en kontrolbar der kan
@@ -89,11 +92,17 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   Indstillinger → Buffer. Standard er 192 MB og 30 s; 384/768 MB dækker 4K
   med høj datatakt (remux). Større buffer giver mere ro på ustabile netværk.
 - **Afspilning**: under Indstillinger → Afspilning vælger du lydsprog og
-  undertekstsprog (første og andet valg), automatisk undertekstvalg, fjern
-  SDH-markeringer, nattilstand (fra, lav, mellem, høj), næste afsnit-kort og
-  -knap samt ekstern mpv med valgfri sti. Under Undertekststil vælger du
-  tekststørrelse (16/20/24/28), fed tekst, kant og skygge. Sprogfelterne
-  gælder næste afspilning; undertekststilen gemmes straks og slår igennem
+  undertekstsprog (første og andet valg) i en vælger med sprognavne, så du
+  ikke skal skrive mpv-koder. Vælgeren har alle 79 sprog: først vises de mest
+  brugte sprog plus det valgte, "Vis alle sprog" viser hele listen, og et
+  søgefelt filtrerer straks efter både det danske og engelske navn samt koder
+  (fx "tysk", "german" eller "hr"). Valget gemmes straks og gælder næste
+  afspilning.
+  Her er også automatisk undertekstvalg, fjern SDH-markeringer, nattilstand
+  (fra, lav, mellem, høj), næste afsnit-kort og -knap samt ekstern mpv med
+  valgfri sti (feltet vises, når ekstern mpv er slået til, og gemmes med
+  Gem). Under Undertekststil vælger du tekststørrelse
+  (16/20/24/28), fed tekst, kant og skygge; det gemmes straks og slår igennem
   med det samme.
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
