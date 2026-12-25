@@ -18,8 +18,9 @@
   uden at miste positionen.
 - Undertekster: OpenSubtitles v3 som automatisk fallback, når ingen
   undertekst-addon giver resultater.
-- Højreklik-menuer på plakatkort, afsnit og Fortsæt-kort (bibliotek,
-  set/uset, fjern fra Fortsæt) med mørkt tema.
+- Højreklik-menuer på plakatkort (bibliotek, set/uset), afsnit (set/uset)
+  og Fortsæt-kort (markér som set; fjern fra Fortsæt på kort i gang) med
+  mørkt tema.
 - Detaljeside med TMDB/MDBList-berigelse: fakta, cast, vurderinger, trailere
   (åbner i browseren), \"Mere som dette\" og filmserien.
 - Fortsæt-kort med statusmærker (tid tilbage, \"Nyt afsnit\", \"Ny sæson\",
@@ -33,8 +34,8 @@
 ## Næste skridt (idéer)
 
 - Flere tastaturgenveje i hovedvinduet (fokus på søgning, navigation).
-- Undertekst-indstillinger (skriftstørrelse, baggrund) i Indstillinger.
-- Automatisk opdateringstjek mod GitHub Releases.
+- Baggrundsfarve til undertekster i Indstillinger (skriftstørrelse, fed,
+  kant og skygge er allerede bygget).
 - Flere temaer (fx de officielle Nuvio-temaer: Gold, Jade, ArcticBlue).
 - Ryd op i gamle Tauri-rester (`apps/nuvio-desktop/ui`, `gen`,
   `capabilities`, `tauri*.json`).
@@ -45,7 +46,7 @@
 - Auto-valg/genbrug/fallback af kilder: felterne `reuse_last_stream`,
   `auto_select_stream`, `stream_select_regex`, `fallback_*` og
   `source_start_timeout_secs` findes i `DesktopSettings`, men bruges ikke.
-- Lydforsinkelse i afspilleren og \"husker du stadig ser?\"-prompt.
+- Lydforsinkelse i afspilleren og “husker du stadig ser?”-prompt.
 - Plugins-side i Indstillinger: QuickJS-runtime og `plugins_repo` virker,
   men der er ingen UI til at slå plugins til/fra eller konfigurere dem.
 - Større huller fra den officielle desktop-app: Trakt/Simkl, Debrid

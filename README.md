@@ -181,9 +181,7 @@ videoen:
 | Dobbeltklik | Fuldskærm |
 | Musehjul | Lydstyrke |
 
-I et almindeligt vindue bliver kontrolbaren liggende, så længe musen er
-over videoen. I fuldskærm vises den, når musen rører sig, og skjules efter
-4 sekunder uden bevægelse.
+Kontrolbaren vises, når musen bevæger sig over afspilleren – både i et almindeligt vindue og i fuldskærm, og også mens videoen er sat på pause eller over en inaktiv afspiller. Den bliver stående, så længe musen er over kontrolbaren eller en menu er åben, og skjules efter 4 sekunder uden musebevægelse, eller straks når et andet program bliver aktivt.
 
 Hovedvinduet:
 

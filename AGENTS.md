@@ -871,6 +871,16 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   the sort. Search history cards have a × button (`history-removed` ->
   `on_search_history_removed`). Tests live in `playback_library_tests`; the
   mpv mapping helpers are tested in `playback_language_tests` in `lib.rs`.
+  Other unit-test modules: in `ui_native.rs` `calendar_tests`,
+  `cw_badge_tests`, `home_grid_tests`, `account_tests`, `floppy_status_tests`,
+  `subtitle_label_tests`, `progress_tests`, `player_sources_tests`,
+  `player_bar_tests`, `auto_sync_tests`, `context_menu_tests`,
+  `detail_extras_tests`, `playback_library_tests`; in `lib.rs`
+  `insights_tests`, `tray_settings_tests`, `descriptions_tests`, `sync_tests`,
+  `continue_tests`, `home_layout_tests`, `calendar_tests`,
+  `subtitle_source_tests`, `playback_language_tests`; plus `mod tests` in
+  `player_assets.rs`, `services.rs`, `floppy.rs`, `video_options.rs`,
+  `updater.rs` and `crates/nuvio-integrations/src/addons.rs`.
 - Context menus: `PosterCard`, `EpisodesList` rows and `ContinueCard` wrap
   their content in Slint's `ContextMenuArea { Menu { MenuItem/MenuSeparator } }`
   (native Windows popup through `muda`, shown synchronously on the Slint
