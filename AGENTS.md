@@ -58,7 +58,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 101 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 157 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-integrations floppy   # Floppy client
@@ -172,8 +172,23 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   (`watched_<pid>_<uid>`) and applies `sync_pull_watched_items_delta`;
   library pulls pages of 500 and pushes normalized server fields (`name`,
   `poster_shape`, `added_at`, …); failed watched/library/progress/addon
-  pushes are queued (`watched_pending_*`, `library_pending_*`,
-  `progress_pending_*`, `addons_pending_*`) and retried before the next pull.
+  pushes are queued   (`watched_pending_*`, `library_pending_*`, `progress_pending_*`,
+  `addons_pending_*`) and retried before the next pull. Watch progress is
+  saved and pushed by `save_progress` only when the snapshot changes
+  (`progress_snapshot_changed`), so a paused player keeps its old
+  `last_watched` and cannot overwrite newer progress from another player.
+  Opening a detail or streams page calls `sync_progress_for_playback`, which
+  pulls the server's progress into the local store (ignoring pending ops
+  older than the cloud copy) and merges newer progress from the official
+  desktop app (`import_official_progress_into_local`); imported official
+  progress is also pushed to the server (`import_official_progress_to_cloud`).
+  Unpausing also triggers that refresh; `progress:synced` moves playback
+  forward (`should_adopt_remote_progress`) when newer progress from another
+  player is further ahead, and does not change an explicit start-at-0 target.
+  `start_play` uses the newest local resume position (except an explicit
+  start at 0). On exit (`exit_from_tray`, also used for a normal window close
+  through the shell hook) `save_progress(true)` runs and
+  `flush_progress_pending_now` delivers queued updates with a short timeout.
   `sync_addons_from_cloud` pulls cloud addons on login. `owner_uid` in
   `sync_state` (set by `ensure_sync_account` on sign-in) clears local sync
   stores when a different account signs in; first sync against an empty
@@ -326,20 +341,22 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    hit test goes to the host). A double click on the video sends
    `TogglePause` again (undoing the first click's pause) and then
    `ToggleFullscreen`. `tick_player` shows the bar again on any new activity
-   while a video
-   plays, keeps it up while the mouse hovers the client area in a normal
-   window (the cursor is compared with the client geometry `tick_player`
-   reads once per tick; the same tuple goes to `layout_bar(force, Some(geom))`,
-   so a tick does not query the geometry three times) but not in fullscreen
-   (the whole screen is video there; hover needs a real geometry, so the
-   non-Windows stub never counts as hovering), and hides it after 4 s idle
-   (never while the bar is being dragged: `!self.bar.get_dragging()`) or when
-   `main_visible` is
-   false or another app is the foreground window (`win::app_is_active`), so
-   the controls never sit over other windows while the player is not the
-   active window. The hide calls `touch()`, so the bar comes back when the
-   player becomes active again (paused, loading, open menu, or briefly on
-   new activity while playing). `tick_player` also follows the real client
+   while a video plays. Visibility follows the pointer: real mouse movement
+   over the visible player (`win::cursor_on_player`, `WindowFromPoint` +
+   `GetAncestor` checked against the main window, bar and next-episode card;
+   motion outside the player does not count, so the bar does not appear or
+   stay up while the mouse moves on another monitor)
+   reveals the bar in windowed and fullscreen mode, also while paused, and
+   also when another app is the foreground window without activating the app
+   (`inactive_bar`). Clicking another app hides an active bar at once; a bar
+   revealed by hovering an inactive player is hidden as soon as the pointer
+   leaves the player. The bar stays up while the cursor is over the bar
+   (`last_bar_geom` from the tick's `layout_bar(force, Some(geom))`; the tick
+   reads the client geometry once), a menu is open, something loads or the
+   bar is dragged (`!self.bar.get_dragging()`); otherwise it hides after 4 s
+   without mouse movement (`player_bar_idle_hidden`), even when the pointer
+   rests over the video or the video is paused. The bar is hidden when
+   `main_visible` is false. `tick_player` also follows the real client
    size (`win::client_geometry`, physical pixels), so the video surface
    keeps filling the window during a resize.
 9. Next episode: `init_next_episode` (called from `start_play`) finds the
@@ -475,7 +492,9 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   fixed geometry stable.
 - Player bar geometry: `PlayerBar` is 148 px tall at `bar-k` 1.0 (144 px of
   rows + padding is tight; the extra 4 px absorbs JetBrains Sans line height),
-  and 600 px when a menu is open. The bar is an owned, non-topmost window of
+  600 px when a menu is open, and 720 px when the subtitle menu shows the
+  Auto Sync cue list (`sync_list` in `layout_bar`, so all five rows and the
+  track list stay visible). The bar is an owned, non-topmost window of
   the main window; it always spans the client width (`w = cw.max(200)`) and
   sits on its bottom edge. While the user drags or resizes the window,
   `sync_player` in `ui_native_win.rs` keeps it glued there with the client
@@ -508,6 +527,72 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   its `k` property, which every bar/menu pill sets to `root.bar-k`.
   `PlayerStatePayload` arrives typed via `UiEvent::PlayerState`, and
   `apply_player_state` maps `MediaTrack` to the UI's `TrackDto`.
+- Sources in the player (official `PlayerSourcesPanel`): the right menu group
+  has a "Kilder"/"Sources" button (menu 4; icon `ui-native/icons/source.svg`,
+  pill label `PlayerLabels.sources`; `PlayerLabels.subtitles` is the short
+  "Tekst"/"Subs" so all five pills fit). Opening menu 4 calls
+  `open_sources_menu`: an already loaded list is shown again without a new
+  search (official `loadSources` without forced refresh), while an empty
+  list calls `start_sources_search`, which runs `start_stream_search` for
+  `play_target` with its own generation range (`SOURCES_SEARCH_GEN_BASE`),
+  accepts `streams:addon`/`streams:done` while the player is open, and fills
+  the `sources` model (new `SourceItem` struct) plus `source-filters`
+  (`StreamCat`, shown only with more than one addon). `Genindlæs`
+  (`BarAct::SourcesReload`) always clears and refetches. `StreamGroupDto.order`
+  is copied to `StreamChoice.addon_order`; incoming rows are sorted by it so
+  rows and filter chips keep the installed addon order. `rebuild_sources_model`
+  marks the current source via `current_source_index` (exact URL, else one
+  unique addon+provider+name+detail match) and shows the "Spiller"/"Playing"
+  chip; `SourceRow` reuses `active_source` matching on reload. Row text is
+  collapsed with `source_row_text` (the multi-line description would overflow
+  the compact row). The current row is exposed via `sources-scroll-row` and
+  `request_sources_scroll` bumps `sources-scroll-tick`; the `PlayerBar` timer
+  scrolls the `sources_scroll` ScrollView to that row after layout (official
+  scroll-to-current). The menu panel (`menu_panel`) stays in the element tree
+  with `visible: root.menu != 0` so the timer can reach the ScrollView by id.
+  The panel shows `source_context_label` ("S1E2 • title" or movie title), a
+  "Genindlæs" button and loading/error/empty states. Selecting
+  a row (`BarAct::SourcesPicked`) calls `switch_source`: it saves progress,
+  closes the menu and calls `start_play_at(target, choice, Some(position))`
+  so `resolved_play_start` keeps the exact playback position; volume, speed
+  and pause state are restored after the restart. `start_play_at` (wrapped
+  by `start_play`) resets the Sources state on episode/source starts;
+  `close_player_inner` clears `play_target`/`active_source` and cancels the
+  search. Tests live in `player_sources_tests` in `ui_native.rs`.
+- Addon subtitles: `player_fetch_addon_subtitles` queries all enabled addons
+  with the `subtitles` resource. It passes OpenSubtitles extras
+  (`build_subtitle_extra`: `videoHash`, `videoSize`, `filename`) built from
+  the stream's `behaviorHints` or computed with
+  `compute_opensubtitles_hash_with_headers` (HEAD, with a Range 0-0 probe
+  fallback, then first/last 64 KiB). The hash probe is bounded to 5 s.
+  `start_play` bumps `subs_gen` and `Msg::AddonSubs` drops stale results.
+  When no installed addon returns subtitles, it falls back to
+  `https://opensubtitles-v3.strem.io` via `fetch_opensubtitles` (no API
+  key). `AddonSubtitle.label` carries
+  `movieReleaseName`/`subtitleFileName`; `build_sub_model` shows readable
+  language names (`subtitle_language_label`) and the release. Do not add a
+  duplicate built-in result when an installed addon already returned tracks.
+- Auto Sync (subtitle menu): `sub_sync_capture` stores `sync_captured_ms` and
+  `sub_sync_load` downloads cues via `player_load_subtitle_cues` using
+  `active_play_headers` (the stream headers from `start_play`);
+  `fetch_subtitle_text_with_headers` trims headers and drops empty values and
+  `Range` before the request. Manual delay buttons call `clear_sync_pick`, so
+  a picked row and its applied delay never contradict a manual edit.
+  `push_sync_state` shows the five nearest cues by start-time distance
+  (`SUB_SYNC_NEAREST_MAX = 5`) as two-line `CueRow`s (max 250 px, `cues-h`),
+  plus a status line for captured time or applied delay. Picking a cue in
+  `sub_sync_apply_cue` sets delay = captured - cue start - 300 ms, marks the
+  row (`sync_selected_cue`, `sync_applied_ms`), and keeps the list open for
+  another pick; the status line then shows both captured time and delay.
+  `nearest_cue_indices` and `auto_sync_delay_ms` hold the sorting and delay
+  rules (tested in `auto_sync_tests`). `player_assets.rs` parses SRT, WebVTT,
+  ASS (honouring the `Format:` line) and TTML/DFXP into `SubtitleCueItem`;
+  parser tests live in that file. The OpenSubtitles v3 helper lives in
+  `crates/nuvio-integrations/src/addons.rs`: `OPEN_SUBTITLES_V3_BASE`,
+  `open_subtitles_url`, `build_subtitle_extra`, `fetch_opensubtitles`,
+  `fetch_subtitle_text_with_headers` and
+  `compute_opensubtitles_hash_with_headers` (HEAD, Range 0-0 probe, then
+  first/last 64 KiB; keeps stream headers except `Range`).
 - Rows of option buttons use `FlexboxLayout` with
   `flex-wrap: FlexboxLayoutWrap.wrap;` (the property is `flex-wrap` and the
   enum value is `FlexboxLayoutWrap.wrap`, not `wrap`), so they wrap in narrow
@@ -519,9 +604,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `rebuild_streams_model` and `pick_stream_quality`.
   `rebuild_streams_model` fills two models: `streams_model` (rows: a header
   row with `header` + `count-text`, then the cards of that category) and
-  `streams_cats_model` (filter chips "Alle" + each non-empty category with
-  count). `pick_stream_quality` sets `streams_filter` (key "" = all, reset
-  in `open_streams`); cards keep their index in `streams`, so `pick_stream`
+  `streams_cats_model` (filter chips "Alle" + each non-empty category; the
+  `StreamCat.count` number is shown in parentheses in a muted colour, e.g.
+  "4K (5)", so it cannot be read as part of the quality). `pick_stream_quality`
+  sets `streams_filter` (key "" = all, reset in `open_streams`); cards keep
+  their index in `streams`, so `pick_stream`
   still works under a filter. `split_stream_detail` splits the raw lines
   into the text block (`detail`, word-wrapped, max 4 lines) and the short
   emoji-prefixed info lines (size, language flag) shown on the muted `meta`
@@ -537,8 +624,19 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   below 900 px view width, 140 px below 700 px). `SectionView` and the recent
   search row wrap with `FlexboxLayout` (`flex-wrap:
   FlexboxLayoutWrap.wrap`); Rust puts all cards of a section in one model row
-  (`CardGrid`), so there is no column count to keep in sync. Cards never grow
-  when the window is maximized. `CardItem.watched` shows the `WatchedBadge`
+  (`CardGrid`, `SearchView` / `LibraryView`). Cards never grow when the
+  window is maximized. Home catalog sections keep up to
+  `HOME_SECTION_MAX_ITEMS = 50` previews (Cinemeta's whole page; the cache
+  signature is prefixed `v2#` so older 20-item caches refetch) and show the
+  first 20 titles (or all, when the catalog has fewer) rounded up to full
+  rows: `SectionView.cols` (cards per row
+  at its actual width) reports through `cols-changed` → `HomeView` →
+  `AppWindow.home-cols-changed` → `Ctl::on_home_cols_changed`; `tick` applies
+  a changed count and calls `rebuild_home`, which slices each section with
+  `home_section_show_count` so extra previews fill the last row and no empty
+  slots appear at the right on wide windows. `home_cols_for_window` mirrors
+  the layout (sidebar 232, padding 64, scrollbar 14, card 176/160/140, gap
+  16) until the first report. `CardItem.watched` shows the `WatchedBadge`
   (white check circle, also used on watched episode thumbnails) in the
   top-right corner of watched posters (Home, Search, Library; key is the
   content id via `card_watched`). `refresh_watched_cards` updates the flag in
@@ -546,7 +644,24 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   when the set changes and from the movie auto-mark in `save_progress`.
 - Continue-watching cards use the `ContinueItem` model and `ContinueCard`: a
   16:9 landscape tile (artwork cover, dark bottom fade, code/title/episode
-  bottom-left, badge top-right, progress line). Width is
+  bottom-left, status badge top-right, progress line). The top-right status
+  badge follows the official Nuvio cards (`cw_badge` in `ui_native.rs`):
+  in-progress cards show the time left (`37 min tilbage` / `37m left`,
+  `1 t 39 min tilbage` / `1h 39m left`, whole hours keep the minutes:
+  `1 t 0 min tilbage` / `1h 0m left`; unknown duration shows no badge,
+  never a percentage). Next Up cards show `Nyt afsnit`/`New Episode`
+  on the blue `#1D4ED8` badge when the next episode aired after the seed was
+  finished and within 60 days (`CW_RELEASE_ALERT_WINDOW_MS`; `Ny sæson`/`New
+  Season` on amber `#B45309` when the next `season` differs from
+  `seed_season`), `Udsendes 21. jan. 2027` / `Airs 21 Jan 2027`
+  (today/tomorrow/in N days within a week; `released_ms`, converted with
+  `utc_day_of` because date-only air dates are midnight UTC) while the air
+  date is upcoming, else `Næste`/`Next Up`; finished cards show
+  `Set`/`Watched`. `release_alert` is computed at display time in `cw_badge`
+  from `released_ms`, `seed_at` and the current time, so cached cards switch
+  to `Nyt afsnit` when the episode airs. Time-left and air-date badges use
+  `rgba(13, 13, 13, 0.80)`. `ContinueItem.badge-tone` selects the color (`0`
+  dark, `1` blue, `2` amber) in `ContinueCard`. Width is
   `clamp((root.width - 100px) / 3, 240px, 345px)`, matching the official Nuvio
   card (345 × 194 px); the 8 px slack keeps three tiles on one line. Rust prefers landscape art in `rebuild_cw`:
   `artwork` → `background` → `poster`.
@@ -555,6 +670,47 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   same `continue-cards` model as the Home section in a full wrapping grid,
   with `continue-loading` (spinner, only while no old cards are shown),
   `continue-empty`, and a refresh button (`continue-refresh` -> `refresh_cw`).
+  `start_continue_watching` sends the list as one snapshot right after the
+  progress pull, built from local progress and cached metadata only (no addon
+  `/meta` is awaited). The snapshot reads the cache with `CacheStore::peek`
+  (no expiry-eviction writes before the list is emitted), and seed cache
+  writes derived from cached meta happen after `home:continue-watching-done`:
+  `home:continue-watching-item` cards are
+  staged in `cw_stage` (by generation and order) and swapped into `cw_cards`
+  on `home:continue-watching-done`; rebuilding on every arriving card made
+  the grid reflow through partial lists and the artwork jump left and back
+  (also on the Home Fortsæt section). The swap skips `rebuild_cw` when the
+  cards are unchanged. Missing or stale `/meta` lookups run in the background
+  (`continue_meta_v1`, 6 h fresh, plus the long-lived `continue_meta_last_v1`
+  used for the instant snapshot) and arrive as
+  `home:continue-watching-update { gen, card }`; the UI patches that slot in
+  place (`cw_row` + `set_row_data`, matched by `cw_key` through `cw_by_key`),
+  so no card moves, and an empty title shows the loading text. Finished-series
+  seeds resolve from the `continue_seed_v4:<id>:<season>:<episode>` cache
+  (v4 cards carry the next episode's air date plus the seed's finish time
+  and season for the badges; seed timestamps checked; older than 6 h
+  revalidates) or cached meta; cold
+  or stale seeds resolve in the background and can send one
+  `home:continue-watching-plan { gen, items }` with the complete list — same
+  slots and order patch rows in place, a real membership/order change rebuilds
+  the grid. A failed seed lookup (`SeedLookup::Failed`, e.g. offline or
+  timeout) keeps the previous card and the cached seed, so it never removes a
+  Next Up/"Set" card; a cold seed that fails is not cached and retries on the
+  next refresh. A next-up card only uses the episode still when the episode
+  has aired (`released_ms` present and past); an unreleased or "TBA" next
+  episode uses the backdrop or poster at once, because Cinemeta's
+  `episodes.metahub.space` still URL answers 404. Resolved seed stills are
+  verified with `image_url_ok` and fall back to backdrop/poster when they fail;
+  a still taken from cached meta also starts a background seed job (`needs_job`)
+  so it is verified once before the v2 seed cache is saved as fresh. In the UI
+  a failed Continue image URL also switches the tile to the next candidate
+  (`retry_cw_image`, backdrop then poster) and `cw_row` skips URLs that already
+  failed. `home:continue-watching-done` carries `seeds_pending`: while true an
+  empty list keeps its spinner and Home does not show its empty state;
+  `home:continue-watching-settled { gen }` clears it when all seed lookups
+  are done. Background events from an older generation are ignored by
+  `cw_gen`. `update_home_flags` counts a pending visible refresh or pending
+  seeds as content so Home does not flash its empty state.
   `start_continue_watching` keeps up to `CONTINUE_WATCHING_LIMIT = 300`
   in-progress titles (newest unfinished entry per content id, position > 0,
   and under 90 % complete) and pulls up to the same number from
@@ -648,6 +804,128 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   (`civil_from_days`/`days_from_civil`, `build_calendar_cells`,
   `build_calendar_entries`) and `calendar_tests` live in `ui_native.rs` and
   `lib.rs`.
+- Detail page enrichment (`DetailView`): `apply_detail_extras` in
+  `ui_native.rs` reads the metadata that `fetch_meta_details` already
+  enriches through `services.enrich` (TMDB/MDBList) and fills the extra
+  properties: facts line (country, age rating, localized status, up to two
+  networks/studios), crew line, rating pills (`externalRatings` through
+  `detail_rating_pill`, plus a TMDB pill from `tmdbRating`/`vote_average`
+  when MDBList has no TMDB row), cast tiles (`castMembers`, photos loaded through
+  `image_for` and patched in `on_image`), trailer buttons (`trailers`;
+  YouTube keys validated and opened in the default browser through
+  `on_detail_trailer`) and poster sections "Mere som dette"/"Samling"
+  (`tmdbSimilar`/`tmdbCollection` rendered through a `CardGrid` stored in
+  `Ctl.detail_grid`; cards use `m|<type>|<id>` keys and open the detail page
+  through `on_card_picked`). Without TMDB the page falls back to the fields
+  Cinemeta already returns: `country`, `director`, `writer` (string or
+  array), `cast` (plain names shown as initial tiles without a role) and
+  `trailers` without names (numbered "Trailer 2", "Trailer 3").
+  `open_detail` clears the extras with `clear_detail_extras`.
+  `refresh_detail_flags` also sets `detail-progress-text` from
+  `detail_resume_target` ("Fortsæt S1E4 · 12 min tilbage" using
+  `cw_time_left_label`). `series_resume`/`detail_resume_target` skip
+  episodes in `watched`, and `detail_play` resumes the `detail_resume_target`
+  episode first so the Fortsæt button and the line agree. Each episode row
+  has a watched check button:
+  `EpisodesList`/`DetailView` callback `episode-watched(key)` ->
+  `AppWindow.detail-episode-watched` -> `toggle_detail_episode_watched`,
+  which calls `toggle_watched_item` with the episode's season/episode;
+  `Msg::WatchedToggled` reloads watched keys and `on_watched_keys` updates
+  the changed row in place via `refresh_detail_episode_watched` (the episode
+  list keeps its scroll position).
+  Settings → Tjenester (TMDB/MDBList API keys) saves
+  through `save_services`, enables `services.tmdb_enabled` /
+  `services.mdblist_enabled` when a key is entered, normalizes the inherited
+  `pt-BR` TMDB language to `en-US`, and reloads an open detail page. Tests
+  for the pure helpers live in `detail_extras_tests`.
+- Settings → Afspilning writes the existing playback preference fields in
+  `DesktopSettings` through `save_playback_pref_edit` (the older
+  `save_playback_edit` only edits the `playback` block):
+  `preferred_audio_lang` / `preferred_sub_lang` and
+  `secondary_preferred_audio_lang` / `secondary_preferred_sub_lang` (trimmed,
+  lowercased; the secondary values are joined by `join_lang_prefs` into
+  `alang`/`slang`), `auto_subtitle_select`, `subtitle_strip_sdh`, `night_mode`
+  (`""`/`low`/`medium`/`high`), `next_episode_enabled`,
+  `external_player_enabled` and `mpv_path`. `video_options_for` in `lib.rs`
+  already maps these to mpv options (`alang`/`slang`, `sub-auto=no`,
+  `sub-filter-sdh`, `af=dynaudnorm=…`); changes apply to the next playback.
+  The same card edits `subtitle_style` (preset `font_size_sp`
+  16/20/24/28 via `pick_subtitle_size`/`normalize_subtitle_size`, `bold`,
+  `outline_enabled`, `shadow_enabled`); those handlers also push the style to
+  the running player with `state.player.apply_subtitle_style`. The card shows
+  its status in `settings-playback-status`.
+- Library: `LibraryView` has a search field (`library-query`), a count line
+  (`library-summary`: "24 titler" / "Viser 3 af 24") and sort chips
+  (`library-sort`: `added` default order, `title` A-Å/A-Z, `year` newest
+  first, `rating` highest first). `on_library_query_changed` /
+  `pick_library_sort` in `ui_native.rs` rebuild the grid through
+  `rebuild_library`, which lowercases the query once, filters with
+  `library_matches_query` (case-insensitive title match) and sorts each
+  group (`danish_sort_key`, Æ/Ø/Å after Z, for `title`; `parse_year` on
+  `release_info` and `parse_rating` on `imdb_rating`/`rating`; missing values
+  last and title as tie-breaker). `rebuild_library` sets the
+  `library-searching` prop from `!query.trim().is_empty()`, and the empty
+  state shows `L.library-no-results` only while that prop is true.
+  `on_library_query_changed` also clears a stale `library-status` error.
+  `reset_session_data` clears the query, the summary, the searching flag and
+  the sort. Search history cards have a × button (`history-removed` ->
+  `on_search_history_removed`). Tests live in `playback_library_tests`; the
+  mpv mapping helpers are tested in `playback_language_tests` in `lib.rs`.
+- Context menus: `PosterCard`, `EpisodesList` rows and `ContinueCard` wrap
+  their content in Slint's `ContextMenuArea { Menu { MenuItem/MenuSeparator } }`
+  (native Windows popup through `muda`, shown synchronously on the Slint
+  thread). Popup menus use the dark theme: `win::enable_dark_menus()`
+  (`ui_native_win.rs`, called at the start of `run()`; no-op stub on other
+  platforms) sets uxtheme's preferred app mode to ForceDark (undocumented
+  ordinals 135/136) and `apply_dark_window` (from `install_shell_hook`)
+  calls AllowDarkModeForWindow (ordinal 133) plus
+  `SetWindowTheme(hwnd, "DarkMode_Explorer", null)`, so the context menus
+  draw dark like the rest of the app. Menu titles are `L.ctx-*` labels set
+  in both languages in
+  `apply_labels`: `ctx-add-library` / `ctx-remove-library`,
+  `ctx-mark-watched` / `ctx-mark-unwatched` and `ctx-cw-remove`.
+  `PosterCard` emits `context-action(action)` and sends `m|<type>|<id>` keys
+  up through `SectionView`, `HomeView`, `SearchView`, `LibraryView`,
+  `DetailView` (TMDB "Mere som dette"/"Samling") and `HomeContinueSection`
+  to `AppWindow.card-context-action(key, action)` -> `Ctl::card_context_action`.
+  Poster cards show "Tilføj/Fjern fra bibliotek", a separator and
+  "Markér som set/uset". The action is an explicit goal: `card_context_goal`
+  maps `watch`/`unwatch`/`library`/`unlibrary` to `CardContextGoal` and the
+  handler compares it with `self.card_watched(id)` or `self.library_ids` and
+  skips unchanged actions, so a stale menu never toggles the wrong way.
+  Library changes reuse `library_payload_for` and `Msg::LibraryToggled(id,
+  res)` -> `on_library_toggled` (add/remove, library push, refresh). Cards
+  carry `CardItem.in-library` (set in `rebuild_home`, `push_search_section`,
+  `rebuild_library` and `detail_meta_cards`; updated in place by
+  `refresh_library_cards` / `CardGrid::set_in_library` from
+  `load_library_local` and `on_library_pulled`) so the label flips between
+  `ctx-add-library` and `ctx-remove-library`.
+  `EpisodesList` rows emit `episode-context-action(key, action)` ->
+  `AppWindow.episode-context-action` -> `Ctl::episode_context_action` with
+  `watched_goal` and `toggle_watched_item(manual = true)`; rows already in
+  `self.watched` with the wanted state are skipped and `Msg::WatchedToggled`
+  updates the row in place (scroll kept).
+  Continue cards carry `ContinueItem.kind` (`progress` / `next` / `done`,
+  set in `cw_row`). `kind != "done"` has a menu: `progress` shows "Markér
+  som set" and "Fjern fra Fortsæt", `next` only "Markér som set". The
+  card key starts with `cw|` and `card_context_action` forwards it to
+  `continue_context_action`: `watch` marks the movie/episode watched (when
+  not already) and clears the title's progress, `remove` only clears
+  progress; both run `Msg::ContinueAction` -> `on_continue_action`, which
+  reloads progress and watched keys and calls `refresh_cw`.
+  `clear_watch_progress_for_content` in `lib.rs` removes the local entries
+  of a title, adds `p:<progress_key>` to `official_ignored_json`, records a
+  pending delete and calls `delete_watch_progress` (6 s timeout); pending
+  deletes stay queued when the call fails. Floppy progress inbound
+  (`apply_progress_snapshot` / `apply_progress_feed` in `floppy.rs`) skips
+  rows whose `watched_at` is not newer than the `p:<progress_key>` entry in
+  `official_ignored_json` (`progress_row_suppressed`), so a full Floppy
+  snapshot does not bring a removed Continue card back; newer Floppy
+  activity from another device still wins. Tests: `context_menu_tests` in
+  `ui_native.rs`,
+  `sync_tests::clear_progress_for_content_removes_only_that_title` in
+  `lib.rs`, and
+  `floppy::tests::removed_progress_stays_removed_until_floppy_sees_newer_activity`.
 - Errors shown to the user go through `Ctl::err()` and `translate_error_da`
   / `translate_network_da` in `ui_native.rs` so they follow the selected
   language. Add new English backend error strings to the translation table

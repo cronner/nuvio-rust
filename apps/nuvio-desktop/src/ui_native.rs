@@ -44,6 +44,7 @@ mod win {
     pub fn hwnd_from_window(_w: &slint::Window) -> isize {
         0
     }
+    pub fn enable_dark_menus() {}
     pub fn install_subclass(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn install_shell_hook(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn hook_bar_window(_hwnd: Hwnd, _tx: super::UiSender) {}
@@ -68,6 +69,9 @@ mod win {
     }
     pub fn cursor_pos() -> (i32, i32) {
         (0, 0)
+    }
+    pub fn cursor_on_player(_hwnd: Hwnd, _cursor: (i32, i32)) -> bool {
+        false
     }
     pub fn main_visible(_hwnd: Hwnd) -> bool {
         true
@@ -111,6 +115,61 @@ const HISTORY_MAX: usize = 8;
 // All recent searches go into one row; the view wraps it like the poster grids.
 const HISTORY_COLS: usize = HISTORY_MAX;
 
+/// Titles a Home catalog section shows before the last row is completed.
+const HOME_SECTION_BASE_ITEMS: usize = 20;
+/// HomeView layout constants mirrored for the column estimate before
+/// SectionView reports the exact width: sidebar 232 px, HomeView padding
+/// 32 px on each side, 14 px vertical scrollbar and 16 px card spacing.
+const HOME_SIDEBAR_W: f32 = 232.0;
+const HOME_PADDING_W: f32 = 64.0;
+const HOME_SCROLLBAR_W: f32 = 14.0;
+const HOME_GRID_GAP: f32 = 16.0;
+
+/// Cards to show in one Home section: at least the first
+/// `HOME_SECTION_BASE_ITEMS` titles (or all when the catalog has fewer),
+/// rounded up to complete the last row for `cols` columns. Extra fetched
+/// previews fill the remaining slots; when the addon has no more, all of
+/// them are shown.
+fn home_section_show_count(total: usize, cols: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let base = total.min(HOME_SECTION_BASE_ITEMS);
+    total.min(base.div_ceil(cols).saturating_mul(cols))
+}
+
+/// Poster width for a HomeView width, mirroring `HomeView.card-w` in
+/// `app.slint`.
+fn home_card_w(view_w: f32) -> f32 {
+    if view_w >= 900.0 {
+        176.0
+    } else if view_w >= 700.0 {
+        160.0
+    } else {
+        140.0
+    }
+}
+
+/// Estimated poster columns for a window width (logical px). The exact count
+/// comes from `SectionView.cols`; this is used until the first report.
+fn home_cols_for_window(window_w: f32) -> usize {
+    let view_w = (window_w - HOME_SIDEBAR_W).max(0.0);
+    let card_w = home_card_w(view_w);
+    let content_w = (view_w - HOME_PADDING_W - HOME_SCROLLBAR_W).max(card_w);
+    let cols = ((content_w + HOME_GRID_GAP) / (card_w + HOME_GRID_GAP)).floor();
+    (cols as usize).max(1)
+}
+
+/// True when changing the column count changes how many cards at least one
+/// Home section shows. Used to skip needless grid rebuilds on resize (for
+/// example when the first SectionView report matches the window estimate).
+fn home_show_counts_change(lengths: impl Iterator<Item = usize>, from: usize, to: usize) -> bool {
+    lengths
+        .into_iter()
+        .any(|len| home_section_show_count(len, from) != home_section_show_count(len, to))
+}
+
 /// Auto Sync: the viewer reacts a little after the line starts, so the chosen
 /// subtitle line is aligned 300 ms before the captured time (same as the
 /// official Nuvio player).
@@ -133,6 +192,9 @@ const NEXT_EPISODE_COUNTDOWN_SECS: u8 = 3;
 // Next-episode stream events use their own generation range so they never
 // collide with the streams page search (which counts from 0).
 const NEXT_SEARCH_GEN_BASE: u64 = 1 << 40;
+// In-player Sources searches use their own generation range as well, so they
+// never collide with the streams page or the next-episode search.
+const SOURCES_SEARCH_GEN_BASE: u64 = 1 << 41;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum VideoAction {
@@ -172,6 +234,9 @@ enum BarAct {
     AudioPicked(String),
     SubtitlePicked(String),
     SpeedPicked(String),
+    SourcesPicked(i32),
+    SourcesFilterPicked(String),
+    SourcesReload,
     SubDelay(i64),
     SubDelayReset,
     SyncReload,
@@ -200,6 +265,7 @@ enum Msg {
         texts: Vec<String>,
     },
     StreamAck { search_gen: u64, result: Result<usize, String> },
+    SourcesAck { search_gen: u64, result: Result<usize, String> },
     NextStreamAck { search_gen: u64, result: Result<usize, String> },
     NextEp {
         content_id: String,
@@ -213,10 +279,14 @@ enum Msg {
     FloppySynced(Result<crate::floppy::FloppySyncSummary, String>),
     FloppyDiag(u64, Result<FloppyConnectionSummary, String>),
     LibraryPulled(Result<Vec<Value>, String>),
-    LibraryToggled(Result<bool, String>),
+    LibraryToggled(String, Result<bool, String>),
+    ContinueAction(Result<(), String>),
     Addons(Result<Vec<crate::StoredAddon>, String>),
     AddonAdded(Result<Vec<crate::StoredAddon>, String>),
-    AddonSubs(Result<Vec<AddonSubDto>, String>),
+    AddonSubs {
+        generation: u64,
+        result: Result<Vec<AddonSubDto>, String>,
+    },
     SubtitleCues { generation: u64, result: Result<Vec<crate::player_assets::SubtitleCueItem>, String> },
     UpdateChecked(Result<crate::updater::AppUpdateInfo, String>),
     UpdateInstalled(Result<(), String>),
@@ -292,7 +362,7 @@ struct SectionDto {
     items: Vec<MetaDto>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, PartialEq)]
 struct CwCardDto {
     content_id: String,
     content_type: String,
@@ -305,6 +375,9 @@ struct CwCardDto {
     poster: Option<String>,
     background: Option<String>,
     progress_percent: u8,
+    /// Minutes left from the last saved progress (in-progress cards).
+    #[serde(default)]
+    remaining_minutes: Option<i64>,
     position_ms: i64,
     /// Unix ms of the last activity; used to order calendar series.
     #[serde(default)]
@@ -315,6 +388,16 @@ struct CwCardDto {
     /// "progress" (default), "next" (Next Up) or "done" (finished/caught up).
     #[serde(default)]
     kind: String,
+    /// Air date of a Next Up episode (Unix ms) for the "Udsendes ..." badge.
+    #[serde(default)]
+    released_ms: Option<i64>,
+    /// Unix ms when the finished seed episode was watched (Next Up cards);
+    /// the release alert is computed from it at display time.
+    #[serde(default)]
+    seed_at: i64,
+    /// Season of the finished seed episode (Next Up cards).
+    #[serde(default)]
+    seed_season: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -327,6 +410,36 @@ struct CwItemDto {
 
 #[derive(Deserialize)]
 struct CwDoneDto {
+    #[serde(rename = "gen", default)]
+    run_id: u64,
+    /// True while finished-series seeds are still resolving in the background;
+    /// an empty initial list keeps its loading state until `-settled`/`-plan`.
+    #[serde(default)]
+    seeds_pending: bool,
+}
+
+#[derive(Deserialize)]
+struct CwUpdateDto {
+    #[serde(rename = "gen", default)]
+    run_id: u64,
+    card: CwCardDto,
+}
+
+#[derive(Deserialize)]
+struct CwPlanItemDto {
+    order: usize,
+    card: CwCardDto,
+}
+
+#[derive(Deserialize)]
+struct CwPlanDto {
+    #[serde(rename = "gen", default)]
+    run_id: u64,
+    items: Vec<CwPlanItemDto>,
+}
+
+#[derive(Deserialize)]
+struct CwSettledDto {
     #[serde(rename = "gen", default)]
     run_id: u64,
 }
@@ -372,6 +485,10 @@ struct StreamDto {
 struct StreamGroupDto {
     #[serde(default)]
     search_gen: u64,
+    #[serde(default)]
+    order: usize,
+    #[serde(default)]
+    addon_id: String,
     addon_name: String,
     #[serde(default)]
     streams: Vec<StreamDto>,
@@ -399,6 +516,8 @@ struct AddonSubDto {
     lang: String,
     #[serde(default)]
     addon_name: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +581,10 @@ fn floppy_diag_is_clean(
 
 #[derive(Clone)]
 struct StreamChoice {
+    addon_id: String,
+    /// Index of the addon in the installed list (backend `order`); keeps the
+    /// Sources rows and filter chips in a stable addon order.
+    addon_order: usize,
     provider: String,
     name: String,
     detail: String,
@@ -471,6 +594,9 @@ struct StreamChoice {
     url: String,
     headers: Option<HashMap<String, String>>,
     binge_group: Option<String>,
+    sub_hash: Option<String>,
+    sub_size: Option<u64>,
+    sub_filename: Option<String>,
 }
 
 #[derive(Clone)]
@@ -647,6 +773,23 @@ impl CardGrid {
         }
     }
 
+    /// Updates the library membership flag on the existing cards in place, so
+    /// the card context menus show the right library action.
+    fn set_in_library(&mut self, ids: &HashSet<String>) {
+        for sec in &mut self.sections {
+            for (i, item) in sec.items.iter_mut().enumerate() {
+                let id = item.key.rsplit('|').next().unwrap_or("");
+                let want = ids.contains(id);
+                if item.in_library != want {
+                    item.in_library = want;
+                    if let Some(m) = sec.row_models.first() {
+                        m.set_row_data(i, item.clone());
+                    }
+                }
+            }
+        }
+    }
+
     fn model(&self) -> ModelRc<Section> {
         ModelRc::from(self.model.clone())
     }
@@ -657,6 +800,45 @@ fn unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// True when `new_pos` is meaningfully further than both the last local
+/// progress and the current playback position, and not at the completed end.
+/// Used to adopt progress saved by another player when this player resumes.
+fn should_adopt_remote_progress(
+    prev_pos_ms: i64,
+    cur_pos_ms: i64,
+    new_pos_ms: i64,
+    new_dur_ms: i64,
+) -> bool {
+    if new_pos_ms <= prev_pos_ms + 2_000 || new_pos_ms <= cur_pos_ms + 3_000 {
+        return false;
+    }
+    if new_dur_ms > 0
+        && (new_pos_ms as f64 / new_dur_ms as f64) >= crate::CONTINUE_COMPLETE_FRACTION
+    {
+        return false;
+    }
+    true
+}
+
+/// True when a progress snapshot differs from the last stored one. A paused
+/// or stalled player produces the same snapshot every tick; saving it again
+/// would only give the old position a new timestamp and could overwrite newer
+/// progress from another player on the Nuvio server.
+fn progress_snapshot_changed(
+    prev: Option<&crate::WatchProgressSyncEntry>,
+    entry: &crate::WatchProgressSyncEntry,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    prev.content_id != entry.content_id
+        || prev.video_id != entry.video_id
+        || prev.season != entry.season
+        || prev.episode != entry.episode
+        || prev.position != entry.position
+        || prev.duration != entry.duration
 }
 
 fn shared(s: &str) -> SharedString {
@@ -1223,6 +1405,201 @@ fn model_rc<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(items)))
 }
 
+/// Matches an already lowercased title against a trimmed, lowercased query.
+fn library_matches_query(title_lower: &str, query_lower: &str) -> bool {
+    query_lower.is_empty() || title_lower.contains(query_lower)
+}
+
+/// Sort key for A-Å/A-Z that keeps Danish Æ, Ø, Å after Z (and in that order).
+fn danish_sort_key(title_lower: &str) -> String {
+    title_lower
+        .chars()
+        .map(|c| match c {
+            'æ' => '\u{7b}',
+            'ø' => '\u{7c}',
+            'å' => '\u{7d}',
+            other => other,
+        })
+        .collect()
+}
+
+/// Year from a release info string ("2021–", "2023-05-01"). A year in
+/// parentheses wins, so "Blade Runner 2049 (2017)" gives 2017.
+fn parse_year(text: &str) -> Option<i32> {
+    let valid = |s: &str| s.parse::<i32>().ok().filter(|y| (1880..=2100).contains(y));
+    if let Some(start) = text.find('(')
+        && let Some(len) = text[start + 1..].find(')')
+        && let Some(year) = valid(text[start + 1..start + 1 + len].trim())
+    {
+        return Some(year);
+    }
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|s| s.len() == 4)
+        .and_then(valid)
+}
+
+/// Rating stored as a number or a string ("8.0", "8,0"); 0 and invalid = none.
+fn parse_rating(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    let n = v.as_f64().or_else(|| {
+        v.as_str()
+            .map(|s| s.trim().replace(',', "."))
+            .and_then(|s| s.parse::<f64>().ok())
+    })?;
+    (n.is_finite() && n > 0.0).then_some(n)
+}
+
+/// Caption under a library card: "★ 7.9 · 2021", or the part that exists.
+fn library_card_caption(rating: Option<f64>, year: Option<i32>) -> String {
+    match (rating, year) {
+        (Some(r), Some(y)) => format!("★ {r:.1} · {y}"),
+        (Some(r), None) => format!("★ {r:.1}"),
+        (None, Some(y)) => y.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+fn normalize_library_sort(key: &str) -> &'static str {
+    match key.trim() {
+        "title" => "title",
+        "year" => "year",
+        "rating" => "rating",
+        _ => "added",
+    }
+}
+
+/// Subtitle size preset shown in Settings: "16", "20" (default), "24" or "28".
+fn normalize_subtitle_size(v: f64) -> &'static str {
+    if (v - 16.0).abs() < 0.5 {
+        "16"
+    } else if (v - 24.0).abs() < 0.5 {
+        "24"
+    } else if (v - 28.0).abs() < 0.5 {
+        "28"
+    } else {
+        "20"
+    }
+}
+
+fn json_names(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|n| {
+                n.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Fact line on the detail page: country, age rating, status and studio.
+fn detail_facts_line(meta: &Value, is_series: bool, lang_en: bool) -> String {
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(country) = vstr(meta, &["country"]) {
+        facts.push(country);
+    }
+    if let Some(age) = vstr(meta, &["ageRating"]) {
+        facts.push(age);
+    }
+    if let Some(status) = vstr(meta, &["status"]) {
+        let status = if lang_en {
+            status
+        } else {
+            match status.as_str() {
+                "Returning Series" => "Fortsætter".to_string(),
+                "Ended" => "Afsluttet".to_string(),
+                "Released" => "Udgivet".to_string(),
+                "In Production" => "I produktion".to_string(),
+                "Planned" => "Planlagt".to_string(),
+                "Canceled" | "Cancelled" => "Annulleret".to_string(),
+                "Rumored" => "Rygte".to_string(),
+                _ => status,
+            }
+        };
+        facts.push(status);
+    }
+    let company_key = if is_series { "networks" } else { "production" };
+    if let Some(company) = vstr(meta, &[company_key]) {
+        let short: Vec<&str> = company
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .collect();
+        if !short.is_empty() {
+            facts.push(short.join(", "));
+        }
+    }
+    facts.join(" · ")
+}
+
+/// Crew line on the detail page: creator/director and writers.
+fn detail_crew_line(meta: &Value, is_series: bool, lang_en: bool) -> String {
+    let directors = json_names(meta.get("director"));
+    let mut writers = json_names(meta.get("writers"));
+    if writers.is_empty() {
+        // Cinemeta calls the writers field `writer`.
+        writers = json_names(meta.get("writer"));
+    }
+    let mut crew: Vec<String> = Vec::new();
+    if !directors.is_empty() {
+        let label = match (lang_en, is_series) {
+            (true, true) => "Created by",
+            (true, false) => "Directed by",
+            (false, true) => "Skabt af",
+            (false, false) => "Instrueret af",
+        };
+        crew.push(format!("{label} {}", directors.join(", ")));
+    }
+    if !writers.is_empty() && writers != directors {
+        let label = if lang_en { "Written by" } else { "Skrevet af" };
+        crew.push(format!("{label} {}", writers.join(", ")));
+    }
+    crew.join(" · ")
+}
+
+/// Formats one MDBList rating as a pill label and value.
+fn detail_rating_pill(
+    source: &str,
+    value: f64,
+    maximum: f64,
+    lang_en: bool,
+) -> Option<(String, String)> {
+    let source = source.trim();
+    if source.is_empty() || value < 0.0 || maximum <= 0.0 || value > maximum {
+        return None;
+    }
+    let percent = format!("{:.0}%", value / maximum * 100.0);
+    let one_decimal = format!("{value:.1}");
+    Some(match source {
+        "imdb" => ("IMDb".to_string(), one_decimal),
+        "tmdb" => ("TMDB".to_string(), one_decimal),
+        "letterboxd" => ("Letterboxd".to_string(), one_decimal),
+        "metacritic" => ("Metacritic".to_string(), percent),
+        "rottentomatoes" | "tomatoes" => ("Rotten Tomatoes".to_string(), percent),
+        "audience" => (
+            if lang_en { "Audience" } else { "Publikum" }.to_string(),
+            percent,
+        ),
+        "mal" => ("MyAnimeList".to_string(), one_decimal),
+        "trakt" => ("Trakt".to_string(), one_decimal),
+        other => (
+            other.to_string(),
+            if maximum > 10.0 { percent } else { one_decimal },
+        ),
+    })
+}
+
 /// Window icon for the title bar and taskbar, decoded from the bundled PNG.
 fn app_icon() -> Image {
     const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
@@ -1263,6 +1640,7 @@ fn load_icons(ico: Ico) {
     ico.set_volume(svg(include_bytes!("../ui-native/icons/volume.svg")));
     ico.set_audio(svg(include_bytes!("../ui-native/icons/audio.svg")));
     ico.set_subtitles(svg(include_bytes!("../ui-native/icons/subtitles.svg")));
+    ico.set_sources(svg(include_bytes!("../ui-native/icons/source.svg")));
     ico.set_fullscreen(svg(include_bytes!("../ui-native/icons/fullscreen.svg")));
     ico.set_fullscreen_exit(svg(include_bytes!(
         "../ui-native/icons/fullscreen-exit.svg"
@@ -1312,6 +1690,133 @@ fn fmt_speed(speed: f64) -> String {
     format!("{rounded}x")
 }
 
+fn format_sub_delay(ms: i64) -> String {
+    if ms == 0 {
+        "0.0 s".to_string()
+    } else {
+        format!("{:+.1} s", ms as f64 / 1000.0)
+    }
+}
+
+fn nearest_cue_indices(
+    cues: &[crate::player_assets::SubtitleCueItem],
+    captured_ms: i64,
+    max: usize,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..cues.len()).collect();
+    order.sort_by_key(|&i| (cues[i].time_ms - captured_ms).abs());
+    order.truncate(max);
+    order
+}
+
+fn auto_sync_delay_ms(captured_ms: i64, cue_start_ms: i64) -> i64 {
+    (captured_ms - cue_start_ms - SUB_AUTO_SYNC_COMPENSATION_MS).clamp(-60_000, 60_000)
+}
+
+/// Human-readable language name for subtitle rows. Accepts ISO 639-1/2 codes
+/// and the 3-letter codes OpenSubtitles returns (`eng`, `pob`, `deu`, ...).
+fn subtitle_language_label(raw: &str, en: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let key = trimmed.to_ascii_lowercase().replace('_', "-");
+    let name = match key.as_str() {
+        "da" | "dan" | "dansk" => pick(en, "Danish", "Dansk"),
+        "en" | "eng" | "english" => pick(en, "English", "Engelsk"),
+        "nb" | "nob" | "nor" | "no" | "norsk" => pick(en, "Norwegian", "Norsk"),
+        "sv" | "swe" | "svensk" => pick(en, "Swedish", "Svensk"),
+        "fi" | "fin" => pick(en, "Finnish", "Finsk"),
+        "is" | "isl" | "ice" => pick(en, "Icelandic", "Islandsk"),
+        "de" | "deu" | "ger" => pick(en, "German", "Tysk"),
+        "nl" | "nld" | "dut" => pick(en, "Dutch", "Hollandsk"),
+        "fr" | "fra" | "fre" => pick(en, "French", "Fransk"),
+        "es" | "spa" => pick(en, "Spanish", "Spansk"),
+        "es-419" | "es-la" | "es-lat" | "spl" => {
+            pick(en, "Spanish (Latin America)", "Spansk (Latinamerika)")
+        }
+        "pt" | "por" => pick(en, "Portuguese", "Portugisisk"),
+        "pt-br" | "br" | "pob" => pick(en, "Portuguese (BR)", "Portugisisk (BR)"),
+        "it" | "ita" => pick(en, "Italian", "Italiensk"),
+        "pl" | "pol" => pick(en, "Polish", "Polsk"),
+        "cs" | "ces" | "cze" => pick(en, "Czech", "Tjekkisk"),
+        "sk" | "slk" | "slo" => pick(en, "Slovak", "Slovakisk"),
+        "hu" | "hun" => pick(en, "Hungarian", "Ungarsk"),
+        "ro" | "ron" | "rum" => pick(en, "Romanian", "Rumænsk"),
+        "bg" | "bul" => pick(en, "Bulgarian", "Bulgarsk"),
+        "hr" | "hrv" => pick(en, "Croatian", "Kroatisk"),
+        "sr" | "srp" => pick(en, "Serbian", "Serbisk"),
+        "sl" | "slv" => pick(en, "Slovenian", "Slovensk"),
+        "bs" | "bos" => pick(en, "Bosnian", "Bosnisk"),
+        "mk" | "mkd" | "mac" => pick(en, "Macedonian", "Makedonsk"),
+        "sq" | "sqi" | "alb" => pick(en, "Albanian", "Albansk"),
+        "el" | "ell" | "gre" => pick(en, "Greek", "Græsk"),
+        "tr" | "tur" => pick(en, "Turkish", "Tyrkisk"),
+        "ru" | "rus" => pick(en, "Russian", "Russisk"),
+        "uk" | "ukr" => pick(en, "Ukrainian", "Ukrainsk"),
+        "be" | "bel" => pick(en, "Belarusian", "Hviderussisk"),
+        "et" | "est" => pick(en, "Estonian", "Estisk"),
+        "lv" | "lav" => pick(en, "Latvian", "Lettisk"),
+        "lt" | "lit" => pick(en, "Lithuanian", "Litauisk"),
+        "ar" | "ara" => pick(en, "Arabic", "Arabisk"),
+        "he" | "heb" => pick(en, "Hebrew", "Hebraisk"),
+        "fa" | "fas" | "per" => pick(en, "Persian", "Persisk"),
+        "ku" | "kur" => pick(en, "Kurdish", "Kurdisk"),
+        "az" | "aze" => pick(en, "Azerbaijani", "Aserbajdsjansk"),
+        "azb" => pick(en, "South Azerbaijani", "Sydaserbajdsjansk"),
+        "hi" | "hin" => pick(en, "Hindi", "Hindi"),
+        "bn" | "ben" => pick(en, "Bengali", "Bengalsk"),
+        "ta" | "tam" => pick(en, "Tamil", "Tamil"),
+        "te" | "tel" => pick(en, "Telugu", "Telugu"),
+        "ml" | "mal" => pick(en, "Malayalam", "Malayalam"),
+        "kn" | "kan" => pick(en, "Kannada", "Kannada"),
+        "mr" | "mar" => pick(en, "Marathi", "Marathi"),
+        "gu" | "guj" => pick(en, "Gujarati", "Gujarati"),
+        "pa" | "pan" => pick(en, "Punjabi", "Punjabi"),
+        "ur" | "urd" => pick(en, "Urdu", "Urdu"),
+        "id" | "ind" => pick(en, "Indonesian", "Indonesisk"),
+        "ms" | "msa" | "may" => pick(en, "Malay", "Malajisk"),
+        "th" | "tha" => pick(en, "Thai", "Thai"),
+        "vi" | "vie" => pick(en, "Vietnamese", "Vietnamesisk"),
+        "ja" | "jpn" => pick(en, "Japanese", "Japansk"),
+        "ko" | "kor" => pick(en, "Korean", "Koreansk"),
+        "zh" | "zho" | "chi" | "zh-cn" | "zhs" | "chi-cn" => {
+            pick(en, "Chinese (Simplified)", "Kinesisk (forenklet)")
+        }
+        "zh-tw" | "zh-hk" | "zht" | "chi-tw" => {
+            pick(en, "Chinese (Traditional)", "Kinesisk (traditionelt)")
+        }
+        "zhc" => pick(en, "Chinese (Cantonese)", "Kinesisk (kantonesisk)"),
+        "ca" | "cat" => pick(en, "Catalan", "Catalansk"),
+        "eu" | "eus" | "baq" => pick(en, "Basque", "Baskisk"),
+        "gl" | "glg" => pick(en, "Galician", "Galicisk"),
+        "cy" | "cym" | "wel" => pick(en, "Welsh", "Walisisk"),
+        "ga" | "gle" => pick(en, "Irish", "Irsk"),
+        "af" | "afr" => pick(en, "Afrikaans", "Afrikaans"),
+        "sw" | "swa" => pick(en, "Swahili", "Swahili"),
+        "zu" | "zul" => pick(en, "Zulu", "Zulu"),
+        "hy" | "hye" | "arm" => pick(en, "Armenian", "Armensk"),
+        "ka" | "kat" | "geo" => pick(en, "Georgian", "Georgisk"),
+        "kk" | "kaz" => pick(en, "Kazakh", "Kasakhisk"),
+        "uz" | "uzb" => pick(en, "Uzbek", "Usbekisk"),
+        "ky" | "kir" => pick(en, "Kyrgyz", "Kirgisisk"),
+        "tg" | "tgk" => pick(en, "Tajik", "Tadsjikisk"),
+        "tk" | "tuk" => pick(en, "Turkmen", "Turkmensk"),
+        "km" | "khm" => pick(en, "Khmer", "Khmer"),
+        "lo" | "lao" => pick(en, "Lao", "Lao"),
+        "my" | "mya" | "bur" => pick(en, "Burmese", "Burmesisk"),
+        "ne" | "nep" => pick(en, "Nepali", "Nepalesisk"),
+        "si" | "sin" => pick(en, "Sinhala", "Singalesisk"),
+        "und" | "unknown" => pick(en, "Unknown", "Ukendt"),
+        _ => return trimmed.to_uppercase(),
+    };
+    name.to_string()
+}
+
+fn pick(en: bool, english: &'static str, danish: &'static str) -> &'static str {
+    if en { english } else { danish }
+}
+
 /// FNV-1a step for the cheap content signatures of the player menu models.
 fn fnv1a(h: &mut u64, bytes: &[u8]) {
     for &b in bytes {
@@ -1334,6 +1839,41 @@ fn progress_key_for(content_id: &str, season: Option<i32>, episode: Option<i32>)
     match (season, episode) {
         (Some(s), Some(e)) => format!("{content_id}_s{s}e{e}"),
         _ => content_id.to_string(),
+    }
+}
+
+/// Goal of a poster-card context menu action. Explicit goals ("watch" vs
+/// "unwatch") keep a stale menu from toggling the wrong way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CardContextGoal {
+    SetWatched(bool),
+    SetLibrary(bool),
+}
+
+fn card_context_goal(action: &str) -> Option<CardContextGoal> {
+    match action {
+        "watch" => Some(CardContextGoal::SetWatched(true)),
+        "unwatch" => Some(CardContextGoal::SetWatched(false)),
+        "library" => Some(CardContextGoal::SetLibrary(true)),
+        "unlibrary" => Some(CardContextGoal::SetLibrary(false)),
+        _ => None,
+    }
+}
+
+fn watched_goal(action: &str) -> Option<bool> {
+    match action {
+        "watch" => Some(true),
+        "unwatch" => Some(false),
+        _ => None,
+    }
+}
+
+/// Content type stored in watched/library records ("tv" is kept as "series").
+fn card_content_type(mt: &str) -> &'static str {
+    if mt.eq_ignore_ascii_case("series") || mt.eq_ignore_ascii_case("tv") {
+        "series"
+    } else {
+        "movie"
     }
 }
 
@@ -1526,7 +2066,30 @@ fn stream_choices(group: &StreamGroupDto) -> Vec<StreamChoice> {
             .map(str::trim)
             .filter(|b| !b.is_empty())
             .map(str::to_string);
+        let sub_hash = hints
+            .and_then(|h| h.get("videoHash"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+        let sub_size = hints.and_then(|h| h.get("videoSize")).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        let sub_filename = hints
+            .and_then(|h| h.get("filename"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string);
+        let addon_id = if group.addon_id.trim().is_empty() {
+            group.addon_name.clone()
+        } else {
+            group.addon_id.clone()
+        };
         out.push(StreamChoice {
+            addon_id,
+            addon_order: group.order,
             provider: group.addon_name.clone(),
             name,
             detail,
@@ -1536,9 +2099,124 @@ fn stream_choices(group: &StreamGroupDto) -> Vec<StreamChoice> {
             url,
             headers,
             binge_group,
+            sub_hash,
+            sub_size,
+            sub_filename,
         });
     }
     out
+}
+
+/// Provider key for a source row (the addon id, falling back to its name).
+fn source_provider_key(choice: &StreamChoice) -> &str {
+    let id = choice.addon_id.trim();
+    if id.is_empty() {
+        choice.provider.trim()
+    } else {
+        id
+    }
+}
+
+/// Distinct provider filters in list order: `(key, display name)`.
+fn source_provider_options(streams: &[StreamChoice]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for s in streams {
+        let key = source_provider_key(s);
+        if key.is_empty() || out.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        let name = s.provider.trim();
+        out.push((
+            key.to_string(),
+            if name.is_empty() {
+                key.to_string()
+            } else {
+                name.to_string()
+            },
+        ));
+    }
+    out
+}
+
+/// Index of the source now playing. Exact URL first; addons may issue a new
+/// URL per request, so a unique provider + name + description match is the
+/// fallback (mirrors the official player's current-source lookup).
+fn current_source_index(
+    streams: &[StreamChoice],
+    active: Option<&StreamChoice>,
+) -> Option<usize> {
+    let active = active?;
+    let active_url = active.url.trim();
+    if !active_url.is_empty()
+        && let Some(i) = streams
+            .iter()
+            .position(|s| s.url.trim() == active_url)
+    {
+        return Some(i);
+    }
+    let active_name = active.name.trim();
+    if active_name.is_empty() {
+        return None;
+    }
+    let mut matches = streams.iter().enumerate().filter_map(|(i, s)| {
+        let same_addon = active.addon_id.trim().is_empty()
+            || s.addon_id.trim().is_empty()
+            || s.addon_id == active.addon_id;
+        let same_provider = active.provider.trim().is_empty()
+            || s.provider
+                .trim()
+                .eq_ignore_ascii_case(active.provider.trim());
+        (same_addon
+            && same_provider
+            && s.name.trim().eq_ignore_ascii_case(active_name)
+            && s.detail.trim() == active.detail.trim())
+            .then_some(i)
+    });
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Collapses a multi-line stream description into one line for the compact
+/// Sources row (the full text stays on the stream page).
+fn source_row_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Context line at the top of the Sources menu: "S1 E2 • title" for an
+/// episode, otherwise the title (same content as the official panel).
+fn source_context_label(target: &PlayTarget) -> String {
+    let code = match (target.season, target.episode) {
+        (Some(s), Some(e)) => format!("S{s}E{e}"),
+        _ => String::new(),
+    };
+    let ep_title = target.episode_title.trim();
+    match (code.is_empty(), ep_title.is_empty()) {
+        (false, false) => format!("{code} • {ep_title}"),
+        (false, true) => code,
+        _ => target.title.clone(),
+    }
+}
+
+/// Start position for playback. An explicit "start from the beginning"
+/// target (<= 1 s) wins over a saved resume point; a forced start is used
+/// when switching source so the current position is kept.
+fn resolved_play_start(
+    target_start: Option<f64>,
+    resume: Option<f64>,
+    forced: Option<f64>,
+) -> Option<f64> {
+    let start = match forced {
+        Some(v) => Some(v),
+        None => match target_start {
+            Some(v) if v <= 1.0 => None,
+            _ => resume,
+        },
+    };
+    start.filter(|v| *v > 1.0)
 }
 
 /// Official `hasEpisodeAired`: a missing or unreadable date counts as aired;
@@ -1578,6 +2256,25 @@ fn bar_tier(log_cw: f32) -> (f32, f32, bool) {
     } else {
         (0.86, 14.0, true)
     }
+}
+
+/// Only mouse movement over the visible player counts as player activity;
+/// motion on another monitor or over the desktop must not show the bar.
+fn player_cursor_activity(cursor_moved: bool, pointer_on_player: bool) -> bool {
+    cursor_moved && pointer_on_player
+}
+
+/// Auto-hide rule for the player bar: 4 s without movement, unless the
+/// pointer is over the bar, a menu is open, something loads, or the bar is
+/// dragged. Resting over the video and a paused video do not keep it up.
+fn player_bar_idle_hidden(
+    idle_ms: u64,
+    cursor_over: bool,
+    menu_open: bool,
+    loading: bool,
+    dragging: bool,
+) -> bool {
+    idle_ms > 4000 && !cursor_over && !menu_open && !loading && !dragging
 }
 
 fn vstr(v: &Value, keys: &[&str]) -> Option<String> {
@@ -1802,10 +2499,26 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_search_recent(t("Seneste søgninger", "Recent searches"));
     l.set_search_clear(t("Ryd", "Clear"));
     l.set_library_empty(t("Dit bibliotek er tomt.", "Your library is empty."));
+    l.set_library_search_placeholder(t("Søg i bibliotek…", "Search library…"));
+    l.set_library_no_results(t(
+        "Ingen titler matcher søgningen.",
+        "No titles match the search.",
+    ));
+    l.set_library_sort_default(t("Standard", "Default"));
+    l.set_library_sort_title(t("A-Å", "A-Z"));
+    l.set_library_sort_year(t("År", "Year"));
+    l.set_library_sort_rating(t("Rating", "Rating"));
     l.set_back(t("Tilbage", "Back"));
     l.set_loading(t("Indlæser…", "Loading…"));
     l.set_episodes(t("Afsnit", "Episodes"));
     l.set_no_episodes(t("Ingen afsnit fundet.", "No episodes found."));
+    l.set_detail_cast(t("Medvirkende", "Cast"));
+    l.set_detail_trailers(t("Trailere", "Trailers"));
+    l.set_ctx_mark_watched(t("Markér som set", "Mark as watched"));
+    l.set_ctx_mark_unwatched(t("Markér som uset", "Mark as unwatched"));
+    l.set_ctx_add_library(t("Tilføj til bibliotek", "Add to library"));
+    l.set_ctx_remove_library(t("Fjern fra bibliotek", "Remove from library"));
+    l.set_ctx_cw_remove(t("Fjern fra Fortsæt", "Remove from Continue"));
     l.set_streams_loading(t("Søger efter streams…", "Searching for streams…"));
     l.set_streams_none(t("Ingen streams fundet.", "No streams found."));
     l.set_streams_not_playable(t("Kan ikke afspilles", "Not playable"));
@@ -1844,6 +2557,71 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Skift server og log ind igen. Nulstil bruger den officielle server.",
         "Change server and sign in again. Reset uses the official server.",
     ));
+    l.set_settings_services(t("Tjenester", "Services"));
+    l.set_settings_services_note(t(
+        "Hent ekstra data fra TMDB (cast, trailere og lignende titler) og MDBList (eksterne vurderinger). Indtast dine egne API-nøgler; de gemmes kun lokalt. Tøm et felt og tryk Gem for at slå det fra.",
+        "Fetch extra data from TMDB (cast, trailers and similar titles) and MDBList (external ratings). Enter your own API keys; they are stored locally only. Clear a field and press Save to turn it off.",
+    ));
+    l.set_services_tmdb_key_label(t("TMDB API-nøgle (v3)", "TMDB API key (v3)"));
+    l.set_services_tmdb_key_placeholder(t("TMDB v3 API-nøgle", "TMDB v3 API key"));
+    l.set_services_mdblist_key_label(t("MDBList API-nøgle", "MDBList API key"));
+    l.set_services_mdblist_key_placeholder(t("MDBList API-nøgle", "MDBList API key"));
+    l.set_settings_playback(t("Afspilning", "Playback"));
+    l.set_playback_note(t(
+        "Sprog og adfærd i afspilleren. Ændringer gælder næste afspilning.",
+        "Language and behaviour in the player. Changes apply to the next playback.",
+    ));
+    l.set_pref_audio_label(t("Lydsprog (første valg)", "Audio language (first choice)"));
+    l.set_pref_audio_placeholder(t("fx en, ja (mpv-koder)", "e.g. en, ja (mpv codes)"));
+    l.set_pref_sub_label(t("Undertekstsprog (første valg)", "Subtitle language (first choice)"));
+    l.set_pref_sub_placeholder(t("fx da, en (mpv-koder)", "e.g. en, da (mpv codes)"));
+    l.set_pref_audio_2_label(t("Lydsprog (andet valg)", "Audio language (second choice)"));
+    l.set_pref_audio_2_placeholder(t("fx en, ja (mpv-koder)", "e.g. en, ja (mpv codes)"));
+    l.set_pref_sub_2_label(t("Undertekstsprog (andet valg)", "Subtitle language (second choice)"));
+    l.set_pref_sub_2_placeholder(t("fx da, en (mpv-koder)", "e.g. en, da (mpv codes)"));
+    l.set_sub_style_label(t("Undertekststil", "Subtitle style"));
+    l.set_sub_style_note(t(
+        "Størrelse og kant på undertekster i den indbyggede afspiller. Ændringer gemmes og slår igennem med det samme.",
+        "Size and outline of subtitles in the built-in player. Changes are saved and apply immediately.",
+    ));
+    l.set_sub_size_label(t("Tekststørrelse", "Text size"));
+    l.set_sub_bold_label(t("Fed tekst", "Bold text"));
+    l.set_sub_outline_label(t("Kant om teksten", "Text outline"));
+    l.set_sub_shadow_label(t("Skygge", "Shadow"));
+    l.set_mpv_path_label(t("Sti til mpv (valgfri)", "mpv path (optional)"));
+    l.set_mpv_path_placeholder(t(
+        "Tom = find mpv automatisk på PATH",
+        "Empty = find mpv automatically on PATH",
+    ));
+    l.set_auto_subtitle_label(t("Vælg undertekst automatisk", "Auto-select subtitles"));
+    l.set_auto_subtitle_note(t(
+        "Vælg en undertekst ud fra sproget, når videoen starter.",
+        "Choose a subtitle from the preferred language when the video starts.",
+    ));
+    l.set_strip_sdh_label(t("Fjern SDH-markeringer", "Strip SDH markers"));
+    l.set_strip_sdh_note(t(
+        "Fjerner fx [lydeffekter] og (musik) fra undertekster.",
+        "Removes e.g. [sound effects] and (music) from subtitles.",
+    ));
+    l.set_next_episode_label(t("Næste afsnit", "Next episode"));
+    l.set_next_episode_note(t(
+        "Vis kort og knap til næste afsnit sidst i et afsnit.",
+        "Show the next-episode card and button at the end of an episode.",
+    ));
+    l.set_external_player_label(t("Brug ekstern mpv", "Use external mpv"));
+    l.set_external_player_note(t(
+        "Åbn streams i mpv på computeren i stedet for den indbyggede afspiller.",
+        "Open streams in mpv on the computer instead of the built-in player.",
+    ));
+    l.set_night_mode_label(t("Nattilstand (lydniveau)", "Night mode (volume)"));
+    l.set_night_mode_note(t(
+        "Jævner forskelle i lydstyrke, så tale og effekter bliver mere lige.",
+        "Evens out volume differences so speech and effects sound more even.",
+    ));
+    l.set_night_off(t("Fra", "Off"));
+    l.set_night_low(t("Lav", "Low"));
+    l.set_night_medium(t("Mellem", "Medium"));
+    l.set_night_high(t("Høj", "High"));
     l.set_settings_account(t("Konto", "Account"));
     l.set_account_connected(t("Forbundet", "Connected"));
     l.set_account_not_connected(t("Ikke forbundet", "Not connected"));
@@ -1931,10 +2709,16 @@ fn player_labels(en: bool) -> PlayerLabels {
     };
     PlayerLabels {
         audio: t("Lyd", "Audio"),
-        subtitles: t("Undertekster", "Subtitles"),
+        subtitles: t("Tekst", "Subs"),
         audio_title: t("Lydspor", "Audio tracks"),
         subtitles_title: t("Undertekster", "Subtitles"),
         speed_title: t("Afspilningshastighed", "Playback speed"),
+        sources: t("Kilder", "Sources"),
+        sources_title: t("Kilder", "Sources"),
+        sources_loading: t("Henter kilder…", "Loading sources…"),
+        no_sources: t("Ingen kilder fundet.", "No sources found."),
+        playing: t("Spiller", "Playing"),
+        all: t("Alle", "All"),
         fullscreen: t("Fuldskærm", "Fullscreen"),
         exit_fullscreen: t("Forlad fuldskærm", "Exit fullscreen"),
         next_episode: t("Næste afsnit", "Next episode"),
@@ -1988,17 +2772,29 @@ struct Ctl {
     home_continue_index: i32,
     home_all_hidden: bool,
     home_grid: CardGrid,
+    /// Poster columns in the Home catalog grid: the value reported by
+    /// SectionView (0 before the first report), plus a pending update from
+    /// the Slint callback that `tick` applies before rebuilding Home.
+    home_cols: usize,
+    home_cols_pending: Option<usize>,
     has_enabled_addons: bool,
     previews: HashMap<String, MetaDto>,
     cw_cards: BTreeMap<usize, CwCardDto>,
+    /// Cards of the initial Continue snapshot. They stay staged until
+    /// `home:continue-watching-done`, so the visible grid is never rebuilt
+    /// from a partial list (which reflows the cards while they load); later
+    /// metadata updates patch the existing rows in place.
+    cw_stage: BTreeMap<usize, CwCardDto>,
     cw_by_key: HashMap<String, usize>,
     cw_model: Rc<VecModel<ContinueItem>>,
     cw_items: Vec<ContinueItem>,
     cw_urls: Vec<Option<String>>,
     /// Generation of the newest Continue-watching refresh.
     cw_gen: u64,
-    /// True while the newest refresh has not delivered a card yet.
+    /// True while the newest refresh is in flight.
     cw_pending: bool,
+    /// True while finished-series seeds of the shown snapshot still resolve.
+    cw_seeds_pending: bool,
     /// First HOME_CONTINUE_LIMIT tiles, shown in the Home Continue section
     /// (the Continue page uses the full cw_model).
     home_cw_model: Rc<VecModel<ContinueItem>>,
@@ -2049,6 +2845,8 @@ struct Ctl {
     library_items: Vec<Value>,
     library_loading: bool,
     library_status: String,
+    library_query: String,
+    library_sort: String,
     // watched / library / progress
     watched: HashSet<String>,
     library_ids: HashSet<String>,
@@ -2077,6 +2875,10 @@ struct Ctl {
     episodes_model: Rc<VecModel<EpisodeItem>>,
     episodes_items: Vec<EpisodeItem>,
     detail_backdrop_url: Option<String>,
+    detail_grid: CardGrid,
+    detail_cast_model: Rc<VecModel<PersonItem>>,
+    detail_cast_entries: Vec<(Option<String>, PersonItem)>,
+    detail_meta: Option<Value>,
     // streams
     streams: Vec<StreamChoice>,
     streams_model: Rc<VecModel<StreamItem>>,
@@ -2087,6 +2889,16 @@ struct Ctl {
     streams_loading: bool,
     streams_status: String,
     streams_dirty: bool,
+    // in-player sources menu (same idea as the official player's Sources panel)
+    play_target: Option<PlayTarget>,
+    active_source: Option<StreamChoice>,
+    sources_streams: Vec<StreamChoice>,
+    sources_filter: String,
+    sources_gen: u64,
+    sources_loading: bool,
+    sources_status: String,
+    sources_scroll_row: i32,
+    sources_scroll_tick: i32,
     // player
     play: Option<PlayInfo>,
     player_active: bool,
@@ -2103,6 +2915,8 @@ struct Ctl {
     player_subs: Vec<TrackDto>,
     external_sub_selected: Option<usize>,
     addon_subs: Vec<AddonSubDto>,
+    active_play_headers: Option<HashMap<String, String>>,
+    subs_gen: u64,
     player_menu: i32,
     sub_delay_ms: i64,
     // Signatures of the player menu models (see sync_bar_models)
@@ -2115,8 +2929,12 @@ struct Ctl {
     sync_loading: bool,
     sync_error: bool,
     sync_captured_ms: Option<i64>,
+    sync_applied_ms: Option<i64>,
+    sync_selected_cue: Option<usize>,
     sync_cues: Vec<crate::player_assets::SubtitleCueItem>,
     bar_visible: bool,
+    /// The bar was revealed by hovering the player while another app is active.
+    inactive_bar: bool,
     last_activity_seen: u64,
     last_cursor_pos: (i32, i32),
     last_bar_geom: (i32, i32, u32, u32),
@@ -2239,6 +3057,164 @@ fn cw_key(card: &CwCardDto) -> String {
         card.season.map(|v| v.to_string()).unwrap_or_default(),
         card.episode.map(|v| v.to_string()).unwrap_or_default()
     )
+}
+
+/// Artwork candidates for one Continue card, best first: the landscape
+/// episode still, then the backdrop, then the poster.
+fn cw_image_candidates(card: &CwCardDto) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in [&card.artwork, &card.background, &card.poster] {
+        if let Some(u) = url_opt(url)
+            && !out.contains(&u)
+        {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// Badge tones for Continue cards; the colors live on `ContinueCard` in
+/// `app.slint` and match the official Nuvio cards.
+const CW_BADGE_DARK: i32 = 0;
+const CW_BADGE_NEW_EPISODE: i32 = 1;
+const CW_BADGE_NEW_SEASON: i32 = 2;
+/// New episodes released within this window after the finished seed get the
+/// release alert badge (official 60 days).
+const CW_RELEASE_ALERT_WINDOW_MS: i64 = 60 * 24 * 3600 * 1000;
+
+const MONTHS_SHORT_DA: [&str; 12] = [
+    "jan.", "feb.", "mar.", "apr.", "maj", "jun.", "jul.", "aug.", "sep.", "okt.", "nov.",
+    "dec.",
+];
+const MONTHS_SHORT_EN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// "37 min tilbage" / "1 t 39 min tilbage" ("37m left" / "1h 39m left") for
+/// in-progress Continue cards. Whole hours keep the minutes ("1h 0m left" /
+/// "1 t 0 min tilbage") like the official strings.
+fn cw_time_left_label(minutes: i64, en: bool) -> String {
+    let minutes = minutes.max(1);
+    let hours = minutes / 60;
+    let mins = minutes % 60;
+    if hours == 0 {
+        if en {
+            format!("{minutes}m left")
+        } else {
+            format!("{minutes} min tilbage")
+        }
+    } else if en {
+        format!("{hours}h {mins}m left")
+    } else {
+        format!("{hours} t {mins} min tilbage")
+    }
+}
+
+/// UTC calendar day of a release timestamp. Catalog air dates are date-only
+/// values stored as midnight UTC, so converting through the local time zone
+/// would move them to the previous day west of UTC.
+fn utc_day_of(ms: i64) -> i64 {
+    ms.div_euclid(86_400_000)
+}
+
+/// Short air date: "21. jan. 2027" / "21 Jan 2027", without the year when it
+/// matches today's year (official Nuvio `formatShortReleaseDate`).
+fn format_short_date(en: bool, day: i64, today: i64) -> String {
+    let (y, m, d) = civil_from_days(day);
+    let (ty, _, _) = civil_from_days(today);
+    let mi = (m - 1).clamp(0, 11) as usize;
+    if en {
+        if y == ty {
+            format!("{d} {}", MONTHS_SHORT_EN[mi])
+        } else {
+            format!("{d} {} {y}", MONTHS_SHORT_EN[mi])
+        }
+    } else if y == ty {
+        format!("{d}. {}", MONTHS_SHORT_DA[mi])
+    } else {
+        format!("{d}. {} {y}", MONTHS_SHORT_DA[mi])
+    }
+}
+
+/// "Udsendes 21. jan. 2027" ("Airs 21 Jan 2027") style label for an upcoming
+/// episode; None when the air date is already past.
+fn cw_airs_label(en: bool, release_day: i64, today: i64) -> Option<String> {
+    let days = release_day - today;
+    let text = match days {
+        ..0 => return None,
+        0 => pick(en, "Airs today", "Udsendes i dag").to_string(),
+        1 => pick(en, "Airs tomorrow", "Udsendes i morgen").to_string(),
+        2..=7 => {
+            if en {
+                format!("Airs in {days} days")
+            } else {
+                format!("Udsendes om {days} dage")
+            }
+        }
+        _ => {
+            let date = format_short_date(en, release_day, today);
+            if en {
+                format!("Airs {date}")
+            } else {
+                format!("Udsendes {date}")
+            }
+        }
+    };
+    Some(text)
+}
+
+/// Top-right badge for a Continue card: text and tone. Progress cards show
+/// the time left (no badge when the duration is unknown, never a watched
+/// percentage), Next Up cards show "Nyt afsnit"/"Ny sæson" for a release
+/// alert, "Udsendes ..." for an upcoming air date or "Næste"/"Next Up", and
+/// finished cards show "Set"/"Watched". `release_day` is the next episode's
+/// UTC calendar day (see `utc_day_of`).
+fn cw_badge(
+    card: &CwCardDto,
+    en: bool,
+    now_ms: i64,
+    today: i64,
+    release_day: Option<i64>,
+) -> (String, i32) {
+    let t = |english: &'static str, danish: &'static str| pick(en, english, danish).to_string();
+    match card.kind.as_str() {
+        "next" => {
+            // Computed at display time (official 60-day window), so a cached
+            // card shows "Nyt afsnit" as soon as the episode airs.
+            let release_alert = card.released_ms.is_some_and(|rel| {
+                rel <= now_ms
+                    && rel > card.seed_at
+                    && now_ms.saturating_sub(rel) < CW_RELEASE_ALERT_WINDOW_MS
+            });
+            if release_alert {
+                let new_season = card
+                    .seed_season
+                    .is_some_and(|seed_season| card.season != Some(seed_season));
+                if new_season {
+                    (t("New Season", "Ny sæson"), CW_BADGE_NEW_SEASON)
+                } else {
+                    (t("New Episode", "Nyt afsnit"), CW_BADGE_NEW_EPISODE)
+                }
+            } else if let Some(ms) = card.released_ms
+                && ms > now_ms
+                && let Some(label) = release_day.and_then(|day| cw_airs_label(en, day, today))
+            {
+                (label, CW_BADGE_DARK)
+            } else {
+                (t("Next Up", "Næste"), CW_BADGE_DARK)
+            }
+        }
+        "done" => (t("Watched", "Set"), CW_BADGE_DARK),
+        _ => {
+            // Progress cards only show the time left. When the duration is
+            // unknown there is no time to show, so the badge stays empty
+            // instead of falling back to a watched percentage.
+            match card.remaining_minutes.filter(|m| *m > 0) {
+                Some(minutes) => (cw_time_left_label(minutes, en), CW_BADGE_DARK),
+                None => (String::new(), CW_BADGE_DARK),
+            }
+        }
+    }
 }
 
 impl Ctl {
@@ -2463,6 +3439,16 @@ impl Ctl {
                 if self.next_thumb_url.as_deref() == Some(url) {
                     self.banner.set_thumb(image.clone());
                 }
+                // detail cast photos
+                for (i, (u, item)) in self.detail_cast_entries.iter_mut().enumerate() {
+                    if u.as_deref() == Some(url) && !item.has_image {
+                        item.image = image.clone();
+                        item.has_image = true;
+                        self.detail_cast_model.set_row_data(i, item.clone());
+                    }
+                }
+                // detail "More Like This" / collection posters
+                self.detail_grid.apply_image(url, &image);
                 // episode thumbnails
                 for (i, ep) in self.detail_episodes.iter().enumerate() {
                     if ep.thumb.as_deref() == Some(url)
@@ -2495,6 +3481,45 @@ impl Ctl {
                 if let Some(entry) = self.images.get_mut(url) {
                     entry.state = 3;
                 }
+                self.retry_cw_image(url);
+            }
+        }
+    }
+
+    /// A Continue image URL failed to load (for example an episode still from
+    /// Cinemeta that 404s for an unreleased/TBA episode). Switch the affected
+    /// tiles to the next candidate (backdrop, then poster) so the card never
+    /// stays blank while the show has artwork.
+    fn retry_cw_image(&mut self, failed_url: &str) {
+        let mut updates: Vec<(usize, String)> = Vec::new();
+        for (pos, order) in self.cw_cards.keys().copied().enumerate() {
+            if self.cw_urls.get(pos).and_then(|u| u.as_deref()) != Some(failed_url) {
+                continue;
+            }
+            let Some(card) = self.cw_cards.get(&order) else {
+                continue;
+            };
+            let next = cw_image_candidates(card).into_iter().find(|u| {
+                u != failed_url && self.images.get(u).is_none_or(|entry| entry.state != 3)
+            });
+            if let Some(next) = next {
+                updates.push((pos, next));
+            }
+        }
+        for (pos, next) in updates {
+            let image = self.image_for(Some(next.as_str()), 500);
+            let Some(item) = self.cw_items.get_mut(pos) else {
+                continue;
+            };
+            item.image = image;
+            self.cw_model.set_row_data(pos, item.clone());
+            if pos < crate::HOME_CONTINUE_LIMIT && pos < self.home_cw_items.len() {
+                self.home_cw_items[pos] = item.clone();
+                self.home_cw_model.set_row_data(pos, item.clone());
+            }
+            self.cw_urls[pos] = Some(next.clone());
+            if pos < self.home_cw_urls.len() {
+                self.home_cw_urls[pos] = Some(next);
             }
         }
     }
@@ -2540,15 +3565,47 @@ impl Ctl {
         }
     }
 
+    /// Poster columns in the Home catalog grid, from SectionView's
+    /// `cols-changed` callback or an estimate from the window size until the
+    /// first report arrives.
+    fn home_cols_now(&self) -> usize {
+        if self.home_cols > 0 {
+            return self.home_cols;
+        }
+        let s = self.app.window().size();
+        let scale = self.app.window().scale_factor().max(0.5);
+        home_cols_for_window(s.width as f32 / scale)
+    }
+
+    /// `SectionView.cols` changed (for example after a resize). Only stores
+    /// the value; `tick` applies it and rebuilds Home, so no model changes
+    /// happen inside Slint's own layout pass.
+    fn on_home_cols_changed(&mut self, cols: i32) {
+        // A new SectionView can report 0 before its first layout pass.
+        if cols < 1 {
+            return;
+        }
+        let cols = cols as usize;
+        if cols != self.home_cols {
+            self.home_cols_pending = Some(cols);
+        } else {
+            self.home_cols_pending = None;
+        }
+    }
+
     fn rebuild_home(&mut self) {
         let mut sections: Vec<SectionDto> = self.home_sections.values().cloned().collect();
         sections.sort_by_key(|s| s.order);
+        let cols = self.home_cols_now();
         let mut list = Vec::new();
         for sec in &sections {
             self.insert_previews(sec);
+            // Fill the last grid row with extra titles from the same catalog,
+            // so no empty slots appear at the right on wide windows.
+            let shown = home_section_show_count(sec.items.len(), cols);
             let mut items = Vec::new();
             let mut urls = Vec::new();
-            for item in &sec.items {
+            for item in sec.items.iter().take(shown) {
                 let mt = if item.media_type.is_empty() {
                     sec.media_type.clone()
                 } else {
@@ -2577,6 +3634,7 @@ impl Ctl {
                     progress: 0.0,
                     badge: shared(&badge),
                     watched,
+                    in_library: self.library_ids.contains(&item.id),
                 });
                 urls.push(poster);
             }
@@ -2586,42 +3644,71 @@ impl Ctl {
         self.refresh_home_order();
     }
 
+    /// Builds one Slint Continue card row from the card data and returns it
+    /// with the chosen artwork URL.
+    fn cw_row(&mut self, card: &CwCardDto) -> (ContinueItem, Option<String>) {
+        let key = cw_key(card);
+        // Landscape artwork first: episode thumb and backdrop are 16:9,
+        // the poster is only a last resort for the landscape card. A URL that
+        // already failed (for example an episode still that 404s) is skipped
+        // so the next candidate shows instead of an empty tile.
+        let img_url = cw_image_candidates(card)
+            .into_iter()
+            .find(|u| self.images.get(u).is_none_or(|entry| entry.state != 3));
+        let image = self.image_for(img_url.as_deref(), 500);
+        let code = match (card.season, card.episode) {
+            (Some(s), Some(e)) => format!("S{s}E{e}"),
+            _ => String::new(),
+        };
+        let episode = card.episode_title.as_deref().map(str::trim).unwrap_or("");
+        // An empty title marks a progress card whose metadata is still
+        // loading; the tile fills in place when the update arrives.
+        let title_raw = card.title.trim();
+        let loading_title;
+        let title = if title_raw.is_empty() {
+            loading_title = self.t("Indlæser…", "Loading…");
+            loading_title.as_str()
+        } else {
+            title_raw
+        };
+        let progress = match card.kind.as_str() {
+            "next" | "done" => 0.0,
+            _ => card.progress_percent as f32 / 100.0,
+        };
+        let (badge, badge_tone) = cw_badge(
+            card,
+            self.lang_en,
+            unix_ms(),
+            calendar_today(),
+            card.released_ms.map(utc_day_of),
+        );
+        (
+            ContinueItem {
+                key: shared(&key),
+                kind: shared(&card.kind),
+                code: shared(&code),
+                title: shared(title),
+                episode: shared(episode),
+                image,
+                progress,
+                badge: shared(&badge),
+                badge_tone,
+            },
+            img_url,
+        )
+    }
+
     fn rebuild_cw(&mut self) {
+        let orders: Vec<usize> = self.cw_cards.keys().copied().collect();
         let cards: Vec<CwCardDto> = self.cw_cards.values().cloned().collect();
         let mut items = Vec::new();
         let mut urls = Vec::new();
         self.cw_by_key.clear();
         for (idx, card) in cards.iter().enumerate() {
             let key = cw_key(card);
-            self.cw_by_key.insert(key.clone(), *self.cw_cards.keys().nth(idx).unwrap_or(&idx));
-            // Landscape artwork first: episode thumb and backdrop are 16:9,
-            // the poster is only a last resort for the landscape card.
-            let img_url = url_opt(&card.artwork)
-                .or_else(|| url_opt(&card.background))
-                .or_else(|| url_opt(&card.poster));
-            let image = self.image_for(img_url.as_deref(), 500);
-            let code = match (card.season, card.episode) {
-                (Some(s), Some(e)) => format!("S{s}E{e}"),
-                _ => String::new(),
-            };
-            let episode = card.episode_title.as_deref().map(str::trim).unwrap_or("");
-            let (progress, badge) = match card.kind.as_str() {
-                "next" => (0.0, self.t("Næste", "Next")),
-                "done" => (0.0, self.t("Set", "Watched")),
-                _ => (
-                    card.progress_percent as f32 / 100.0,
-                    format!("{}%", card.progress_percent),
-                ),
-            };
-            items.push(ContinueItem {
-                key: shared(&key),
-                code: shared(&code),
-                title: shared(&card.title),
-                episode: shared(episode),
-                image,
-                progress,
-                badge: shared(&badge),
-            });
+            self.cw_by_key.insert(key, *orders.get(idx).unwrap_or(&idx));
+            let (item, img_url) = self.cw_row(card);
+            items.push(item);
             urls.push(img_url);
         }
         let home_count = items.len().min(crate::HOME_CONTINUE_LIMIT);
@@ -2636,14 +3723,63 @@ impl Ctl {
         self.update_continue_flags();
     }
 
+    /// Replaces the content of one Continue slot in place (`set_row_data` on
+    /// the existing row), so a late metadata update never reflows the grid.
+    fn patch_cw_row(&mut self, order: usize, card: &CwCardDto) {
+        let Some(pos) = self.cw_cards.keys().position(|k| *k == order) else {
+            return;
+        };
+        if pos >= self.cw_items.len() || pos >= self.cw_urls.len() {
+            return;
+        }
+        let old_url = self.cw_urls[pos].clone();
+        let old_image = self.cw_items.get(pos).map(|item| item.image.clone());
+        let (mut item, new_url) = self.cw_row(card);
+        // Keep the previous artwork while a new URL loads, so the tile does
+        // not blink to an empty background. `on_image` patches the row as
+        // soon as the new image is ready.
+        if let (Some(old), Some(new)) = (old_url.as_deref(), new_url.as_deref())
+            && old != new
+            && !self.images.get(new).is_some_and(|entry| entry.state == 2)
+            && let Some(old_image) = old_image
+        {
+            item.image = old_image;
+        }
+        self.cw_items[pos] = item.clone();
+        self.cw_urls[pos] = new_url.clone();
+        self.cw_model.set_row_data(pos, item.clone());
+        if pos < crate::HOME_CONTINUE_LIMIT && pos < self.home_cw_items.len() {
+            self.home_cw_items[pos] = item.clone();
+            if pos < self.home_cw_urls.len() {
+                self.home_cw_urls[pos] = new_url;
+            }
+            self.home_cw_model.set_row_data(pos, item);
+        }
+    }
+
+    /// Pulls fresh Nuvio progress (and newer official-app progress) without
+    /// rebuilding Continue Watching. Called when the detail page or the
+    /// streams page opens, so a position saved by another player is used
+    /// before playback starts.
+    fn refresh_progress_silently(&mut self) {
+        let state = crate::bridge::app_state();
+        self.rt.spawn(async move {
+            crate::sync_progress_for_playback(state).await;
+        });
+    }
+
     fn refresh_cw(&mut self) {
-        // Each refresh gets its own generation. The old cards stay visible until
-        // the first item of this generation arrives; items from older refreshes
-        // that are still in flight are ignored, so they can never wipe or mix
-        // into the fresh list.
+        // Each refresh gets its own generation. The backend sends the list
+        // layout as one snapshot (staged here and swapped in on
+        // `home:continue-watching-done`) built from local data and cached
+        // metadata, so slow `/meta` lookups never hold the list back. Items
+        // from older refreshes are ignored.
         self.cw_gen = self.cw_gen.wrapping_add(1);
         self.cw_pending = true;
+        self.cw_seeds_pending = false;
+        self.cw_stage.clear();
         self.update_continue_flags();
+        self.update_home_flags();
         let run_id = self.cw_gen;
         let app = crate::bridge::app_handle();
         let state = crate::bridge::app_state();
@@ -2656,6 +3792,8 @@ impl Ctl {
     fn clear_cw(&mut self) {
         self.cw_gen = self.cw_gen.wrapping_add(1);
         self.cw_pending = false;
+        self.cw_seeds_pending = false;
+        self.cw_stage.clear();
         self.cw_cards.clear();
         self.rebuild_cw();
     }
@@ -2664,12 +3802,16 @@ impl Ctl {
     /// visible during a refresh, so the spinner only shows when there are none.
     fn update_continue_flags(&mut self) {
         let empty = self.cw_cards.is_empty();
-        self.app.set_continue_loading(self.cw_pending && empty);
-        self.app.set_continue_empty(!self.cw_pending && empty);
+        let waiting = self.cw_pending || self.cw_seeds_pending;
+        self.app.set_continue_loading(waiting && empty);
+        self.app.set_continue_empty(!waiting && empty);
     }
 
     fn update_home_flags(&mut self) {
-        let cw_shown = self.home_continue_visible && !self.cw_cards.is_empty();
+        // A staged Continue refresh or pending seed lookup counts as content
+        // while it runs, so Home does not flash its empty state early.
+        let cw_shown = self.home_continue_visible
+            && (!self.cw_cards.is_empty() || self.cw_pending || self.cw_seeds_pending);
         let empty = self.home_loaded
             && !self.home_loading
             && self.home_sections.is_empty()
@@ -2771,18 +3913,11 @@ impl Ctl {
     }
 
     fn on_cw_item(&mut self, payload: Value) {
-        if let Ok(item) = serde_json::from_value::<CwItemDto>(payload) {
-            if item.run_id != self.cw_gen {
-                return;
-            }
-            if self.cw_pending {
-                // First card of this refresh replaces the old list.
-                self.cw_cards.clear();
-                self.cw_pending = false;
-            }
-            self.cw_cards.insert(item.order, item.card);
-            self.rebuild_cw();
-            self.update_home_flags();
+        if let Ok(item) = serde_json::from_value::<CwItemDto>(payload)
+            && self.cw_pending
+            && item.run_id == self.cw_gen
+        {
+            self.cw_stage.insert(item.order, item.card);
         }
     }
 
@@ -2793,14 +3928,109 @@ impl Ctl {
         if done.run_id != self.cw_gen || !self.cw_pending {
             return;
         }
-        // The refresh finished without a single card (no unfinished entries).
+        // Swap the complete list in one step (empty when the refresh found no
+        // cards). Rebuilding after every arriving card would make the grid
+        // reflow and the artwork jump while the list loads. An unchanged list
+        // skips the rebuild entirely, so pressing Fortsæt again never redraws
+        // the cards.
         self.cw_pending = false;
-        self.cw_cards.clear();
-        self.rebuild_cw();
+        self.cw_seeds_pending = done.seeds_pending;
+        let next = std::mem::take(&mut self.cw_stage);
+        let changed = next != self.cw_cards;
+        self.cw_cards = next;
+        if changed {
+            self.rebuild_cw();
+        } else {
+            self.update_continue_flags();
+        }
         self.update_home_flags();
         if self.page == PAGE_CALENDAR {
             self.refresh_calendar(false);
         }
+    }
+
+    /// Background `/meta` result for one Continue card: patch the existing
+    /// slot in place (the card key is the same; no reflow).
+    fn on_cw_update(&mut self, payload: Value) {
+        let Ok(upd) = serde_json::from_value::<CwUpdateDto>(payload) else {
+            return;
+        };
+        if upd.run_id != self.cw_gen || self.cw_pending {
+            return;
+        }
+        let key = cw_key(&upd.card);
+        let Some(&order) = self.cw_by_key.get(&key) else {
+            return;
+        };
+        let Some(old) = self.cw_cards.get(&order) else {
+            return;
+        };
+        if old == &upd.card {
+            return;
+        }
+        self.cw_cards.insert(order, upd.card.clone());
+        self.patch_cw_row(order, &upd.card);
+    }
+
+    /// Full Continue list after background seed resolution changed it. The
+    /// same slots in the same order are patched row by row; only a real
+    /// membership or order change rebuilds the grid.
+    fn on_cw_plan(&mut self, payload: Value) {
+        let Ok(plan) = serde_json::from_value::<CwPlanDto>(payload) else {
+            return;
+        };
+        if plan.run_id != self.cw_gen || self.cw_pending {
+            return;
+        }
+        self.cw_seeds_pending = false;
+        let mut next = BTreeMap::new();
+        for item in plan.items {
+            next.insert(item.order, item.card);
+        }
+        if next == self.cw_cards {
+            self.update_continue_flags();
+            self.update_home_flags();
+            return;
+        }
+        let same_slots = self.cw_cards.len() == next.len()
+            && self.cw_cards.keys().eq(next.keys())
+            && self
+                .cw_cards
+                .values()
+                .zip(next.values())
+                .all(|(a, b)| cw_key(a) == cw_key(b));
+        if same_slots {
+            let changed: Vec<(usize, CwCardDto)> = next
+                .iter()
+                .filter(|(order, card)| self.cw_cards.get(order).is_none_or(|old| old != *card))
+                .map(|(order, card)| (*order, card.clone()))
+                .collect();
+            self.cw_cards = next;
+            for (order, card) in changed {
+                self.patch_cw_row(order, &card);
+            }
+        } else {
+            self.cw_cards = next;
+            self.rebuild_cw();
+        }
+        self.update_continue_flags();
+        self.update_home_flags();
+        if self.page == PAGE_CALENDAR {
+            self.refresh_calendar(false);
+        }
+    }
+
+    /// All background seed lookups for the current snapshot are done.
+    fn on_cw_settled(&mut self, payload: Value) {
+        let Ok(settled) = serde_json::from_value::<CwSettledDto>(payload) else {
+            return;
+        };
+        if settled.run_id != self.cw_gen || self.cw_pending || !self.cw_seeds_pending {
+            return;
+        }
+        self.cw_seeds_pending = false;
+        self.update_continue_flags();
+        self.update_home_flags();
     }
 
     fn on_home_done(&mut self) {
@@ -3500,6 +4730,12 @@ impl Ctl {
         self.library_items.clear();
         self.library_ids.clear();
         self.library_grid.clear();
+        self.library_query.clear();
+        self.library_sort = "added".to_string();
+        self.app.set_library_query(shared(""));
+        self.app.set_library_sort(shared("added"));
+        self.app.set_library_searching(false);
+        self.app.set_library_summary(shared(""));
         self.watched.clear();
         self.progress.clear();
         self.previews.clear();
@@ -3778,7 +5014,7 @@ impl Ctl {
             self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
             self.refresh_detail_flags();
             if self.detail.is_some() {
-                self.apply_detail_season();
+                self.refresh_detail_episode_watched();
             }
             if changed {
                 self.refresh_watched_cards();
@@ -3787,6 +5023,27 @@ impl Ctl {
             // when the keys or their timestamps changed.
             if changed || times_changed {
                 self.refresh_cw();
+            }
+        }
+    }
+
+    /// Updates the watched check on the open season's episode rows in place,
+    /// so the episode list keeps its scroll position.
+    fn refresh_detail_episode_watched(&mut self) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        for (i, ep) in self.detail_episodes.iter().enumerate() {
+            let watched = self.watched.contains(&crate::watched_key(
+                &d.content_id,
+                Some(ep.season),
+                Some(ep.episode),
+            ));
+            if let Some(item) = self.episodes_items.get_mut(i)
+                && item.watched != watched
+            {
+                item.watched = watched;
+                self.episodes_model.set_row_data(i, item.clone());
             }
         }
     }
@@ -3801,6 +5058,15 @@ impl Ctl {
         self.home_grid.set_watched(&self.watched);
         self.library_grid.set_watched(&self.watched);
         self.search_grid.set_watched(&self.watched);
+    }
+
+    /// Updates the library flag on the card grids in place, so the context
+    /// menus stay right after a title is added or removed.
+    fn refresh_library_cards(&mut self) {
+        self.home_grid.set_in_library(&self.library_ids);
+        self.search_grid.set_in_library(&self.library_ids);
+        self.library_grid.set_in_library(&self.library_ids);
+        self.detail_grid.set_in_library(&self.library_ids);
     }
 
     // ----- search -----
@@ -3924,6 +5190,17 @@ impl Ctl {
         self.stop_history_backfill();
         self.save_search_history(&[]);
         self.reload_search_history();
+    }
+
+    fn on_search_history_removed(&mut self, q: &str) {
+        let q = q.trim();
+        let mut list = self.load_search_history();
+        let before = list.len();
+        list.retain(|e| !e.query.eq_ignore_ascii_case(q));
+        if list.len() != before {
+            self.save_search_history(&list);
+            self.reload_search_history();
+        }
     }
 
     /// Looks up a poster for stored searches that have none yet (entries saved
@@ -4083,6 +5360,7 @@ impl Ctl {
                 progress: 0.0,
                 badge: shared(&badge),
                 watched,
+                in_library: self.library_ids.contains(&item.id),
             });
             urls.push(poster);
         }
@@ -4211,6 +5489,7 @@ impl Ctl {
             }
         }
         self.rebuild_library();
+        self.refresh_library_cards();
     }
 
     fn load_library(&mut self) {
@@ -4244,6 +5523,7 @@ impl Ctl {
                     }
                 }
                 self.rebuild_library();
+                self.refresh_library_cards();
                 self.refresh_detail_flags();
                 // New library series may change the Kalender targets.
                 if self.calendar_include_library {
@@ -4261,12 +5541,30 @@ impl Ctl {
         }
     }
 
+    fn on_library_query_changed(&mut self, q: &str) {
+        self.library_query = q.to_string();
+        self.app.set_library_searching(!q.trim().is_empty());
+        if !self.library_status.is_empty() {
+            self.library_status.clear();
+            self.app.set_library_status(shared(""));
+        }
+        self.rebuild_library();
+    }
+
+    fn pick_library_sort(&mut self, key: &str) {
+        let sort = normalize_library_sort(key);
+        self.library_sort = sort.to_string();
+        self.app.set_library_sort(shared(sort));
+        self.rebuild_library();
+    }
+
     fn rebuild_library(&mut self) {
         let items = self.library_items.clone();
-        let mut movies = Vec::new();
-        let mut movie_urls = Vec::new();
-        let mut series = Vec::new();
-        let mut series_urls = Vec::new();
+        let query = self.library_query.trim().to_lowercase();
+        let sort_key = normalize_library_sort(&self.library_sort);
+        type LibEntry = (String, CardItem, Option<String>, Option<i32>, Option<f64>);
+        let mut movies: Vec<LibEntry> = Vec::new();
+        let mut series: Vec<LibEntry> = Vec::new();
         for item in &items {
             let id = item
                 .get("content_id")
@@ -4290,6 +5588,24 @@ impl Ctl {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&id)
                 .to_string();
+            let title_lower = title.to_lowercase();
+            if !library_matches_query(&title_lower, &query) {
+                continue;
+            }
+            let year = item
+                .get("release_info")
+                .or_else(|| item.get("releaseInfo"))
+                .or_else(|| item.get("year"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|y| y as i32)
+                        .or_else(|| v.as_str().and_then(parse_year))
+                });
+            let rating = parse_rating(
+                item.get("imdb_rating")
+                    .or_else(|| item.get("imdbRating"))
+                    .or_else(|| item.get("rating")),
+            );
             let poster = item
                 .get("poster")
                 .or_else(|| item.get("poster_url"))
@@ -4307,26 +5623,63 @@ impl Ctl {
                     id
                 )),
                 title: shared(&title),
-                caption: SharedString::default(),
+                caption: shared(&library_card_caption(rating, year)),
                 image,
                 progress: 0.0,
                 badge: SharedString::default(),
                 watched,
+                in_library: true,
             };
+            let entry = (danish_sort_key(&title_lower), card, poster, year, rating);
             if is_series {
-                series.push(card);
-                series_urls.push(poster);
+                series.push(entry);
             } else {
-                movies.push(card);
-                movie_urls.push(poster);
+                movies.push(entry);
             }
         }
+        let sort_entries = |entries: &mut Vec<LibEntry>| match sort_key {
+            "title" => entries.sort_by(|a, b| a.0.cmp(&b.0)),
+            "year" => entries.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0))),
+            "rating" => entries.sort_by(|a, b| {
+                b.4.partial_cmp(&a.4)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            }),
+            _ => {}
+        };
+        sort_entries(&mut movies);
+        sort_entries(&mut series);
+        let total = items.len();
+        let shown = movies.len() + series.len();
+        let summary = if total == 0 {
+            String::new()
+        } else if query.is_empty() {
+            let noun = if total == 1 {
+                self.t("titel", "title")
+            } else {
+                self.t("titler", "titles")
+            };
+            format!("{total} {noun}")
+        } else {
+            format!(
+                "{} {} {} {total}",
+                self.t("Viser", "Showing"),
+                shown,
+                self.t("af", "of")
+            )
+        };
+        self.app.set_library_summary(shared(&summary));
         let mut list = Vec::new();
-        if !movies.is_empty() {
-            list.push((self.t("Film", "Movies"), String::new(), movies, movie_urls));
-        }
-        if !series.is_empty() {
-            list.push((self.t("Serier", "Series"), String::new(), series, series_urls));
+        for (label_da, label_en, mut entries) in [
+            ("Film", "Movies", movies),
+            ("Serier", "Series", series),
+        ] {
+            if entries.is_empty() {
+                continue;
+            }
+            let urls = entries.iter().map(|(_, _, u, _, _)| u.clone()).collect();
+            let cards = entries.drain(..).map(|(_, c, _, _, _)| c).collect();
+            list.push((self.t(label_da, label_en), String::new(), cards, urls));
         }
         self.library_grid.set_sections(list);
     }
@@ -4350,6 +5703,13 @@ impl Ctl {
         let mut best: Option<(i64, f64)> = None;
         for season in &d.seasons {
             for ep in &season.episodes {
+                if self.watched.contains(&crate::watched_key(
+                    &d.content_id,
+                    Some(ep.season),
+                    Some(ep.episode),
+                )) {
+                    continue;
+                }
                 let key = progress_key_for(&d.content_id, Some(ep.season), Some(ep.episode));
                 if let Some(entry) = self.progress.get(&key)
                     && entry.position > 5000
@@ -4366,6 +5726,51 @@ impl Ctl {
             }
         }
         best.map(|(_, secs)| secs)
+    }
+
+    /// Where playback continues on the detail page: the episode (if series)
+    /// and the seconds left of the saved entry.
+    fn detail_resume_target(&self, d: &DetailData) -> Option<(Option<(i32, i32)>, f64)> {
+        if d.is_series {
+            let mut best: Option<(i64, i32, i32, f64)> = None;
+            for season in &d.seasons {
+                for ep in &season.episodes {
+                    if self.watched.contains(&crate::watched_key(
+                        &d.content_id,
+                        Some(ep.season),
+                        Some(ep.episode),
+                    )) {
+                        continue;
+                    }
+                    let key = progress_key_for(&d.content_id, Some(ep.season), Some(ep.episode));
+                    if let Some(entry) = self.progress.get(&key)
+                        && entry.position > 5000
+                        && entry.duration > 0
+                    {
+                        let ratio = entry.position as f64 / entry.duration as f64;
+                        if ratio < crate::CONTINUE_COMPLETE_FRACTION
+                            && best.map(|(t, ..)| entry.last_watched > t).unwrap_or(true)
+                        {
+                            let remaining = (entry.duration - entry.position).max(0) as f64 / 1000.0;
+                            best = Some((entry.last_watched, ep.season, ep.episode, remaining));
+                        }
+                    }
+                }
+            }
+            best.map(|(_, s, e, rem)| (Some((s, e)), rem))
+        } else {
+            let key = progress_key_for(&d.content_id, None, None);
+            let entry = self.progress.get(&key)?;
+            if entry.position <= 5000 || entry.duration <= 0 {
+                return None;
+            }
+            let ratio = entry.position as f64 / entry.duration as f64;
+            if ratio >= crate::CONTINUE_COMPLETE_FRACTION {
+                return None;
+            }
+            let remaining = (entry.duration - entry.position).max(0) as f64 / 1000.0;
+            Some((None, remaining))
+        }
     }
 
     fn refresh_detail_flags(&mut self) {
@@ -4402,6 +5807,17 @@ impl Ctl {
         }));
         self.app.set_detail_in_library(in_lib);
         self.app.set_detail_is_watched(is_watched);
+        let progress_text = self
+            .detail_resume_target(&d)
+            .map(|(ep, remaining_secs)| {
+                let left = cw_time_left_label((remaining_secs / 60.0).ceil() as i64, self.lang_en);
+                match ep {
+                    Some((s, e)) => format!("{} S{s}E{e} · {left}", self.t("Fortsæt", "Resume")),
+                    None => format!("{} · {left}", self.t("Fortsæt", "Resume")),
+                }
+            })
+            .unwrap_or_default();
+        self.app.set_detail_progress_text(shared(&progress_text));
     }
 
     fn open_detail(&mut self, media_type: &str, id: &str) {
@@ -4412,6 +5828,7 @@ impl Ctl {
         };
         let id = id.to_string();
         self.detail = None;
+        self.detail_meta = None;
         self.detail_req = Some((media_type.clone(), id.clone()));
         self.detail_busy = true;
         self.detail_status.clear();
@@ -4422,6 +5839,7 @@ impl Ctl {
         self.app.set_detail_busy(true);
         self.app.set_detail_status(shared(""));
         self.app.set_detail_episodes_loading(false);
+        self.clear_detail_extras();
         self.app.set_detail_seasons(model_rc(Vec::<SharedString>::new()));
         self.app.set_detail_season_index(0);
         self.detail_season = 0;
@@ -4468,6 +5886,7 @@ impl Ctl {
         self.nav_push(PAGE_DETAIL);
         self.page = PAGE_DETAIL;
         self.app.set_page(PAGE_DETAIL);
+        self.refresh_progress_silently();
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
         let (mt, idv) = (media_type.clone(), id.clone());
@@ -4587,8 +6006,337 @@ impl Ctl {
         self.detail_season = 0;
         self.app.set_detail_season_index(0);
         self.detail = Some(data);
+        self.detail_meta = Some(meta.clone());
         self.apply_detail_season();
         self.refresh_detail_flags();
+        self.apply_detail_extras(id, meta, is_series);
+    }
+
+    /// Resets the extra detail sections (facts, ratings, cast, trailers,
+    /// similar titles) when another title is opened.
+    fn clear_detail_extras(&mut self) {
+        self.detail_cast_entries.clear();
+        self.detail_cast_model.set_vec(Vec::new());
+        self.detail_grid.clear();
+        let empty = shared("");
+        self.app.set_detail_facts(empty.clone());
+        self.app.set_detail_crew(empty);
+        self.app.set_detail_progress_text(shared(""));
+        self.app.set_detail_ratings(model_rc(Vec::<RatingItem>::new()));
+        self.app.set_detail_cast(ModelRc::from(self.detail_cast_model.clone()));
+        self.detail_meta = None;
+        self.app.set_detail_trailers(model_rc(Vec::<TrailerItem>::new()));
+        self.app.set_detail_extra_sections(self.detail_grid.model());
+    }
+
+    /// Fills the detail page from the TMDB/MDBList enrichment that
+    /// `fetch_meta_details` already adds to the metadata.
+    fn apply_detail_extras(&mut self, id: &str, meta: &Value, is_series: bool) {
+        self.app.set_detail_facts(shared(&detail_facts_line(
+            meta,
+            is_series,
+            self.lang_en,
+        )));
+        self.app.set_detail_crew(shared(&detail_crew_line(
+            meta,
+            is_series,
+            self.lang_en,
+        )));
+
+        let mut ratings: Vec<RatingItem> = Vec::new();
+        let mut has_tmdb_pill = false;
+        for row in meta
+            .get("externalRatings")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let src = row.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(value) = row.get("value").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let maximum = row
+                .get("maximum")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(10.0);
+            if let Some((label, shown)) = detail_rating_pill(src, value, maximum, self.lang_en) {
+                if src.trim().eq_ignore_ascii_case("tmdb") {
+                    has_tmdb_pill = true;
+                }
+                ratings.push(RatingItem {
+                    label: shared(&label),
+                    value: shared(&shown),
+                });
+            }
+        }
+        // TMDB's own score is not in MDBList's list; add it from the TMDB
+        // details response when MDBList did not already supply a TMDB pill.
+        if !has_tmdb_pill
+            && let Some(value) = meta.get("tmdbRating").and_then(|v| v.as_f64())
+            && let Some((label, shown)) = detail_rating_pill("tmdb", value, 10.0, self.lang_en)
+        {
+            ratings.push(RatingItem {
+                label: shared(&label),
+                value: shared(&shown),
+            });
+        }
+        self.app.set_detail_ratings(model_rc(ratings));
+
+        let mut entries: Vec<(Option<String>, PersonItem)> = Vec::new();
+        for p in meta
+            .get("castMembers")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let raw_role = p
+                .get("character")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let role = match raw_role {
+                "Criador" => self.t("Skaber", "Creator"),
+                "Diretor" => self.t("Instruktør", "Director"),
+                "Roteirista" => self.t("Forfatter", "Writer"),
+                other => other.to_string(),
+            };
+            let photo = p
+                .get("photo")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(str::to_string);
+            let image = self.image_for(photo.as_deref(), 160);
+            let has_image = photo
+                .as_deref()
+                .is_some_and(|u| self.images.get(u).is_some_and(|e| e.state == 2));
+            let initial = name
+                .chars()
+                .next()
+                .and_then(|c| c.to_uppercase().next())
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            let item = PersonItem {
+                name: shared(name),
+                role: shared(&role),
+                initial: shared(&initial),
+                image,
+                has_image,
+            };
+            entries.push((photo, item));
+            if entries.len() >= 12 {
+                break;
+            }
+        }
+        if entries.is_empty() {
+            // Cinemeta gives a plain list of cast names; show them without roles.
+            for name in json_names(meta.get("cast")).into_iter().take(12) {
+                let initial = name
+                    .chars()
+                    .next()
+                    .and_then(|c| c.to_uppercase().next())
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                entries.push((
+                    None,
+                    PersonItem {
+                        name: shared(&name),
+                        role: SharedString::default(),
+                        initial: shared(&initial),
+                        image: Image::default(),
+                        has_image: false,
+                    },
+                ));
+            }
+        }
+        self.detail_cast_entries = entries;
+        let items: Vec<PersonItem> = self
+            .detail_cast_entries
+            .iter()
+            .map(|(_, item)| item.clone())
+            .collect();
+        self.detail_cast_model.set_vec(items);
+        self.app
+            .set_detail_cast(ModelRc::from(self.detail_cast_model.clone()));
+
+        let mut trailers: Vec<TrailerItem> = Vec::new();
+        for tr in meta
+            .get("trailers")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let key = tr
+                .get("key")
+                .or_else(|| tr.get("source"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                continue;
+            }
+            let kind = tr.get("type").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw_name = tr.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let kind_label = if kind.eq_ignore_ascii_case("teaser") {
+                self.t("Teaser", "Teaser")
+            } else {
+                self.t("Trailer", "Trailer")
+            };
+            let mut label = if raw_name.is_empty() {
+                kind_label.clone()
+            } else if kind.eq_ignore_ascii_case("teaser") {
+                format!("{kind_label} · {raw_name}")
+            } else {
+                raw_name.to_string()
+            };
+            if raw_name.is_empty() {
+                // Cinemeta trailers have no name; number the buttons instead.
+                let count = trailers
+                    .iter()
+                    .filter(|t| t.label.starts_with(&kind_label))
+                    .count()
+                    + 1;
+                if count > 1 {
+                    label = format!("{label} {count}");
+                }
+            }
+            if label.chars().count() > 44 {
+                label = label.chars().take(44).collect::<String>().trim_end().to_string() + "…";
+            }
+            trailers.push(TrailerItem {
+                key: shared(key),
+                label: shared(&label),
+            });
+            if trailers.len() >= 8 {
+                break;
+            }
+        }
+        self.app.set_detail_trailers(model_rc(trailers));
+
+        self.detail_grid.clear();
+        let current_tmdb = meta
+            .get("tmdb_id")
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+            });
+        let (cards, urls) =
+            self.detail_meta_cards(meta.get("tmdbSimilar"), id, current_tmdb.as_deref());
+        self.detail_grid.push_section(
+            self.t("Mere som dette", "More Like This"),
+            String::new(),
+            cards,
+            urls,
+        );
+        let (coll_cards, coll_urls) =
+            self.detail_meta_cards(meta.get("tmdbCollection"), id, current_tmdb.as_deref());
+        let collection_title =
+            vstr(meta, &["collectionName"]).unwrap_or_else(|| self.t("Samling", "Collection"));
+        self.detail_grid.push_section(
+            collection_title,
+            String::new(),
+            coll_cards,
+            coll_urls,
+        );
+        self.app.set_detail_extra_sections(self.detail_grid.model());
+    }
+
+    /// Converts TMDB recommendation/collection entries into poster cards.
+    fn detail_meta_cards(
+        &mut self,
+        items: Option<&Value>,
+        current_id: &str,
+        current_tmdb: Option<&str>,
+    ) -> (Vec<CardItem>, Vec<Option<String>>) {
+        let mut cards = Vec::new();
+        let mut urls = Vec::new();
+        for v in items.and_then(|v| v.as_array()).into_iter().flatten() {
+            let id = v
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let title = v
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let same_tmdb = current_tmdb
+                .is_some_and(|n| id.strip_prefix("tmdb:") == Some(n.trim()));
+            if id.is_empty() || title.is_empty() || id == current_id || same_tmdb {
+                continue;
+            }
+            let ctype = v.get("type").and_then(|v| v.as_str()).unwrap_or("movie");
+            let mt = if ctype == "series" || ctype == "tv" {
+                "series"
+            } else {
+                "movie"
+            };
+            let poster = v
+                .get("poster")
+                .or_else(|| v.get("banner"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(str::to_string);
+            let image = self.image_for(poster.as_deref(), 300);
+            // Keep the preview so the card context menu can add the title to
+            // the library with its poster and the detail page opens at once.
+            if let Ok(meta) = serde_json::from_value::<MetaDto>(v.clone()) {
+                self.previews.insert(format!("{mt}|{id}"), meta);
+            }
+            cards.push(CardItem {
+                key: shared(&format!("m|{mt}|{id}")),
+                title: shared(title),
+                caption: SharedString::default(),
+                image,
+                progress: 0.0,
+                badge: SharedString::default(),
+                watched: self.card_watched(id),
+                in_library: self.library_ids.contains(id),
+            });
+            urls.push(poster);
+        }
+        (cards, urls)
+    }
+
+    /// Opens a YouTube trailer in the default browser.
+    fn on_detail_trailer(&mut self, key: &str) {
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return;
+        }
+        let url = format!("https://www.youtube.com/watch?v={key}");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        }
     }
 
     fn season_label(&self, number: i32) -> String {
@@ -4747,6 +6495,19 @@ impl Ctl {
             return;
         };
         if d.is_series {
+            // Resume the newest in-progress episode first so the play button
+            // agrees with the "Fortsæt …" line on the detail page.
+            if let Some((Some((s, e)), _)) = self.detail_resume_target(&d)
+                && let Some(ep) = d
+                    .seasons
+                    .iter()
+                    .flat_map(|season| season.episodes.iter())
+                    .find(|ep| ep.season == s && ep.episode == e)
+                    .cloned()
+            {
+                self.start_episode(&ep);
+                return;
+            }
             let mut chosen: Option<EpisodeData> = None;
             let start_idx = self.detail_season.min(d.seasons.len().saturating_sub(1));
             let order: Vec<usize> = (0..d.seasons.len())
@@ -4807,19 +6568,15 @@ impl Ctl {
         }
     }
 
-    fn toggle_detail_library(&mut self) {
-        let Some(d) = self.detail.clone() else {
-            return;
-        };
-        let preview = self
-            .previews
-            .get(&format!("{}|{}", d.media_type, d.content_id))
-            .cloned();
+    /// Library item payload for a title, built from the catalog preview when
+    /// it is known (poster, description, ratings) and from the title otherwise.
+    fn library_payload_for(&self, preview_key: &str, id: &str, ctype: &str, title: &str) -> Value {
+        let preview = self.previews.get(preview_key);
         let mut item = serde_json::json!({
-            "content_id": d.content_id,
-            "content_type": d.media_type,
-            "title": d.title,
-            "name": d.title,
+            "content_id": id,
+            "content_type": ctype,
+            "title": title,
+            "name": title,
             "poster": preview.as_ref().and_then(|p| p.poster.clone()),
         });
         if let Some(p) = preview
@@ -4832,31 +6589,45 @@ impl Ctl {
             obj.insert("imdb_rating".into(), serde_json::json!(p.imdb_rating));
             obj.insert("genres".into(), serde_json::json!(p.genres));
         }
+        item
+    }
+
+    fn toggle_detail_library(&mut self) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let preview_key = format!("{}|{}", d.media_type, d.content_id);
+        let item = self.library_payload_for(&preview_key, &d.content_id, &d.media_type, &d.title);
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
+        let id = d.content_id.clone();
         self.rt.spawn(async move {
             let res = crate::toggle_library_item(state, item).await;
-            let _ = tx.send(Msg::LibraryToggled(res));
+            let _ = tx.send(Msg::LibraryToggled(id, res));
         });
     }
 
-    fn on_library_toggled(&mut self, res: Result<bool, String>) {
+    fn on_library_toggled(&mut self, id: String, res: Result<bool, String>) {
         match res {
             Ok(added) => {
-                let id = self.detail.as_ref().map(|d| d.content_id.clone());
-                if let Some(id) = id {
-                    if added {
-                        self.library_ids.insert(id);
-                    } else {
-                        self.library_ids.remove(&id);
-                    }
+                if added {
+                    self.library_ids.insert(id);
+                } else {
+                    self.library_ids.remove(&id);
                 }
                 self.load_library_local();
                 self.refresh_detail_flags();
             }
             Err(e) => {
-                self.detail_status = self.err(&e);
-                self.app.set_detail_status(shared(&self.detail_status));
+                let msg = self.err(&e);
+                if self.detail.is_some() {
+                    self.detail_status = msg.clone();
+                    self.app.set_detail_status(shared(&self.detail_status));
+                }
+                if self.page == PAGE_LIBRARY {
+                    self.library_status = msg;
+                    self.app.set_library_status(shared(&self.library_status));
+                }
             }
         }
     }
@@ -4874,6 +6645,33 @@ impl Ctl {
         });
     }
 
+    /// Marks one episode watched/unwatched from the episode list.
+    fn toggle_detail_episode_watched(&mut self, key: &str) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let Some(ep) = self.detail_episodes.iter().find(|e| e.id == key).cloned() else {
+            return;
+        };
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        let (cid, ctype, title) = (d.content_id.clone(), d.media_type.clone(), d.title.clone());
+        let (season, episode) = (ep.season, ep.episode);
+        self.rt.spawn(async move {
+            let res = crate::toggle_watched_item(
+                state,
+                cid,
+                ctype,
+                title,
+                Some(season),
+                Some(episode),
+                true,
+            )
+            .await;
+            let _ = tx.send(Msg::WatchedToggled(res));
+        });
+    }
+
     fn on_watched_toggled(&mut self, res: Result<bool, String>) {
         match res {
             Ok(_watched) => {
@@ -4882,6 +6680,210 @@ impl Ctl {
             }
             Err(e) => {
                 self.detail_status = self.err(&e);
+                self.app.set_detail_status(shared(&self.detail_status));
+            }
+        }
+    }
+
+    /// Right-click menu on a poster card: explicit "watch"/"unwatch" and
+    /// "library"/"unlibrary" actions. The action is compared with the current
+    /// state, so a menu that went stale before the click never toggles the
+    /// wrong way.
+    fn card_context_action(&mut self, key: &str, action: &str) {
+        if key.starts_with("cw|") {
+            self.continue_context_action(key, action);
+            return;
+        }
+        let Some(rest) = key.strip_prefix("m|") else {
+            return;
+        };
+        let Some((mt, id)) = rest.split_once('|') else {
+            return;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let ctype = card_content_type(mt);
+        match card_context_goal(action) {
+            Some(CardContextGoal::SetWatched(want)) => {
+                if self.card_watched(id) == want {
+                    return;
+                }
+                let title = self.card_title_for(id, mt);
+                let state = crate::bridge::app_state();
+                let tx = self.tx.clone();
+                let (cid, ctype, title) = (id.to_string(), ctype.to_string(), title);
+                self.rt.spawn(async move {
+                    let res =
+                        crate::toggle_watched_item(state, cid, ctype, title, None, None, true)
+                            .await;
+                    let _ = tx.send(Msg::WatchedToggled(res));
+                });
+            }
+            Some(CardContextGoal::SetLibrary(want)) => {
+                if self.library_ids.contains(id) == want {
+                    return;
+                }
+                let item = if want {
+                    let preview_key = format!("{mt}|{id}");
+                    let title = self.card_title_for(id, mt);
+                    self.library_payload_for(&preview_key, id, ctype, &title)
+                } else {
+                    let Some(item) = self
+                        .library_items
+                        .iter()
+                        .find(|item| {
+                            item.get("content_id").and_then(|v| v.as_str()) == Some(id)
+                        })
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    item
+                };
+                let state = crate::bridge::app_state();
+                let tx = self.tx.clone();
+                let id = id.to_string();
+                self.rt.spawn(async move {
+                    let res = crate::toggle_library_item(state, item).await;
+                    let _ = tx.send(Msg::LibraryToggled(id, res));
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// Title for a card action: catalog preview first, then the library entry,
+    /// then the id as a last resort.
+    fn card_title_for(&self, id: &str, mt: &str) -> String {
+        if let Some(name) = self
+            .previews
+            .get(&format!("{mt}|{id}"))
+            .map(|p| p.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return name;
+        }
+        if let Some(name) = self
+            .library_items
+            .iter()
+            .find(|item| item.get("content_id").and_then(|v| v.as_str()) == Some(id))
+            .and_then(|item| item.get("title").or_else(|| item.get("name")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_string();
+        }
+        id.to_string()
+    }
+
+    /// Right-click menu on an episode row: explicit "watch"/"unwatch".
+    fn episode_context_action(&mut self, key: &str, action: &str) {
+        let Some(want) = watched_goal(action) else {
+            return;
+        };
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let Some(ep) = self.detail_episodes.iter().find(|e| e.id == key) else {
+            return;
+        };
+        let wk = crate::watched_key(&d.content_id, Some(ep.season), Some(ep.episode));
+        if self.watched.contains(&wk) == want {
+            return;
+        }
+        self.toggle_detail_episode_watched(key);
+    }
+
+    /// Right-click menu on a Continue-watching card: "Markér som set" marks
+    /// the card's movie/episode watched and clears its resume point, while
+    /// "Fjern fra Fortsæt" only clears the resume point.
+    fn continue_context_action(&mut self, key: &str, action: &str) {
+        let Some(order) = self.cw_by_key.get(key).copied() else {
+            return;
+        };
+        let Some(card) = self.cw_cards.get(&order).cloned() else {
+            return;
+        };
+        if card.kind == "done" {
+            return;
+        }
+        let content_id = card.content_id.clone();
+        match action {
+            "watch" => {
+                let ctype = card_content_type(&card.content_type);
+                let (season, episode) = if ctype == "series" {
+                    (card.season, card.episode)
+                } else {
+                    (None, None)
+                };
+                let wk = crate::watched_key(&content_id, season, episode);
+                let already = self.watched.contains(&wk);
+                let title = card
+                    .episode_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| card.title.clone());
+                let tx = self.tx.clone();
+                let cid = content_id.clone();
+                self.rt.spawn(async move {
+                    let res = async {
+                        if !already {
+                            let state = crate::bridge::app_state();
+                            crate::toggle_watched_item(
+                                state,
+                                cid.clone(),
+                                ctype.to_string(),
+                                title,
+                                season,
+                                episode,
+                                true,
+                            )
+                            .await?;
+                        }
+                        let state = crate::bridge::app_state();
+                        crate::clear_watch_progress_for_content(state, &cid).await?;
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ContinueAction(res));
+                });
+            }
+            "remove" => {
+                if card.kind != "progress" {
+                    return;
+                }
+                let state = crate::bridge::app_state();
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    let res = crate::clear_watch_progress_for_content(state, &content_id)
+                        .await
+                        .map(|_| ());
+                    let _ = tx.send(Msg::ContinueAction(res));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn on_continue_action(&mut self, res: Result<(), String>) {
+        // Reload even on error: "watch" may have marked the title watched
+        // before clearing its progress failed.
+        self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
+        self.refresh_detail_flags();
+        if self.detail.is_some() {
+            self.refresh_detail_episode_watched();
+        }
+        self.spawn_load_watched();
+        self.refresh_cw();
+        if let Err(e) = res {
+            let msg = self.err(&e);
+            if self.detail.is_some() {
+                self.detail_status = msg.clone();
                 self.app.set_detail_status(shared(&self.detail_status));
             }
         }
@@ -4940,6 +6942,7 @@ impl Ctl {
         let search_gen = self.streams_gen;
         crate::begin_stream_search(search_gen);
         self.enter_streams_page(&target, search_gen, Vec::new(), true);
+        self.refresh_progress_silently();
         let app = crate::bridge::app_handle();
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
@@ -4988,10 +6991,10 @@ impl Ctl {
             if q == "other" { other.clone() } else { q.to_string() }
         };
         let active = self.streams_filter;
-        let all = format!("{} {}", self.t("Alle", "All"), self.streams.len());
         let mut cats = vec![StreamCat {
             key: shared(""),
-            text: shared(&all),
+            text: shared(&self.t("Alle", "All")),
+            count: shared(&self.streams.len().to_string()),
             active: active.is_empty(),
         }];
         let mut items: Vec<StreamItem> = Vec::new();
@@ -5021,7 +7024,8 @@ impl Ctl {
             let q_label = label(q);
             cats.push(StreamCat {
                 key: shared(q),
-                text: shared(&format!("{} {}", q_label, n)),
+                text: shared(&q_label),
+                count: shared(&n.to_string()),
                 active: active == q,
             });
             if !active.is_empty() && active != q {
@@ -5066,10 +7070,23 @@ impl Ctl {
             }
             return;
         }
+        // In-player Sources search (the menu can be closed while it runs; the
+        // results stay ready in the models until the player closes).
+        if group.search_gen == self.sources_gen && self.player_active {
+            self.sources_streams.extend(stream_choices(&group));
+            self.sources_streams.sort_by_key(|s| s.addon_order);
+            self.sources_status.clear();
+            self.rebuild_sources_model();
+            if self.active_source.is_some() {
+                self.request_sources_scroll();
+            }
+            return;
+        }
         if group.search_gen != self.streams_gen || self.page != PAGE_STREAMS {
             return;
         }
         self.streams.extend(stream_choices(&group));
+        self.streams.sort_by_key(|s| s.addon_order);
         self.streams_dirty = true;
     }
 
@@ -5110,6 +7127,243 @@ impl Ctl {
             return;
         };
         self.start_play(target, choice);
+    }
+
+    // ----- in-player sources -----
+
+    /// Rebuilds the Sources menu models: provider filter chips, source rows
+    /// with the current source marked, loading state and error/empty text.
+    fn rebuild_sources_model(&mut self) {
+        let providers = source_provider_options(&self.sources_streams);
+        if !self.sources_filter.is_empty()
+            && !providers.iter().any(|(k, _)| k == &self.sources_filter)
+        {
+            self.sources_filter.clear();
+        }
+        let active_index =
+            current_source_index(&self.sources_streams, self.active_source.as_ref());
+        let filters: Vec<StreamCat> = if providers.len() > 1 {
+            let mut out = Vec::with_capacity(providers.len() + 1);
+            out.push(StreamCat {
+                key: shared(""),
+                text: shared(&self.t("Alle", "All")),
+                count: shared(""),
+                active: self.sources_filter.is_empty(),
+            });
+            for (key, name) in providers {
+                out.push(StreamCat {
+                    key: shared(&key),
+                    text: shared(&name),
+                    count: shared(""),
+                    active: self.sources_filter == key,
+                });
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        let items: Vec<SourceItem> = self
+            .sources_streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                self.sources_filter.is_empty() || source_provider_key(s) == self.sources_filter
+            })
+            .map(|(i, s)| {
+                let provider = source_row_text(&s.provider);
+                let name = source_row_text(&s.name);
+                let detail = source_row_text(&s.detail);
+                let meta = source_row_text(&s.meta);
+                SourceItem {
+                    index: i as i32,
+                    provider: shared(&provider),
+                    name: shared(&name),
+                    detail: shared(&detail),
+                    meta: shared(&meta),
+                    quality: shared(if s.quality == "other" { "" } else { s.quality }),
+                    current: Some(i) == active_index,
+                    playable: s.playable,
+                }
+            })
+            .collect();
+        let scroll_row = items
+            .iter()
+            .position(|it| it.current)
+            .map(|p| p as i32)
+            .unwrap_or(0);
+        if self.sources_scroll_row != scroll_row {
+            self.sources_scroll_row = scroll_row;
+            self.bar.set_sources_scroll_row(scroll_row);
+        }
+        self.bar.set_source_filters(model_rc(filters));
+        self.bar.set_sources(model_rc(items));
+        self.bar.set_sources_loading(self.sources_loading);
+        self.bar.set_sources_status(shared(&self.sources_status));
+    }
+
+    /// Asks the Slint side to scroll the Sources list to the row that is
+    /// playing (official `PlayerStreamList` scrolls to `currentStreamIndex`).
+    fn request_sources_scroll(&mut self) {
+        self.sources_scroll_tick = self.sources_scroll_tick.wrapping_add(1);
+        self.bar.set_sources_scroll_tick(self.sources_scroll_tick);
+    }
+
+    /// Opens the Sources menu. An already loaded list is shown again without a
+    /// new search (official `openSourcesPanel` -> `loadSources` without forced
+    /// refresh); only an empty list or Genindlæs queries the addons.
+    fn open_sources_menu(&mut self) {
+        let Some(target) = self.play_target.clone() else {
+            return;
+        };
+        self.bar
+            .set_sources_context(shared(&source_context_label(&target)));
+        if self.sources_streams.is_empty() && !self.sources_loading {
+            self.start_sources_search();
+        } else {
+            self.rebuild_sources_model();
+            self.request_sources_scroll();
+        }
+    }
+
+    /// Stops a running Sources search and clears its list (when closing the
+    /// player or starting another episode/source).
+    fn reset_sources_state(&mut self) {
+        let old_gen = self.sources_gen;
+        self.sources_gen = self.sources_gen.wrapping_add(1);
+        crate::cancel_stream_search(old_gen);
+        self.sources_streams.clear();
+        self.sources_filter.clear();
+        self.sources_loading = false;
+        self.sources_status.clear();
+        self.bar
+            .set_source_filters(model_rc(Vec::<StreamCat>::new()));
+        self.bar.set_sources(model_rc(Vec::<SourceItem>::new()));
+        self.bar.set_sources_loading(false);
+        self.bar.set_sources_status(shared(""));
+        self.sources_scroll_row = 0;
+        self.bar.set_sources_scroll_row(0);
+    }
+
+    /// Asks every supporting addon/scraper for sources for the episode or
+    /// movie now playing (official `openSourcesPanel` -> `loadSources`).
+    fn start_sources_search(&mut self) {
+        let Some(target) = self.play_target.clone() else {
+            return;
+        };
+        if self.next_searching {
+            self.cancel_next_flow(true);
+        }
+        let old_gen = self.sources_gen;
+        self.sources_gen = self.sources_gen.wrapping_add(1);
+        crate::cancel_stream_search(old_gen);
+        let search_gen = self.sources_gen;
+        crate::begin_stream_search(search_gen);
+        self.sources_streams.clear();
+        self.sources_filter.clear();
+        self.sources_loading = true;
+        self.sources_status.clear();
+        self.bar
+            .set_sources_context(shared(&source_context_label(&target)));
+        self.rebuild_sources_model();
+        let app = crate::bridge::app_handle();
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::start_stream_search(
+                app,
+                state,
+                crate::StreamSearchRequest {
+                    media_type: target.media_type.clone(),
+                    id: target.play_id.clone(),
+                    tmdb_id: target.tmdb_id.clone(),
+                    season: target.season,
+                    episode: target.episode,
+                    search_gen,
+                },
+            )
+            .await
+            .map(|a| a.total);
+            let _ = tx.send(Msg::SourcesAck {
+                search_gen,
+                result: res,
+            });
+        });
+    }
+
+    fn on_sources_ack(&mut self, search_gen: u64, res: Result<usize, String>) {
+        if !self.player_active || search_gen != self.sources_gen {
+            return;
+        }
+        match res {
+            Ok(0) => self.sources_loading = false,
+            // Providers are still answering; `streams:done` ends the loading.
+            Ok(_) => {}
+            Err(e) => {
+                self.sources_loading = false;
+                let msg = self.err(&e);
+                self.sources_status = msg;
+            }
+        }
+        self.rebuild_sources_model();
+    }
+
+    fn close_player_menu(&mut self) {
+        self.player_menu = 0;
+        self.bar.set_menu(0);
+        win::set_bar_menu_open(false);
+        self.layout_bar(true, None);
+        self.show_bar();
+    }
+
+    /// Switches the current episode/movie to another source (official
+    /// `switchToSource`): saves progress, keeps the current playback position
+    /// (and volume, speed and pause state) and restarts mpv with the new URL.
+    fn switch_source(&mut self, choice: StreamChoice) {
+        let Some(target) = self.play_target.clone() else {
+            return;
+        };
+        if !choice.playable {
+            return;
+        }
+        let active_url = self
+            .active_source
+            .as_ref()
+            .map(|s| s.url.trim().to_string())
+            .unwrap_or_default();
+        if !choice.url.trim().is_empty() && choice.url.trim() == active_url {
+            self.close_player_menu();
+            return;
+        }
+        let pos = self.player_pos.max(0.0);
+        let was_paused = self.player_paused;
+        let prev_volume = self.player_volume;
+        let prev_speed = self.player_speed;
+        self.save_progress(true);
+        self.player_menu = 0;
+        self.bar.set_menu(0);
+        win::set_bar_menu_open(false);
+        self.start_play_at(target, choice, Some(pos));
+        if self.player_active {
+            if (self.player_volume - prev_volume).abs() > 0.01 {
+                let _ = crate::player_set_volume(crate::bridge::app_state(), prev_volume);
+                self.player_volume = prev_volume;
+                self.bar
+                    .set_vol_text(shared(&format!("{prev_volume:.0}%")));
+            }
+            if (self.player_speed - prev_speed).abs() > 0.001 {
+                let _ = crate::player_set_speed(crate::bridge::app_state(), prev_speed);
+                self.player_speed = prev_speed;
+                self.bar.set_speed_text(shared(&fmt_speed(prev_speed)));
+                self.sync_bar_models();
+            }
+            if was_paused {
+                let _ = crate::player_set_paused(crate::bridge::app_state(), true);
+                self.player_paused = true;
+                self.bar.set_paused(true);
+            }
+            self.push_bar_state();
+            self.show_bar();
+        }
     }
 
     // ----- player -----
@@ -5168,17 +7422,27 @@ impl Ctl {
             });
         }
         for (i, s) in self.addon_subs.iter().enumerate() {
-            let lang = s.lang.trim();
             let name = s
                 .addon_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
                 .unwrap_or("Addon");
-            let label = if lang.is_empty() {
-                name.to_string()
-            } else {
-                format!("{} · {}", lang.to_uppercase(), name)
+            let lang_label = subtitle_language_label(s.lang.trim(), self.lang_en);
+            let release = s
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| {
+                    !l.is_empty()
+                        && !l.eq_ignore_ascii_case(s.lang.trim())
+                        && !l.eq_ignore_ascii_case(name)
+                });
+            let label = match (lang_label.is_empty(), release) {
+                (true, Some(rel)) => format!("{rel} · {name}"),
+                (true, None) => name.to_string(),
+                (false, Some(rel)) => format!("{lang_label} · {rel} · {name}"),
+                (false, None) => format!("{lang_label} · {name}"),
             };
             items.push(TrackItem {
                 id: shared(&format!("addon:{i}")),
@@ -5223,6 +7487,9 @@ impl Ctl {
             if let Some(name) = s.addon_name.as_deref() {
                 fnv1a(&mut h, name.as_bytes());
             }
+            if let Some(label) = s.label.as_deref() {
+                fnv1a(&mut h, label.as_bytes());
+            }
         }
         h
     }
@@ -5253,6 +7520,18 @@ impl Ctl {
     }
 
     fn start_play(&mut self, target: PlayTarget, choice: StreamChoice) {
+        self.start_play_at(target, choice, None);
+    }
+
+    /// Starts playback. `forced_start` keeps an exact position (used when
+    /// switching source in the player); otherwise the newest saved resume
+    /// position is used, except an explicit start-at-0 target.
+    fn start_play_at(
+        &mut self,
+        target: PlayTarget,
+        choice: StreamChoice,
+        forced_start: Option<f64>,
+    ) {
         let switching = self.player_active;
         // Switching episodes while the player is open: finish the old Floppy
         // playback session and drop the old mpv child hooks before
@@ -5277,7 +7556,11 @@ impl Ctl {
                 (s.width.max(16), s.height.max(16))
             });
         self.last_main_size = (video_w, video_h);
-        let start = target.start_secs.filter(|v| *v > 1.0);
+        // Use the newest known progress for the episode (the detail and
+        // streams pages refresh it from the Nuvio server), but keep an
+        // explicit "start from the beginning" target at 0.
+        let resume = self.resume_secs(&target.content_id, target.season, target.episode);
+        let start = resolved_play_start(target.start_secs, resume, forced_start);
         let res = crate::player_play_native(
             choice.url.clone(),
             choice.headers.clone(),
@@ -5290,6 +7573,13 @@ impl Ctl {
         );
         match res {
             Ok(mode) if mode.starts_with("embedded") => {
+                // The Sources menu is rebuilt for the new episode/source; stop
+                // any old in-player search and clear its list.
+                self.reset_sources_state();
+                self.play_target = Some(target.clone());
+                self.active_source = Some(choice.clone());
+                self.bar
+                    .set_sources_context(shared(&source_context_label(&target)));
                 let progress_key =
                     progress_key_for(&target.content_id, target.season, target.episode);
                 self.play = Some(PlayInfo {
@@ -5334,11 +7624,16 @@ impl Ctl {
                 self.player_subs.clear();
                 self.addon_subs.clear();
                 self.external_sub_selected = None;
+                self.active_play_headers = choice.headers.clone();
+                self.subs_gen = self.subs_gen.wrapping_add(1);
+                let subs_gen = self.subs_gen;
                 self.sub_delay_ms = 0;
                 self.bar.set_sub_delay_text(shared("0.0 s"));
                 self.reset_sub_sync();
                 self.player_menu = 0;
+                win::set_bar_menu_open(false);
                 self.bar_visible = false;
+                self.inactive_bar = false;
                 self.last_bar_geom = (0, 0, 0, 0);
                 self.last_progress_sync = Instant::now();
                 let ep_label = match (target.season, target.episode) {
@@ -5394,13 +7689,19 @@ impl Ctl {
                 self.last_activity_seen = win::last_activity_ms();
                 let state = crate::bridge::app_state();
                 let tx = self.tx.clone();
-                let (mt, id, url) = (
+                let (mt, id, source) = (
                     target.media_type.clone(),
                     target.video_id.clone(),
-                    choice.url.clone(),
+                    crate::SubtitleSource {
+                        url: Some(choice.url.clone()),
+                        headers: choice.headers.clone(),
+                        video_hash: choice.sub_hash.clone(),
+                        video_size: choice.sub_size,
+                        filename: choice.sub_filename.clone(),
+                    },
                 );
                 self.rt.spawn(async move {
-                    let res = crate::player_fetch_addon_subtitles(state, mt, id, Some(url))
+                    let res = crate::player_fetch_addon_subtitles(state, mt, id, source)
                         .await
                         .map(|list| {
                             list.into_iter()
@@ -5408,10 +7709,14 @@ impl Ctl {
                                     url: s.url,
                                     lang: s.lang,
                                     addon_name: s.addon_name,
+                                    label: s.label,
                                 })
                                 .collect::<Vec<_>>()
                         });
-                    let _ = tx.send(Msg::AddonSubs(res));
+                    let _ = tx.send(Msg::AddonSubs {
+                        generation: subs_gen,
+                        result: res,
+                    });
                 });
             }
             Ok(_) => {
@@ -5560,52 +7865,65 @@ impl Ctl {
         if self.banner_visible {
             self.position_banner(Some((ox, oy, cw, ch)));
         }
-        // Hide the bar when the main window is minimized or hidden, and when
-        // another app is the active window: the controls belong to the active
-        // player and must not sit over other windows while the player is not
-        // the active window. `touch()` marks the return as new activity, so
-        // the bar comes back when the player is active again (paused,
-        // loading, open menu, or briefly while playing on any activity).
-        if !win::main_visible(self.main_hwnd)
-            || !win::app_is_active(self.main_hwnd)
-        {
-            if self.bar_visible {
-                let _ = self.bar.window().hide();
-                self.bar_visible = false;
-            }
+        // Hide the bar when the main window is minimized or hidden. When
+        // another app is the foreground window, controls from an active
+        // session disappear at once, but moving the mouse over the visible
+        // player still reveals the bar for a moment without activating the
+        // app (`inactive_bar`), like a normal desktop player.
+        if !win::main_visible(self.main_hwnd) {
+            self.hide_player_bar();
             self.hide_banner();
-            win::touch();
             return;
         }
-        self.update_banner();
-        // Real mouse movement counts as activity: sample the cursor position
-        // every tick (WM_MOUSEMOVE also fires synthetically when the bar
-        // hides under a stationary cursor, see ui_native_win.rs).
-        let cursor = win::cursor_pos();
-        if cursor != self.last_cursor_pos {
-            self.last_cursor_pos = cursor;
-            win::touch();
+        let active = win::app_is_active(self.main_hwnd);
+        if active {
+            self.inactive_bar = false;
+        } else if self.bar_visible && !self.inactive_bar {
+            self.hide_player_bar();
+            self.hide_banner();
+            return;
         }
-        // In a normal window the controls stay up while the mouse is over the
-        // video (the client area). In fullscreen the whole screen is video, so
-        // hover cannot keep the bar up there: it shows on mouse activity and
-        // hides again after the idle check below.
-        // Without a real client geometry (non-Windows stubs) there is no
-        // hover tracking; the cursor position is a dummy (0, 0) there.
-        let hover_video = has_geom
-            && !self.app.window().is_fullscreen()
+        // Real mouse movement over the player counts as activity: sample the
+        // cursor once per tick (Windows sends synthetic WM_MOUSEMOVE when the
+        // bar hides under a stationary cursor, so that message is not used).
+        // Without a real client geometry (non-Windows stubs) there is no hover
+        // tracking.
+        let cursor = win::cursor_pos();
+        let cursor_moved = cursor != self.last_cursor_pos;
+        if cursor_moved {
+            self.last_cursor_pos = cursor;
+        }
+        let in_client = has_geom
             && cursor.0 >= ox
             && cursor.0 < ox + cw as i32
             && cursor.1 >= oy
             && cursor.1 < oy + ch as i32;
-        if hover_video {
+        let pointer_on_player = in_client && win::cursor_on_player(self.main_hwnd, cursor);
+        let cursor_activity = player_cursor_activity(cursor_moved, pointer_on_player);
+        if active {
+            self.update_banner();
+        } else {
+            self.hide_banner();
+            if self.bar_visible && self.inactive_bar && !pointer_on_player {
+                self.hide_player_bar();
+                return;
+            }
+            if !self.bar_visible && !cursor_activity {
+                return;
+            }
+        }
+        // Mouse movement over the player reveals the bar in windowed and
+        // fullscreen mode, also while paused. Movement outside the player
+        // (another monitor, the desktop) is ignored. The bar stays up while
+        // the pointer is over the bar, a menu is open, something is loading,
+        // or the bar is dragged; otherwise it hides after 4 s without
+        // movement, even when the cursor rests over the video or it is paused.
+        if cursor_activity {
             win::touch();
         }
         let activity = win::last_activity_ms();
         if activity != self.last_activity_seen {
             self.last_activity_seen = activity;
-            // Any new activity (mouse move, click, resize, wheel) shows the bar
-            // again, also while the video keeps playing.
             if !self.bar_visible {
                 self.show_bar();
             }
@@ -5614,26 +7932,28 @@ impl Ctl {
             self.layout_bar(false, Some((ox, oy, cw, ch)));
             let cursor_over = {
                 let (x, y, w, h) = self.last_bar_geom;
-                cursor.0 >= x && cursor.0 < x + w as i32
-                    && cursor.1 >= y && cursor.1 < y + h as i32
+                pointer_on_player
+                    && cursor.0 >= x
+                    && cursor.0 < x + w as i32
+                    && cursor.1 >= y
+                    && cursor.1 < y + h as i32
             };
             if cursor_over {
                 win::touch();
                 self.last_activity_seen = win::last_activity_ms();
             }
             let idle_ms = win::epoch_ms().saturating_sub(self.last_activity_seen);
-            if idle_ms > 4000
-                && !self.player_paused
-                && !self.player_loading
-                && self.player_menu == 0
-                && !cursor_over
-                && !hover_video
-                && !self.bar.get_dragging()
-            {
-                let _ = self.bar.window().hide();
-                self.bar_visible = false;
+            if player_bar_idle_hidden(
+                idle_ms,
+                cursor_over,
+                self.player_menu != 0,
+                self.player_loading,
+                self.bar.get_dragging(),
+            ) {
+                self.hide_player_bar();
             }
-        } else if self.player_paused || self.player_loading || self.player_menu != 0 {
+        } else if (self.player_loading || self.player_menu != 0) && active {
+            // Come back to a loading spinner or an open menu after Alt+Tab.
             self.show_bar();
         }
         let pos_secs = self.player_pos.max(0.0) as u64;
@@ -5656,6 +7976,7 @@ impl Ctl {
         }
         win::touch();
         self.last_activity_seen = win::last_activity_ms();
+        self.inactive_bar = !win::app_is_active(self.main_hwnd);
         if !self.bar_visible {
             let _ = self.bar.window().show();
             self.bar_visible = true;
@@ -5664,6 +7985,15 @@ impl Ctl {
         }
         self.layout_bar(true, None);
         self.bar.set_paused(self.player_paused);
+    }
+
+    /// Hides the player controls and clears the inactive-hover flag.
+    fn hide_player_bar(&mut self) {
+        if self.bar_visible {
+            let _ = self.bar.window().hide();
+            self.bar_visible = false;
+        }
+        self.inactive_bar = false;
     }
 
     /// Places the bar on the bottom edge of the client area. `geom` carries the
@@ -5689,7 +8019,22 @@ impl Ctl {
         // and menu groups, so the compact tier starts below 900 logical px.
         let (k, pad, compact) = bar_tier(cw as f32 / scale);
         let w = cw.max(200);
-        let base_h = if menu_open { 600.0 } else { 148.0 };
+        let sync_list = self.player_menu == 2
+            && self.sync_captured_ms.is_some()
+            && !self.sync_cues.is_empty()
+            && !self.sync_loading
+            && !self.sync_error;
+        let base_h = if menu_open {
+            if sync_list {
+                720.0
+            } else if self.player_menu == 4 {
+                660.0
+            } else {
+                600.0
+            }
+        } else {
+            148.0
+        };
         let h = ((base_h * k) * scale).round() as u32;
         let h = h.min(ch.max(80));
         let x = ox;
@@ -6267,6 +8612,11 @@ impl Ctl {
             let target = !self.player_paused;
             let _ = crate::player_set_paused(state, target);
             self.player_paused = target;
+            if !target {
+                // Check the Nuvio server again when playback resumes: another
+                // player may have watched further while this one was paused.
+                self.refresh_progress_silently();
+            }
         }
         self.push_bar_state();
         self.show_bar();
@@ -6352,12 +8702,18 @@ impl Ctl {
         self.sub_delay_ms = ms;
         let state = crate::bridge::app_state();
         let _ = crate::player_set_subtitle_delay(state, ms);
-        let txt = if ms == 0 {
-            "0.0 s".to_string()
-        } else {
-            format!("{:+.1} s", ms as f64 / 1000.0)
-        };
+        let txt = format_sub_delay(ms);
         self.bar.set_sub_delay_text(shared(&txt));
+    }
+
+    /// A manual delay edit invalidates the picked Auto Sync line, so the check
+    /// mark and the delay in the status line do not contradict the new value.
+    fn clear_sync_pick(&mut self) {
+        let had_applied = self.sync_applied_ms.take().is_some();
+        let had_selected = self.sync_selected_cue.take().is_some();
+        if had_applied || had_selected {
+            self.push_sync_state();
+        }
     }
 
     fn active_addon_sub(&self) -> Option<usize> {
@@ -6392,6 +8748,23 @@ impl Ctl {
                 "Pause ved en kendt replik og tryk Fang linje.",
                 "Pause at a known line and press Capture.",
             )
+        } else if let Some(cap) = self.sync_captured_ms {
+            if let Some(delay) = self.sync_applied_ms {
+                format!(
+                    "{} {} - {} {}",
+                    self.t("Fanget ved", "Captured at"),
+                    crate::player_assets::format_cue_clock(cap),
+                    self.t("forsinkelse", "delay"),
+                    format_sub_delay(delay),
+                )
+            } else {
+                format!(
+                    "{} {} - {}",
+                    self.t("Fanget ved", "Captured at"),
+                    crate::player_assets::format_cue_clock(cap),
+                    self.t("vælg den linje, der passer.", "pick the matching line.")
+                )
+            }
         } else {
             String::new()
         };
@@ -6401,14 +8774,13 @@ impl Ctl {
             && !self.sync_error
             && let Some(cap) = self.sync_captured_ms
         {
-            let mut order: Vec<usize> = (0..self.sync_cues.len()).collect();
-            order.sort_by_key(|&i| (self.sync_cues[i].time_ms - cap).abs());
-            for i in order.into_iter().take(SUB_SYNC_NEAREST_MAX) {
+            for i in nearest_cue_indices(&self.sync_cues, cap, SUB_SYNC_NEAREST_MAX) {
                 let cue = &self.sync_cues[i];
                 items.push(CueItem {
                     id: shared(&i.to_string()),
                     time: shared(&cue.time_label),
                     text: shared(&cue.text),
+                    selected: self.sync_selected_cue == Some(i),
                 });
             }
         }
@@ -6426,8 +8798,11 @@ impl Ctl {
         self.sync_loading = false;
         self.sync_error = false;
         self.sync_captured_ms = None;
+        self.sync_applied_ms = None;
+        self.sync_selected_cue = None;
         self.sync_cues.clear();
         self.push_sync_state();
+        self.layout_bar(true, None);
     }
 
     /// Capture: remembers the current video time and shows the subtitle lines
@@ -6437,6 +8812,8 @@ impl Ctl {
             return;
         }
         self.sync_captured_ms = Some((self.player_pos * 1000.0).round().max(0.0) as i64);
+        self.sync_applied_ms = None;
+        self.sync_selected_cue = None;
         self.sync_error = false;
         self.sub_sync_load(false);
     }
@@ -6452,19 +8829,23 @@ impl Ctl {
             return;
         }
         let url = self.addon_subs[idx].url.trim().to_string();
+        let headers = self.active_play_headers.clone();
         self.sync_gen = self.sync_gen.wrapping_add(1);
         let gen_id = self.sync_gen;
         self.sync_loading = true;
         self.sync_error = false;
+        self.sync_applied_ms = None;
+        self.sync_selected_cue = None;
         self.sync_for = None;
         self.sync_cues.clear();
         self.push_sync_state();
+        self.layout_bar(true, None);
         let tx = self.tx.clone();
         let state = crate::bridge::app_state();
         self.rt.spawn(async move {
             let res = match tokio::time::timeout(
                 Duration::from_secs(20),
-                crate::player_load_subtitle_cues(state, url),
+                crate::player_load_subtitle_cues(state, url, headers),
             )
             .await
             {
@@ -6493,9 +8874,11 @@ impl Ctl {
         if self.active_addon_sub().is_none() {
             return;
         }
-        let delay =
-            (cap - cue.time_ms - SUB_AUTO_SYNC_COMPENSATION_MS).clamp(-60_000, 60_000);
+        let delay = auto_sync_delay_ms(cap, cue.time_ms);
         self.set_sub_delay(delay);
+        self.sync_applied_ms = Some(delay);
+        self.sync_selected_cue = Some(idx);
+        self.push_sync_state();
     }
 
     fn on_bar(&mut self, act: BarAct) {
@@ -6512,6 +8895,8 @@ impl Ctl {
                 | BarAct::SyncReload
                 | BarAct::SyncCapture
                 | BarAct::SyncCuePicked(_)
+                | BarAct::SourcesReload
+                | BarAct::SourcesFilterPicked(_)
         );
         match act {
             BarAct::PlayPause => self.toggle_pause(),
@@ -6557,8 +8942,30 @@ impl Ctl {
                 self.player_menu = if self.player_menu == n { 0 } else { n };
                 self.bar.set_menu(self.player_menu);
                 win::set_bar_menu_open(self.player_menu != 0);
+                if self.player_menu == 4 {
+                    self.open_sources_menu();
+                }
                 self.show_bar();
                 self.layout_bar(true, None);
+            }
+            BarAct::SourcesPicked(index) => {
+                if let Some(choice) = self.sources_streams.get(index.max(0) as usize).cloned() {
+                    self.switch_source(choice);
+                }
+            }
+            BarAct::SourcesFilterPicked(key) => {
+                let valid = key.is_empty()
+                    || source_provider_options(&self.sources_streams)
+                        .iter()
+                        .any(|(k, _)| k == &key);
+                self.sources_filter = if valid { key } else { String::new() };
+                self.rebuild_sources_model();
+                self.request_sources_scroll();
+                self.show_bar();
+            }
+            BarAct::SourcesReload => {
+                self.start_sources_search();
+                self.show_bar();
             }
             BarAct::AudioPicked(id) => {
                 let _ = crate::player_set_audio(state, id.clone());
@@ -6581,10 +8988,12 @@ impl Ctl {
             BarAct::SubDelay(delta) => {
                 let v = (self.sub_delay_ms + delta).clamp(-60_000, 60_000);
                 self.set_sub_delay(v);
+                self.clear_sync_pick();
                 self.show_bar();
             }
             BarAct::SubDelayReset => {
                 self.set_sub_delay(0);
+                self.clear_sync_pick();
                 self.show_bar();
             }
             BarAct::SyncReload => {
@@ -6639,6 +9048,9 @@ impl Ctl {
             last_watched: unix_ms(),
             progress_key: play.progress_key.clone(),
         };
+        if !progress_snapshot_changed(self.progress.get(&entry.progress_key), &entry) {
+            return;
+        }
         let state = crate::bridge::app_state();
         let _ = crate::upsert_watch_progress(state, entry.clone(), true);
         self.progress.insert(entry.progress_key.clone(), entry);
@@ -6696,8 +9108,7 @@ impl Ctl {
         win::set_bar_menu_open(false);
         self.video_host_hwnd = 0;
         self.player_active = false;
-        self.bar_visible = false;
-        let _ = self.bar.window().hide();
+        self.hide_player_bar();
         self.player_menu = 0;
         self.bar.set_menu(0);
         self.bar.set_dragging(false);
@@ -6713,8 +9124,12 @@ impl Ctl {
         win::release_banner();
         self.addon_subs.clear();
         self.external_sub_selected = None;
+        self.active_play_headers = None;
         self.reset_sub_sync();
         self.play = None;
+        self.play_target = None;
+        self.active_source = None;
+        self.reset_sources_state();
         self.app.window().set_fullscreen(false);
         self.last_bar_geom = (0, 0, 0, 0);
         // Back to the detail page only when streams was opened from it;
@@ -6787,12 +9202,37 @@ impl Ctl {
         );
         let desc_lang = crate::effective_description_lang(&settings);
         self.app.set_description_lang(shared(desc_lang));
+        self.app.set_settings_pref_audio(shared(&settings.preferred_audio_lang));
+        self.app.set_settings_pref_sub(shared(&settings.preferred_sub_lang));
+        self.app.set_settings_mpv_path(shared(&settings.mpv_path));
+        self.app.set_settings_playback_status(shared(""));
+        self.app.set_auto_subtitle_select(settings.auto_subtitle_select);
+        self.app.set_subtitle_strip_sdh(settings.subtitle_strip_sdh);
+        self.app.set_next_episode_enabled(settings.next_episode_enabled);
+        self.app.set_external_player_enabled(settings.external_player_enabled);
+        let night = match settings.night_mode.trim().to_lowercase().as_str() {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            _ => "",
+        };
+        self.app.set_night_mode(shared(night));
+        self.app.set_settings_pref_audio_2(shared(&settings.secondary_preferred_audio_lang));
+        self.app.set_settings_pref_sub_2(shared(&settings.secondary_preferred_sub_lang));
+        let sub_size = normalize_subtitle_size(settings.subtitle_style.font_size_sp);
+        self.app.set_subtitle_size(shared(sub_size));
+        self.app.set_subtitle_bold(settings.subtitle_style.bold);
+        self.app.set_subtitle_outline(settings.subtitle_style.outline_enabled);
+        self.app.set_subtitle_shadow(settings.subtitle_style.shadow_enabled);
         let server_cfg = crate::load_server_config_inner(&state.kv);
         let server_url = server_cfg
             .as_ref()
             .and_then(|c| c.discovery_url.clone())
             .unwrap_or_default();
         self.app.set_settings_server_url(shared(&server_url));
+        self.app.set_settings_tmdb_key(shared(&settings.tmdb_api_key));
+        self.app.set_settings_mdblist_key(shared(&settings.services.mdblist_key));
+        self.app.set_services_status(shared(""));
         let account_server = match server_cfg.as_ref() {
             Some(c) => {
                 let raw = c
@@ -7217,6 +9657,10 @@ impl Ctl {
                 .set_detail_seasons(model_rc(labels));
             self.apply_detail_season();
             self.refresh_detail_flags();
+            let (cid, is_series) = (d.content_id.clone(), d.is_series);
+            if let Some(meta) = self.detail_meta.clone() {
+                self.apply_detail_extras(&cid, &meta, is_series);
+            }
         }
         self.update_account_label();
         self.render_login_error();
@@ -7410,10 +9854,7 @@ impl Ctl {
 
     fn hide_to_tray(&mut self) {
         win::hide_main(self.tray_hwnd());
-        if self.bar_visible {
-            let _ = self.bar.window().hide();
-            self.bar_visible = false;
-        }
+        self.hide_player_bar();
         self.hide_banner();
     }
 
@@ -7424,6 +9865,20 @@ impl Ctl {
     }
 
     fn exit_from_tray(&mut self) {
+        // Save the current position and deliver queued progress before the
+        // event loop stops, so the Nuvio server gets the latest position.
+        if self.player_active {
+            self.save_progress(true);
+            self.floppy_finish_playback();
+        }
+        let state = crate::bridge::app_state();
+        let _ = self.rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(1500),
+                crate::flush_progress_pending_now(state),
+            )
+            .await
+        });
         win::tray_remove(self.tray_hwnd());
         request_exit(0);
     }
@@ -7525,6 +9980,205 @@ impl Ctl {
         let state = crate::bridge::app_state();
         let res = crate::home_layout_reset(state);
         self.run_home_layout_result(res);
+    }
+
+    /// Saves one playback-related setting and leaves an error message in the
+    /// playback card when saving fails.
+    fn save_playback_pref_edit(&mut self, edit: impl FnOnce(&mut crate::DesktopSettings)) -> bool {
+        let state = crate::bridge::app_state();
+        let mut settings = crate::load_settings_inner(&state.kv);
+        edit(&mut settings);
+        match crate::save_settings(state, settings, None) {
+            Ok(()) => true,
+            Err(e) => {
+                let msg = self.err(&e);
+                self.app.set_settings_playback_status(shared(&msg));
+                false
+            }
+        }
+    }
+
+    fn mark_playback_saved(&mut self) {
+        let msg = self.t("Gemt.", "Saved.");
+        self.app.set_settings_playback_status(shared(&msg));
+    }
+
+    fn save_playback_fields(
+        &mut self,
+        audio: &str,
+        sub: &str,
+        audio2: &str,
+        sub2: &str,
+        mpv_path: &str,
+    ) {
+        let audio = audio.trim().to_lowercase();
+        let sub = sub.trim().to_lowercase();
+        let audio2 = audio2.trim().to_lowercase();
+        let sub2 = sub2.trim().to_lowercase();
+        let path = mpv_path.trim().to_string();
+        if self.save_playback_pref_edit(|s| {
+            s.preferred_audio_lang = audio.clone();
+            s.preferred_sub_lang = sub.clone();
+            s.secondary_preferred_audio_lang = audio2.clone();
+            s.secondary_preferred_sub_lang = sub2.clone();
+            s.mpv_path = path.clone();
+        }) {
+            self.app.set_settings_pref_audio(shared(&audio));
+            self.app.set_settings_pref_sub(shared(&sub));
+            self.app.set_settings_pref_audio_2(shared(&audio2));
+            self.app.set_settings_pref_sub_2(shared(&sub2));
+            self.app.set_settings_mpv_path(shared(&path));
+            self.mark_playback_saved();
+        }
+    }
+
+    /// Pushes the saved subtitle style to the running player.
+    fn apply_subtitle_style_now(&self) {
+        let state = crate::bridge::app_state();
+        let settings = crate::load_settings_inner(&state.kv);
+        let _ = state.player.apply_subtitle_style(&settings.subtitle_style);
+    }
+
+    fn pick_subtitle_size(&mut self, key: &str) {
+        let size: f64 = match key.trim() {
+            "16" => 16.0,
+            "24" => 24.0,
+            "28" => 28.0,
+            _ => 20.0,
+        };
+        let norm = normalize_subtitle_size(size).to_string();
+        if self.save_playback_pref_edit(|s| s.subtitle_style.font_size_sp = size) {
+            self.app.set_subtitle_size(shared(&norm));
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_subtitle_bold(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).subtitle_style.bold;
+        if self.save_playback_pref_edit(|s| s.subtitle_style.bold = value) {
+            self.app.set_subtitle_bold(value);
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_subtitle_outline(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).subtitle_style.outline_enabled;
+        if self.save_playback_pref_edit(|s| s.subtitle_style.outline_enabled = value) {
+            self.app.set_subtitle_outline(value);
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_subtitle_shadow(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).subtitle_style.shadow_enabled;
+        if self.save_playback_pref_edit(|s| s.subtitle_style.shadow_enabled = value) {
+            self.app.set_subtitle_shadow(value);
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_auto_subtitle(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).auto_subtitle_select;
+        if self.save_playback_pref_edit(|s| s.auto_subtitle_select = value) {
+            self.app.set_auto_subtitle_select(value);
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_subtitle_strip_sdh(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).subtitle_strip_sdh;
+        if self.save_playback_pref_edit(|s| s.subtitle_strip_sdh = value) {
+            self.app.set_subtitle_strip_sdh(value);
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_next_episode(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).next_episode_enabled;
+        if self.save_playback_pref_edit(|s| s.next_episode_enabled = value) {
+            self.app.set_next_episode_enabled(value);
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_external_player(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).external_player_enabled;
+        if self.save_playback_pref_edit(|s| s.external_player_enabled = value) {
+            self.app.set_external_player_enabled(value);
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_night_mode(&mut self, mode: &str) {
+        let mode = match mode.trim().to_lowercase().as_str() {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            _ => "",
+        }
+        .to_string();
+        if self.save_playback_pref_edit(|s| s.night_mode = mode.clone()) {
+            self.app.set_night_mode(shared(&mode));
+            self.mark_playback_saved();
+        }
+    }
+
+    /// Saves the TMDB and MDBList API keys from Settings -> Services and
+    /// enables the matching enrichment when a key is present. Clearing a
+    /// field disables that service and forgets the key.
+    fn save_services(&mut self, tmdb_key: &str, mdblist_key: &str) {
+        let tmdb = tmdb_key.trim().to_string();
+        let mdblist = mdblist_key.trim().to_string();
+        let state = crate::bridge::app_state();
+        let mut settings = crate::load_settings_inner(&state.kv);
+        let changed = tmdb != settings.tmdb_api_key.trim()
+            || mdblist != settings.services.mdblist_key.trim()
+            || settings.services.tmdb_enabled != !tmdb.is_empty()
+            || settings.services.mdblist_enabled != !mdblist.is_empty();
+        settings.tmdb_api_key = tmdb.clone();
+        settings.services.tmdb_enabled = !tmdb.is_empty();
+        // The inherited default was Portuguese; keep TMDB text in English.
+        if !tmdb.is_empty()
+            && (settings.services.tmdb_language.trim().is_empty()
+                || settings.services.tmdb_language == "pt-BR")
+        {
+            settings.services.tmdb_language = "en-US".to_string();
+        }
+        settings.services.mdblist_key = mdblist.clone();
+        settings.services.mdblist_enabled = !mdblist.is_empty();
+        let cleared = tmdb.is_empty() && mdblist.is_empty();
+        let msg = match crate::save_settings(state, settings, None) {
+            Ok(()) => {
+                self.app.set_settings_tmdb_key(shared(&tmdb));
+                self.app.set_settings_mdblist_key(shared(&mdblist));
+                if cleared {
+                    self.t("Tjenester slået fra.", "Services turned off.")
+                } else if changed {
+                    self.t(
+                        "Gemt. Åbn en titel for at hente de nye data.",
+                        "Saved. Open a title to load the new data.",
+                    )
+                } else {
+                    self.t("Gemt.", "Saved.")
+                }
+            }
+            Err(e) => self.err(&e),
+        };
+        self.app.set_services_status(shared(&msg));
+        if changed && self.page == PAGE_DETAIL {
+            self.reload_detail_meta();
+        }
     }
 
     fn save_server(&mut self, url: &str) {
@@ -7962,11 +10616,44 @@ impl Ctl {
         match event.as_str() {
             "home:section" => self.on_home_section(payload),
             "home:continue-watching-item" => self.on_cw_item(payload),
+            "home:continue-watching-update" => self.on_cw_update(payload),
+            "home:continue-watching-plan" => self.on_cw_plan(payload),
+            "home:continue-watching-settled" => self.on_cw_settled(payload),
             "home:continue-watching-done" => self.on_cw_done(payload),
             "progress:synced" => {
+                let prev = self
+                    .play
+                    .as_ref()
+                    .and_then(|p| self.progress.get(&p.progress_key))
+                    .cloned();
                 self.progress =
                     crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
                 self.refresh_detail_flags();
+                // When newer progress from another player is further ahead
+                // (for example after this player was paused), move playback to
+                // that position instead of later pushing the old position
+                // with a fresh timestamp. An explicit "start from beginning"
+                // target is kept because `start_play` checks it itself.
+                if self.player_active && !self.player_ended
+                    && let (Some(play), Some(prev)) = (&self.play, prev)
+                    && let Some(cur) = self.progress.get(&play.progress_key)
+                    && cur.last_watched > prev.last_watched
+                {
+                    let cur_ms = (self.player_pos * 1000.0).round() as i64;
+                    if should_adopt_remote_progress(
+                        prev.position,
+                        cur_ms,
+                        cur.position,
+                        cur.duration,
+                    ) {
+                        let target = cur.position as f64 / 1000.0;
+                        let state = crate::bridge::app_state();
+                        let _ = crate::player_seek(state, target);
+                        self.player_pos = target;
+                        self.player_buffered = self.player_buffered.max(target);
+                        self.push_bar_state();
+                    }
+                }
                 if self.page == PAGE_CALENDAR {
                     self.refresh_calendar(false);
                 }
@@ -7981,6 +10668,10 @@ impl Ctl {
                 let search_gen = payload.get("gen").and_then(|v| v.as_u64()).unwrap_or(0);
                 if search_gen == self.next_search_gen && self.next_searching {
                     self.decide_next_episode(true);
+                } else if search_gen == self.sources_gen && self.player_active {
+                    self.sources_loading = false;
+                    self.rebuild_sources_model();
+                    self.request_sources_scroll();
                 } else if search_gen == self.streams_gen
                     && self.page == PAGE_STREAMS
                 {
@@ -8053,6 +10744,7 @@ impl Ctl {
                 texts,
             } => self.on_episode_overviews(content_id, season, texts),
             Msg::StreamAck { search_gen, result } => self.on_stream_ack(search_gen, result),
+            Msg::SourcesAck { search_gen, result } => self.on_sources_ack(search_gen, result),
             Msg::NextStreamAck { search_gen, result } => {
                 self.on_next_stream_ack(search_gen, result)
             }
@@ -8068,11 +10760,14 @@ impl Ctl {
             Msg::FloppySynced(res) => self.on_floppy_synced(res),
             Msg::FloppyDiag(generation, res) => self.on_floppy_diag(generation, res),
             Msg::LibraryPulled(res) => self.on_library_pulled(res),
-            Msg::LibraryToggled(res) => self.on_library_toggled(res),
+            Msg::LibraryToggled(id, res) => self.on_library_toggled(id, res),
+            Msg::ContinueAction(res) => self.on_continue_action(res),
             Msg::Addons(res) => self.on_addons(res, false),
             Msg::AddonAdded(res) => self.on_addons(res, true),
-            Msg::AddonSubs(res) => {
-                if let Ok(list) = res && self.player_active {
+            Msg::AddonSubs { generation, result } => {
+                if generation == self.subs_gen && self.player_active
+                    && let Ok(list) = result
+                {
                     self.addon_subs = list
                         .into_iter()
                         .filter(|s| !s.url.trim().is_empty())
@@ -8099,6 +10794,7 @@ impl Ctl {
                     }
                 }
                 self.push_sync_state();
+                self.layout_bar(true, None);
             }
             Msg::UpdateChecked(res) => self.on_update_checked(res),
             Msg::UpdateInstalled(res) => self.on_update_installed(res),
@@ -8168,6 +10864,22 @@ impl Ctl {
             self.streams_dirty = false;
             self.rebuild_streams_model();
         }
+        if let Some(cols) = self.home_cols_pending.take()
+            && cols != self.home_cols
+        {
+            let prev = self.home_cols_now();
+            self.home_cols = cols;
+            // Skip the rebuild when every section still shows the same number
+            // of cards (for example the first report matching the estimate).
+            let changed = home_show_counts_change(
+                self.home_sections.values().map(|s| s.items.len()),
+                prev,
+                cols,
+            );
+            if changed {
+                self.rebuild_home();
+            }
+        }
         self.tick_player();
         if self.player_active && self.player_dur > 10.0 && self.play.is_some() {
             self.save_progress(false);
@@ -8198,6 +10910,8 @@ pub fn request_exit(_code: i32) {
 pub fn run() {
     crate::crash_log::install();
     let _ = tracing_subscriber::fmt::try_init();
+    // Dark native popup menus; must run before any window is created.
+    win::enable_dark_menus();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -8295,6 +11009,18 @@ pub fn run() {
             let _ = t.send(Msg::Bar(BarAct::SpeedPicked(id.to_string())));
         });
         let t = tx.clone();
+        bar.on_sources_picked(move |index| {
+            let _ = t.send(Msg::Bar(BarAct::SourcesPicked(index)));
+        });
+        let t = tx.clone();
+        bar.on_source_filter_picked(move |key| {
+            let _ = t.send(Msg::Bar(BarAct::SourcesFilterPicked(key.to_string())));
+        });
+        let t = tx.clone();
+        bar.on_sources_reload(move || {
+            let _ = t.send(Msg::Bar(BarAct::SourcesReload));
+        });
+        let t = tx.clone();
         bar.on_subtitle_delay(move |delta| {
             let _ = t.send(Msg::Bar(BarAct::SubDelay(delta as i64)));
         });
@@ -8348,16 +11074,21 @@ pub fn run() {
         Rc::new(VecModel::from(Vec::<CalendarEpisodeItem>::new()));
     let episodes_model: Rc<VecModel<EpisodeItem>> =
         Rc::new(VecModel::from(Vec::<EpisodeItem>::new()));
+    let detail_cast_model: Rc<VecModel<PersonItem>> =
+        Rc::new(VecModel::from(Vec::<PersonItem>::new()));
     let streams_model: Rc<VecModel<StreamItem>> = Rc::new(VecModel::from(Vec::<StreamItem>::new()));
     let streams_cats_model: Rc<VecModel<StreamCat>> =
         Rc::new(VecModel::from(Vec::<StreamCat>::new()));
     let home_grid = CardGrid::new();
     let search_grid = CardGrid::new();
     let library_grid = CardGrid::new();
+    let detail_grid = CardGrid::new();
     app.set_continue_cards(ModelRc::from(cw_model.clone()));
     app.set_home_continue_cards(ModelRc::from(home_cw_model.clone()));
     app.set_calendar_episodes(ModelRc::from(calendar_episode_model.clone()));
     app.set_detail_episodes(ModelRc::from(episodes_model.clone()));
+    app.set_detail_cast(ModelRc::from(detail_cast_model.clone()));
+    app.set_detail_extra_sections(detail_grid.model());
     app.set_stream_items(ModelRc::from(streams_model.clone()));
     app.set_streams_cats(ModelRc::from(streams_cats_model.clone()));
     app.set_home_sections(home_grid.model());
@@ -8409,6 +11140,8 @@ pub fn run() {
         home_loading: false,
         home_loaded: false,
         home_status: String::new(),
+        home_cols: 0,
+        home_cols_pending: None,
         home_continue_visible: true,
         home_continue_index: 0,
         home_all_hidden: false,
@@ -8416,12 +11149,14 @@ pub fn run() {
         has_enabled_addons: false,
         previews: HashMap::new(),
         cw_cards: BTreeMap::new(),
+        cw_stage: BTreeMap::new(),
         cw_by_key: HashMap::new(),
         cw_model,
         cw_items: Vec::new(),
         cw_urls: Vec::new(),
         cw_gen: 0,
         cw_pending: false,
+        cw_seeds_pending: false,
         home_cw_model,
         home_cw_items: Vec::new(),
         home_cw_urls: Vec::new(),
@@ -8461,6 +11196,8 @@ pub fn run() {
         library_items: Vec::new(),
         library_loading: false,
         library_status: String::new(),
+        library_query: String::new(),
+        library_sort: "added".to_string(),
         watched: HashSet::new(),
         library_ids: HashSet::new(),
         progress: HashMap::new(),
@@ -8479,6 +11216,10 @@ pub fn run() {
         episodes_model,
         episodes_items: Vec::new(),
         detail_backdrop_url: None,
+        detail_grid,
+        detail_cast_model,
+        detail_cast_entries: Vec::new(),
+        detail_meta: None,
         streams: Vec::new(),
         streams_model,
         streams_cats_model,
@@ -8488,6 +11229,15 @@ pub fn run() {
         streams_loading: false,
         streams_status: String::new(),
         streams_dirty: false,
+        play_target: None,
+        active_source: None,
+        sources_streams: Vec::new(),
+        sources_filter: String::new(),
+        sources_gen: SOURCES_SEARCH_GEN_BASE,
+        sources_loading: false,
+        sources_status: String::new(),
+        sources_scroll_row: 0,
+        sources_scroll_tick: 0,
         play: None,
         player_active: false,
         player_paused: false,
@@ -8503,6 +11253,8 @@ pub fn run() {
         player_subs: Vec::new(),
         external_sub_selected: None,
         addon_subs: Vec::new(),
+        active_play_headers: None,
+        subs_gen: 0,
         player_menu: 0,
         sub_delay_ms: 0,
         audio_sig: u64::MAX,
@@ -8513,8 +11265,11 @@ pub fn run() {
         sync_loading: false,
         sync_error: false,
         sync_captured_ms: None,
+        sync_applied_ms: None,
+        sync_selected_cue: None,
         sync_cues: Vec::new(),
         bar_visible: false,
+        inactive_bar: false,
         last_activity_seen: 0,
         last_cursor_pos: (0, 0),
         last_bar_geom: (0, 0, 0, 0),
@@ -8599,6 +11354,10 @@ pub fn run() {
             guard(|| c.borrow_mut().load_home(true));
         });
         let c = ctl.clone();
+        app.on_home_cols_changed(move |cols| {
+            guard(|| c.borrow_mut().on_home_cols_changed(cols));
+        });
+        let c = ctl.clone();
         app.on_continue_refresh(move || {
             guard(|| c.borrow_mut().refresh_cw());
         });
@@ -8647,6 +11406,14 @@ pub fn run() {
             guard(|| c.borrow_mut().load_library());
         });
         let c = ctl.clone();
+        app.on_library_query_changed(move |q| {
+            guard(|| c.borrow_mut().on_library_query_changed(&q));
+        });
+        let c = ctl.clone();
+        app.on_library_sort_picked(move |key| {
+            guard(|| c.borrow_mut().pick_library_sort(&key));
+        });
+        let c = ctl.clone();
         app.on_open_addons(move || {
             guard(|| c.borrow_mut().enter_page(PAGE_ADDONS));
         });
@@ -8665,6 +11432,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_search_history_clear(move || {
             guard(|| c.borrow_mut().on_search_history_clear());
+        });
+        let c = ctl.clone();
+        app.on_search_history_removed(move |q| {
+            guard(|| c.borrow_mut().on_search_history_removed(&q));
         });
         let c = ctl.clone();
         app.on_search_query_changed(move |q| {
@@ -8693,6 +11464,26 @@ pub fn run() {
         let c = ctl.clone();
         app.on_detail_episode_picked(move |key| {
             guard(|| c.borrow_mut().pick_episode(&key));
+        });
+        let c = ctl.clone();
+        app.on_detail_episode_watched(move |key| {
+            guard(|| c.borrow_mut().toggle_detail_episode_watched(&key));
+        });
+        let c = ctl.clone();
+        app.on_card_context_action(move |key, action| {
+            guard(|| c.borrow_mut().card_context_action(&key, &action));
+        });
+        let c = ctl.clone();
+        app.on_episode_context_action(move |key, action| {
+            guard(|| c.borrow_mut().episode_context_action(&key, &action));
+        });
+        let c = ctl.clone();
+        app.on_detail_trailer_picked(move |key| {
+            guard(|| c.borrow_mut().on_detail_trailer(&key));
+        });
+        let c = ctl.clone();
+        app.on_detail_card_picked(move |key| {
+            guard(|| c.borrow_mut().on_card_picked(&key));
         });
         let c = ctl.clone();
         app.on_streams_back(move || {
@@ -8741,6 +11532,53 @@ pub fn run() {
         let c = ctl.clone();
         app.on_calendar_include_library_toggle(move || {
             guard(|| c.borrow_mut().toggle_calendar_include_library());
+        });
+        let c = ctl.clone();
+        app.on_settings_save_services(move |tmdb_key, mdblist_key| {
+            guard(|| c.borrow_mut().save_services(&tmdb_key, &mdblist_key));
+        });
+        let c = ctl.clone();
+        app.on_settings_save_playback(move |audio, sub, audio2, sub2, path| {
+            guard(|| {
+                c.borrow_mut()
+                    .save_playback_fields(&audio, &sub, &audio2, &sub2, &path)
+            });
+        });
+        let c = ctl.clone();
+        app.on_subtitle_size_picked(move |size| {
+            guard(|| c.borrow_mut().pick_subtitle_size(&size));
+        });
+        let c = ctl.clone();
+        app.on_subtitle_bold_toggle(move || {
+            guard(|| c.borrow_mut().toggle_subtitle_bold());
+        });
+        let c = ctl.clone();
+        app.on_subtitle_outline_toggle(move || {
+            guard(|| c.borrow_mut().toggle_subtitle_outline());
+        });
+        let c = ctl.clone();
+        app.on_subtitle_shadow_toggle(move || {
+            guard(|| c.borrow_mut().toggle_subtitle_shadow());
+        });
+        let c = ctl.clone();
+        app.on_auto_subtitle_toggle(move || {
+            guard(|| c.borrow_mut().toggle_auto_subtitle());
+        });
+        let c = ctl.clone();
+        app.on_subtitle_sdh_toggle(move || {
+            guard(|| c.borrow_mut().toggle_subtitle_strip_sdh());
+        });
+        let c = ctl.clone();
+        app.on_next_episode_toggle(move || {
+            guard(|| c.borrow_mut().toggle_next_episode());
+        });
+        let c = ctl.clone();
+        app.on_external_player_toggle(move || {
+            guard(|| c.borrow_mut().toggle_external_player());
+        });
+        let c = ctl.clone();
+        app.on_night_mode_picked(move |mode| {
+            guard(|| c.borrow_mut().pick_night_mode(&mode));
         });
         let c = ctl.clone();
         app.on_home_layout_move(move |key, delta| {
@@ -9014,6 +11852,264 @@ mod calendar_tests {
 }
 
 #[cfg(test)]
+mod cw_badge_tests {
+    use super::{
+        CW_BADGE_DARK, CW_BADGE_NEW_EPISODE, CW_BADGE_NEW_SEASON, CW_RELEASE_ALERT_WINDOW_MS,
+        CwCardDto, cw_airs_label, cw_badge, cw_time_left_label, days_from_civil, format_short_date,
+        utc_day_of,
+    };
+
+    fn card(kind: &str, progress_percent: u8) -> CwCardDto {
+        CwCardDto {
+            content_id: "tt1".to_string(),
+            content_type: "series".to_string(),
+            video_id: "tt1:1:2".to_string(),
+            season: Some(1),
+            episode: Some(2),
+            title: "Show".to_string(),
+            episode_title: Some("Two".to_string()),
+            artwork: None,
+            poster: None,
+            background: None,
+            progress_percent,
+            remaining_minutes: None,
+            position_ms: 0,
+            last_watched: 0,
+            detail_id: "tt1".to_string(),
+            kind: kind.to_string(),
+            released_ms: None,
+            seed_at: 0,
+            seed_season: Some(1),
+        }
+    }
+
+    #[test]
+    fn progress_badges_show_time_left_in_danish_and_english() {
+        assert_eq!(cw_time_left_label(37, false), "37 min tilbage");
+        assert_eq!(cw_time_left_label(37, true), "37m left");
+        assert_eq!(cw_time_left_label(99, false), "1 t 39 min tilbage");
+        assert_eq!(cw_time_left_label(99, true), "1h 39m left");
+        // Whole hours keep the minutes like the official strings.
+        assert_eq!(cw_time_left_label(60, false), "1 t 0 min tilbage");
+        assert_eq!(cw_time_left_label(60, true), "1h 0m left");
+        assert_eq!(cw_time_left_label(0, false), "1 min tilbage");
+        let mut c = card("progress", 42);
+        c.remaining_minutes = Some(37);
+        let today = days_from_civil(2026, 12, 24);
+        assert_eq!(
+            cw_badge(&c, false, 0, today, None),
+            ("37 min tilbage".to_string(), CW_BADGE_DARK)
+        );
+        assert_eq!(
+            cw_badge(&c, true, 0, today, None),
+            ("37m left".to_string(), CW_BADGE_DARK)
+        );
+        // Unknown duration shows no badge (never a percentage).
+        c.remaining_minutes = None;
+        assert_eq!(cw_badge(&c, false, 0, today, None), (String::new(), CW_BADGE_DARK));
+        assert_eq!(cw_badge(&c, true, 0, today, None), (String::new(), CW_BADGE_DARK));
+        c.remaining_minutes = Some(0);
+        assert_eq!(cw_badge(&c, false, 0, today, None), (String::new(), CW_BADGE_DARK));
+    }
+
+    #[test]
+    fn next_up_badges_handle_release_alert_air_date_and_fallback() {
+        let today = days_from_civil(2026, 12, 24);
+        let now = today * 86_400_000 + 12 * 3_600_000;
+        let mut c = card("next", 0);
+        // Default: "Næste"/"Next Up".
+        assert_eq!(
+            cw_badge(&c, false, now, today, None),
+            ("Næste".to_string(), CW_BADGE_DARK)
+        );
+        assert_eq!(
+            cw_badge(&c, true, now, today, None),
+            ("Next Up".to_string(), CW_BADGE_DARK)
+        );
+        // Release alert: blue "Nyt afsnit" / "New Episode" when the episode
+        // aired after the seed was finished and less than 60 days ago.
+        c.seed_at = now - 5 * 86_400_000;
+        c.released_ms = Some(now - 86_400_000);
+        assert_eq!(
+            cw_badge(&c, false, now, today, Some(today - 1)),
+            ("Nyt afsnit".to_string(), CW_BADGE_NEW_EPISODE)
+        );
+        assert_eq!(
+            cw_badge(&c, true, now, today, Some(today - 1)),
+            ("New Episode".to_string(), CW_BADGE_NEW_EPISODE)
+        );
+        // A new-season next episode gets amber "Ny sæson" / "New Season".
+        c.season = Some(2);
+        assert_eq!(
+            cw_badge(&c, false, now, today, Some(today - 1)),
+            ("Ny sæson".to_string(), CW_BADGE_NEW_SEASON)
+        );
+        assert_eq!(
+            cw_badge(&c, true, now, today, Some(today - 1)),
+            ("New Season".to_string(), CW_BADGE_NEW_SEASON)
+        );
+        c.season = Some(1);
+        // Exactly 60 days after release the alert is gone (official window);
+        // one millisecond inside it is still an alert. The seed was finished
+        // before the release, as the release must follow the seed.
+        c.seed_at = now - 70 * 86_400_000;
+        c.released_ms = Some(now - CW_RELEASE_ALERT_WINDOW_MS);
+        assert_eq!(
+            cw_badge(&c, true, now, today, None),
+            ("Next Up".to_string(), CW_BADGE_DARK)
+        );
+        c.released_ms = Some(now - CW_RELEASE_ALERT_WINDOW_MS + 1);
+        assert_eq!(
+            cw_badge(&c, true, now, today, None),
+            ("New Episode".to_string(), CW_BADGE_NEW_EPISODE)
+        );
+        // Released before the seed was finished: no alert.
+        c.seed_at = now - 86_400_000 + 1;
+        c.released_ms = Some(now - 86_400_000);
+        assert_eq!(
+            cw_badge(&c, false, now, today, None),
+            ("Næste".to_string(), CW_BADGE_DARK)
+        );
+        // The badge is computed from the air time at display time: the same
+        // card switches from "Airs today" to "Nyt afsnit" when it airs.
+        c.seed_at = now - 86_400_000;
+        let airs_later = now + 3_600_000;
+        c.released_ms = Some(airs_later);
+        assert_eq!(
+            cw_badge(&c, true, airs_later - 1, today, Some(today)).0,
+            "Airs today"
+        );
+        assert_eq!(
+            cw_badge(&c, true, airs_later, today, Some(today)),
+            ("New Episode".to_string(), CW_BADGE_NEW_EPISODE)
+        );
+        // Upcoming air date: "Udsendes 21. jan. 2027" / "Airs 21 Jan 2027".
+        let release = days_from_civil(2027, 1, 21);
+        c.released_ms = Some(release * 86_400_000);
+        assert_eq!(
+            cw_badge(&c, false, now, today, Some(release)),
+            ("Udsendes 21. jan. 2027".to_string(), CW_BADGE_DARK)
+        );
+        assert_eq!(
+            cw_badge(&c, true, now, today, Some(release)),
+            ("Airs 21 Jan 2027".to_string(), CW_BADGE_DARK)
+        );
+        // Same-year dates more than a week away leave out the year.
+        let mid_year = days_from_civil(2026, 6, 1);
+        let mid_now = mid_year * 86_400_000 + 12 * 3_600_000;
+        let same_year = days_from_civil(2026, 12, 31);
+        c.released_ms = Some(same_year * 86_400_000);
+        assert_eq!(
+            cw_badge(&c, true, mid_now, mid_year, Some(same_year)).0,
+            "Airs 31 Dec"
+        );
+        assert_eq!(
+            cw_badge(&c, false, mid_now, mid_year, Some(same_year)).0,
+            "Udsendes 31. dec."
+        );
+        c.released_ms = Some(now + 3_600_000);
+        assert_eq!(
+            cw_badge(&c, false, now, today, Some(today)).0,
+            "Udsendes i dag"
+        );
+        c.released_ms = Some((today + 1) * 86_400_000);
+        assert_eq!(
+            cw_badge(&c, true, now, today, Some(today + 1)).0,
+            "Airs tomorrow"
+        );
+        c.released_ms = Some((today + 3) * 86_400_000);
+        assert_eq!(
+            cw_badge(&c, false, now, today, Some(today + 3)).0,
+            "Udsendes om 3 dage"
+        );
+        assert_eq!(
+            cw_badge(&c, true, now, today, Some(today + 3)).0,
+            "Airs in 3 days"
+        );
+        // An aired date without a release alert falls back to "Næste".
+        c.seed_at = now - 12 * 3_600_000;
+        c.released_ms = Some(now - 86_400_000);
+        assert_eq!(
+            cw_badge(&c, false, now, today, Some(today - 1)),
+            ("Næste".to_string(), CW_BADGE_DARK)
+        );
+        // Date-only air dates stay on their UTC calendar day in every zone.
+        assert_eq!(utc_day_of(release * 86_400_000), release);
+        // Direct helpers.
+        assert_eq!(cw_airs_label(false, today - 1, today), None);
+        assert_eq!(format_short_date(false, release, today), "21. jan. 2027");
+    }
+
+    #[test]
+    fn done_badge_stays_watched() {
+        let today = days_from_civil(2026, 12, 24);
+        let c = card("done", 0);
+        assert_eq!(
+            cw_badge(&c, false, 0, today, None),
+            ("Set".to_string(), CW_BADGE_DARK)
+        );
+        assert_eq!(
+            cw_badge(&c, true, 0, today, None),
+            ("Watched".to_string(), CW_BADGE_DARK)
+        );
+    }
+}
+
+#[cfg(test)]
+mod home_grid_tests {
+    use super::{home_cols_for_window, home_section_show_count, home_show_counts_change};
+
+    #[test]
+    fn show_count_completes_the_last_row_with_extra_titles() {
+        // 20 base titles in 11 columns: 9 left over, so show 22 (two full rows).
+        assert_eq!(home_section_show_count(50, 11), 22);
+        assert_eq!(home_section_show_count(50, 12), 24);
+        assert_eq!(home_section_show_count(50, 10), 20);
+        assert_eq!(home_section_show_count(50, 9), 27);
+        assert_eq!(home_section_show_count(50, 3), 21);
+        assert_eq!(home_section_show_count(50, 2), 20);
+        assert_eq!(home_section_show_count(50, 1), 20);
+        assert_eq!(home_section_show_count(50, 18), 36);
+        // Catalogs with fewer than 20 titles show all of them.
+        assert_eq!(home_section_show_count(17, 11), 17);
+        assert_eq!(home_section_show_count(7, 5), 7);
+        // Not enough extra titles to complete the row: show all available.
+        assert_eq!(home_section_show_count(21, 11), 21);
+        assert_eq!(home_section_show_count(0, 11), 0);
+    }
+
+    #[test]
+    fn window_width_estimate_matches_home_view_columns() {
+        // 2560 logical px (3840 at 150 %): 232 sidebar, 64 padding, 14 scrollbar.
+        assert_eq!(home_cols_for_window(2560.0), 11);
+        assert_eq!(home_cols_for_window(1280.0), 5);
+        assert_eq!(home_cols_for_window(960.0), 3);
+        // Never zero columns, even before the window has a size.
+        assert_eq!(home_cols_for_window(0.0), 1);
+        // card-w breakpoints: 900 px view = 176 px cards, 899 px = 160 px;
+        // 700 px view = 160 px cards, 699 px = 140 px.
+        assert_eq!(home_cols_for_window(232.0 + 900.0), 4);
+        assert_eq!(home_cols_for_window(1180.0), 4);
+        assert_eq!(home_cols_for_window(232.0 + 700.0), 3);
+        assert_eq!(home_cols_for_window(232.0 + 699.0), 4);
+    }
+
+    #[test]
+    fn show_counts_change_only_when_a_section_count_differs() {
+        // 11 → 12 columns: 22 → 24 cards in a 50-title section.
+        assert!(home_show_counts_change([50usize].into_iter(), 11, 12));
+        // 5 → 10 columns: both show 20 cards, so no rebuild is needed.
+        assert!(!home_show_counts_change([50usize].into_iter(), 5, 10));
+        // A catalog with 17 titles shows all 17 in both layouts.
+        assert!(!home_show_counts_change([17usize].into_iter(), 5, 3));
+        // One section needing a rebuild is enough.
+        assert!(home_show_counts_change([50usize, 17].into_iter(), 11, 12));
+        assert!(!home_show_counts_change([0usize].into_iter(), 5, 10));
+        assert!(!home_show_counts_change(std::iter::empty(), 5, 10));
+    }
+}
+
+#[cfg(test)]
 mod account_tests {
     use super::Ctl;
 
@@ -9042,5 +12138,463 @@ mod floppy_status_tests {
         assert!(!floppy_diag_is_clean(1, 0, None));
         assert!(!floppy_diag_is_clean(0, 2, None));
         assert!(!floppy_diag_is_clean(0, 0, Some("server error")));
+    }
+}
+
+#[cfg(test)]
+mod subtitle_label_tests {
+    use super::subtitle_language_label;
+
+    #[test]
+    fn subtitle_language_labels_cover_codes_and_fallback() {
+        assert_eq!(subtitle_language_label("eng", false), "Engelsk");
+        assert_eq!(subtitle_language_label("eng", true), "English");
+        assert_eq!(subtitle_language_label("dan", false), "Dansk");
+        assert_eq!(subtitle_language_label("pob", false), "Portugisisk (BR)");
+        assert_eq!(subtitle_language_label("spl", true), "Spanish (Latin America)");
+        assert_eq!(subtitle_language_label("zht", false), "Kinesisk (traditionelt)");
+        assert_eq!(subtitle_language_label("zhc", true), "Chinese (Cantonese)");
+        assert_eq!(subtitle_language_label("est", false), "Estisk");
+        assert_eq!(subtitle_language_label("azb", false), "Sydaserbajdsjansk");
+        assert_eq!(subtitle_language_label("ger", true), "German");
+        assert_eq!(subtitle_language_label("zh-hant", false), "ZH-HANT");
+        assert_eq!(subtitle_language_label("  ", false), "");
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::{progress_snapshot_changed, should_adopt_remote_progress};
+    use crate::WatchProgressSyncEntry;
+
+    fn entry(pos: i64, dur: i64, last: i64) -> WatchProgressSyncEntry {
+        WatchProgressSyncEntry {
+            content_id: "tt1".into(),
+            content_type: "series".into(),
+            video_id: "tt1:1:2".into(),
+            season: Some(1),
+            episode: Some(2),
+            position: pos,
+            duration: dur,
+            last_watched: last,
+            progress_key: "tt1_s1e2".into(),
+        }
+    }
+
+    #[test]
+    fn remote_progress_is_adopted_only_when_further_and_unfinished() {
+        // Paused at 60 s, another player reached 120 s.
+        assert!(should_adopt_remote_progress(60_000, 60_000, 120_000, 600_000));
+        // Same position or only tiny jitter is not adopted.
+        assert!(!should_adopt_remote_progress(60_000, 60_000, 61_000, 600_000));
+        // Completed progress is not adopted mid-playback.
+        assert!(!should_adopt_remote_progress(60_000, 60_000, 560_000, 600_000));
+        // Progress behind the current position is not adopted.
+        assert!(!should_adopt_remote_progress(200_000, 200_000, 190_000, 600_000));
+    }
+
+    #[test]
+    fn unchanged_snapshot_does_not_refresh_timestamp() {
+        let base = entry(60_000, 600_000, 100);
+        let same = entry(60_000, 600_000, 999);
+        assert!(!progress_snapshot_changed(Some(&base), &same));
+        let moved = entry(90_000, 600_000, 999);
+        assert!(progress_snapshot_changed(Some(&base), &moved));
+        let other_ep = WatchProgressSyncEntry {
+            episode: Some(3),
+            ..moved.clone()
+        };
+        assert!(progress_snapshot_changed(Some(&base), &other_ep));
+        assert!(progress_snapshot_changed(None, &same));
+    }
+}
+
+#[cfg(test)]
+mod player_sources_tests {
+    use super::{
+        PlayTarget, StreamChoice, current_source_index, resolved_play_start,
+        source_context_label, source_provider_options, source_row_text,
+    };
+
+    fn choice(addon: &str, provider: &str, name: &str, detail: &str, url: &str) -> StreamChoice {
+        StreamChoice {
+            addon_id: addon.to_string(),
+            addon_order: 0,
+            provider: provider.to_string(),
+            name: name.to_string(),
+            detail: detail.to_string(),
+            meta: String::new(),
+            quality: "1080p",
+            playable: !url.is_empty(),
+            url: url.to_string(),
+            headers: None,
+            binge_group: None,
+            sub_hash: None,
+            sub_size: None,
+            sub_filename: None,
+        }
+    }
+
+    #[test]
+    fn current_source_matches_url_then_unique_identity() {
+        let streams = vec![
+            choice("a", "Alpha", "Release One", "detail one", "https://a/1"),
+            choice("b", "Beta", "Release Two", "detail two", "https://b/2"),
+        ];
+        let by_url = choice("b", "Beta", "Release Two", "detail two", "https://b/2");
+        assert_eq!(current_source_index(&streams, Some(&by_url)), Some(1));
+        // The addon may issue a fresh URL; provider + name + detail still match.
+        let fresh_url = choice("a", "Alpha", "Release One", "detail one", "https://a/1?new");
+        assert_eq!(current_source_index(&streams, Some(&fresh_url)), Some(0));
+        let other = choice("a", "Alpha", "Release One", "detail one", "https://a/other");
+        assert_eq!(current_source_index(&streams, Some(&other)), Some(0));
+        let unknown = choice("c", "Gamma", "Release Three", "detail three", "https://c/3");
+        assert_eq!(current_source_index(&streams, Some(&unknown)), None);
+        assert_eq!(current_source_index(&streams, None), None);
+
+        let duplicated = vec![
+            choice("a", "Alpha", "Same", "detail", "https://a/1"),
+            choice("a", "Alpha", "Same", "detail", "https://a/2"),
+        ];
+        let renamed = choice("a", "Alpha", "Same", "detail", "https://a/new");
+        assert_eq!(current_source_index(&duplicated, Some(&renamed)), None);
+    }
+
+    #[test]
+    fn source_provider_options_are_distinct_in_list_order() {
+        let streams = vec![
+            choice("p2", "Provider Two", "A", "", "u1"),
+            choice("p1", "Provider One", "B", "", "u2"),
+            choice("p2", "Provider Two", "C", "", "u3"),
+            choice("", "Legacy Addon", "D", "", "u4"),
+        ];
+        assert_eq!(
+            source_provider_options(&streams),
+            vec![
+                ("p2".to_string(), "Provider Two".to_string()),
+                ("p1".to_string(), "Provider One".to_string()),
+                ("Legacy Addon".to_string(), "Legacy Addon".to_string()),
+            ]
+        );
+    }
+
+    fn target(season: Option<i32>, episode: Option<i32>, ep_title: &str) -> PlayTarget {
+        PlayTarget {
+            content_id: "tt1".to_string(),
+            media_type: "series".to_string(),
+            video_id: "tt1:1:2".to_string(),
+            play_id: "tt1:1:2".to_string(),
+            tmdb_id: None,
+            season,
+            episode,
+            title: "Series Title".to_string(),
+            episode_title: ep_title.to_string(),
+            start_secs: None,
+        }
+    }
+
+    #[test]
+    fn source_row_text_collapses_multiline_details() {
+        assert_eq!(
+            source_row_text("Beta 1080p\nB-stream\n  Tredje   kilde "),
+            "Beta 1080p B-stream Tredje kilde"
+        );
+        assert_eq!(source_row_text(""), "");
+    }
+
+    #[test]
+    fn source_context_shows_episode_code_and_title_or_movie_title() {
+        assert_eq!(
+            source_context_label(&target(Some(1), Some(2), "Pilot")),
+            "S1E2 • Pilot"
+        );
+        assert_eq!(source_context_label(&target(Some(1), Some(2), "")), "S1E2");
+        assert_eq!(source_context_label(&target(None, None, "")), "Series Title");
+    }
+
+    #[test]
+    fn play_start_respects_forced_start_and_explicit_zero() {
+        assert_eq!(resolved_play_start(Some(0.0), Some(30.0), None), None);
+        assert_eq!(resolved_play_start(None, Some(30.0), None), Some(30.0));
+        assert_eq!(resolved_play_start(None, None, None), None);
+        // Switching source keeps the exact current position, even near the end.
+        assert_eq!(resolved_play_start(Some(0.0), Some(30.0), Some(120.0)), Some(120.0));
+        assert_eq!(resolved_play_start(None, Some(30.0), Some(0.4)), None);
+    }
+}
+
+#[cfg(test)]
+mod player_bar_tests {
+    use super::{player_bar_idle_hidden, player_cursor_activity};
+
+    #[test]
+    fn cursor_activity_requires_movement_on_the_player() {
+        assert!(player_cursor_activity(true, true));
+        assert!(!player_cursor_activity(false, true));
+        assert!(!player_cursor_activity(true, false));
+        assert!(!player_cursor_activity(false, false));
+    }
+
+    #[test]
+    fn bar_hides_after_idle_but_not_while_interacting() {
+        assert!(!player_bar_idle_hidden(4000, false, false, false, false));
+        assert!(player_bar_idle_hidden(4001, false, false, false, false));
+        assert!(!player_bar_idle_hidden(9000, true, false, false, false));
+        assert!(!player_bar_idle_hidden(9000, false, true, false, false));
+        assert!(!player_bar_idle_hidden(9000, false, false, true, false));
+        assert!(!player_bar_idle_hidden(9000, false, false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod auto_sync_tests {
+    use super::{auto_sync_delay_ms, nearest_cue_indices};
+    use crate::player_assets::SubtitleCueItem;
+
+    fn cue(time_ms: i64) -> SubtitleCueItem {
+        SubtitleCueItem {
+            index: 0,
+            time_ms,
+            time_label: String::new(),
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn nearest_cues_sort_by_distance_and_limit() {
+        let cues = vec![
+            cue(1_000),
+            cue(4_000),
+            cue(8_000),
+            cue(12_000),
+            cue(16_000),
+            cue(20_000),
+        ];
+        assert_eq!(nearest_cue_indices(&cues, 5_000, 5), vec![1, 2, 0, 3, 4]);
+        assert_eq!(nearest_cue_indices(&[], 5_000, 5), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn auto_sync_delay_compensates_and_clamps() {
+        assert_eq!(auto_sync_delay_ms(6_600, 4_000), 2_300);
+        assert_eq!(auto_sync_delay_ms(0, 0), -300);
+        assert_eq!(auto_sync_delay_ms(70_000, 0), 60_000);
+        assert_eq!(auto_sync_delay_ms(0, 120_000), -60_000);
+    }
+}
+
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::{
+        CardContextGoal, CardGrid, CardItem, card_content_type, card_context_goal, watched_goal,
+    };
+    use slint::SharedString;
+    use std::collections::HashSet;
+
+    #[test]
+    fn card_context_actions_are_explicit_goals() {
+        assert_eq!(
+            card_context_goal("watch"),
+            Some(CardContextGoal::SetWatched(true))
+        );
+        assert_eq!(
+            card_context_goal("unwatch"),
+            Some(CardContextGoal::SetWatched(false))
+        );
+        assert_eq!(
+            card_context_goal("library"),
+            Some(CardContextGoal::SetLibrary(true))
+        );
+        assert_eq!(
+            card_context_goal("unlibrary"),
+            Some(CardContextGoal::SetLibrary(false))
+        );
+        assert_eq!(card_context_goal("toggle"), None);
+        assert_eq!(card_context_goal(""), None);
+    }
+
+    #[test]
+    fn watched_goal_rejects_other_actions() {
+        assert_eq!(watched_goal("watch"), Some(true));
+        assert_eq!(watched_goal("unwatch"), Some(false));
+        assert_eq!(watched_goal("remove"), None);
+    }
+
+    #[test]
+    fn card_content_type_normalizes_tv_to_series() {
+        assert_eq!(card_content_type("series"), "series");
+        assert_eq!(card_content_type("tv"), "series");
+        assert_eq!(card_content_type("TV"), "series");
+        assert_eq!(card_content_type("movie"), "movie");
+        assert_eq!(card_content_type(""), "movie");
+    }
+
+    #[test]
+    fn card_grid_set_in_library_updates_only_library_cards() {
+        let mut grid = CardGrid::new();
+        let card = |key: &str| CardItem {
+            key: SharedString::from(key.to_string()),
+            title: SharedString::from("T"),
+            caption: SharedString::default(),
+            image: slint::Image::default(),
+            progress: 0.0,
+            badge: SharedString::default(),
+            watched: false,
+            in_library: false,
+        };
+        grid.push_section(
+            "Film".into(),
+            String::new(),
+            vec![card("m|movie|tt1"), card("m|series|tt2")],
+            vec![None, None],
+        );
+        let ids: HashSet<String> = ["tt2".to_string()].into_iter().collect();
+        grid.set_in_library(&ids);
+        assert!(!grid.sections[0].items[0].in_library);
+        assert!(grid.sections[0].items[1].in_library);
+    }
+}
+
+#[cfg(test)]
+mod detail_extras_tests {
+    use super::{detail_crew_line, detail_facts_line, detail_rating_pill};
+    use serde_json::json;
+
+    #[test]
+    fn facts_line_localizes_status_and_limits_studios() {
+        let meta = json!({
+            "country": "US",
+            "ageRating": "TV-MA",
+            "status": "Returning Series",
+            "networks": "HBO, Max, Other"
+        });
+        assert_eq!(
+            detail_facts_line(&meta, true, false),
+            "US · TV-MA · Fortsætter · HBO, Max"
+        );
+        assert_eq!(
+            detail_facts_line(&meta, true, true),
+            "US · TV-MA · Returning Series · HBO, Max"
+        );
+        let movie = json!({"production": "Studio A, Studio B", "status": "Released"});
+        assert_eq!(
+            detail_facts_line(&movie, false, false),
+            "Udgivet · Studio A, Studio B"
+        );
+    }
+
+    #[test]
+    fn crew_line_uses_creator_for_series_and_skips_duplicate_writers() {
+        let series = json!({"director": ["Vince Gilligan"], "writers": ["Vince Gilligan"]});
+        assert_eq!(detail_crew_line(&series, true, false), "Skabt af Vince Gilligan");
+        assert_eq!(detail_crew_line(&series, true, true), "Created by Vince Gilligan");
+        let movie = json!({"director": ["A"], "writers": ["B", "C"]});
+        assert_eq!(
+            detail_crew_line(&movie, false, false),
+            "Instrueret af A · Skrevet af B, C"
+        );
+        // Cinemeta shape: a single director string and a comma separated writer list.
+        let cinemeta = json!({"director": ["Denis Villeneuve"], "writer": "Jon Spaihts, Eric Roth"});
+        assert_eq!(
+            detail_crew_line(&cinemeta, false, false),
+            "Instrueret af Denis Villeneuve · Skrevet af Jon Spaihts, Eric Roth"
+        );
+        assert_eq!(detail_crew_line(&json!({}), false, true), "");
+    }
+
+    #[test]
+    fn rating_pills_format_sources_and_percentages() {
+        assert_eq!(
+            detail_rating_pill("imdb", 8.24, 10.0, false),
+            Some(("IMDb".to_string(), "8.2".to_string()))
+        );
+        assert_eq!(
+            detail_rating_pill("metacritic", 74.0, 100.0, false),
+            Some(("Metacritic".to_string(), "74%".to_string()))
+        );
+        assert_eq!(
+            detail_rating_pill("audience", 85.0, 100.0, true),
+            Some(("Audience".to_string(), "85%".to_string()))
+        );
+        assert_eq!(
+            detail_rating_pill("audience", 85.0, 100.0, false),
+            Some(("Publikum".to_string(), "85%".to_string()))
+        );
+        assert_eq!(detail_rating_pill("imdb", 11.0, 10.0, false), None);
+        assert_eq!(detail_rating_pill("", 5.0, 10.0, false), None);
+    }
+}
+
+
+#[cfg(test)]
+mod playback_library_tests {
+    use super::{
+        danish_sort_key, library_card_caption, library_matches_query, normalize_library_sort,
+        normalize_subtitle_size, parse_rating, parse_year,
+    };
+    use serde_json::json;
+
+    fn matches(title: &str, query: &str) -> bool {
+        library_matches_query(&title.to_lowercase(), &query.trim().to_lowercase())
+    }
+
+    #[test]
+    fn library_search_matches_title_case_insensitively() {
+        assert!(matches("Dune: Part Two", ""));
+        assert!(matches("Dune: Part Two", "   "));
+        assert!(matches("Dune: Part Two", "  part "));
+        assert!(matches("Dune: Part Two", "DUNE"));
+        assert!(!matches("Dune: Part Two", "avatar"));
+    }
+
+    #[test]
+    fn danish_sort_places_ae_oe_aa_after_z() {
+        let mut titles = vec!["År i skoven", "Æble", "Øje", "Zebra", "Alfa"];
+        titles.sort_by_key(|t| danish_sort_key(&t.to_lowercase()));
+        assert_eq!(
+            titles,
+            vec!["Alfa", "Zebra", "Æble", "Øje", "År i skoven"]
+        );
+    }
+
+    #[test]
+    fn library_sort_only_accepts_known_modes() {
+        assert_eq!(normalize_library_sort("title"), "title");
+        assert_eq!(normalize_library_sort(" title "), "title");
+        assert_eq!(normalize_library_sort("year"), "year");
+        assert_eq!(normalize_library_sort("rating"), "rating");
+        assert_eq!(normalize_library_sort("added"), "added");
+        assert_eq!(normalize_library_sort("something"), "added");
+    }
+
+    #[test]
+    fn library_year_and_rating_parse_from_stored_fields() {
+        assert_eq!(parse_year("2021–"), Some(2021));
+        assert_eq!(parse_year("2023-05-01"), Some(2023));
+        assert_eq!(parse_year("Blade Runner 2049 (2017)"), Some(2017));
+        assert_eq!(parse_year("S1 E2"), None);
+        assert_eq!(parse_year("999"), None);
+        assert_eq!(library_card_caption(Some(7.9), Some(2021)), "★ 7.9 · 2021");
+        assert_eq!(library_card_caption(Some(8.0), None), "★ 8.0");
+        assert_eq!(library_card_caption(None, Some(2019)), "2019");
+        assert_eq!(library_card_caption(None, None), "");
+        let r = parse_rating(Some(&json!("8.2")));
+        assert_eq!(r, Some(8.2));
+        let r = parse_rating(Some(&json!("7,5")));
+        assert_eq!(r, Some(7.5));
+        let r = parse_rating(Some(&json!(0)));
+        assert_eq!(r, None);
+        assert_eq!(parse_rating(None), None);
+    }
+
+    #[test]
+    fn subtitle_size_presets_snap_to_known_values() {
+        assert_eq!(normalize_subtitle_size(16.0), "16");
+        assert_eq!(normalize_subtitle_size(20.0), "20");
+        assert_eq!(normalize_subtitle_size(24.0), "24");
+        assert_eq!(normalize_subtitle_size(28.0), "28");
+        assert_eq!(normalize_subtitle_size(21.0), "20");
+        assert_eq!(normalize_subtitle_size(0.0), "20");
     }
 }

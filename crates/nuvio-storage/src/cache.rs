@@ -91,6 +91,32 @@ impl CacheStore {
         Ok(Some(entry.payload))
     }
 
+    /// Reads a cached payload without deleting or rewriting the entry when it
+    /// has expired. Read-only snapshot paths use this so a burst of expired
+    /// keys does not become a burst of blocking write commits.
+    pub fn peek(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let table = read_txn
+            .open_table(CACHE_TABLE)
+            .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let Some(guard) = table
+            .get(key)
+            .map_err(|e| StorageError::Redb(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let entry: CacheEntry = serde_json::from_slice(guard.value())?;
+        if let Some(exp) = entry.expires_at_epoch_secs
+            && now_secs() > exp
+        {
+            return Ok(None);
+        }
+        Ok(Some(entry.payload))
+    }
+
     pub fn remove(&self, key: &str) -> Result<()> {
         let write_txn = self
             .db

@@ -47,6 +47,10 @@ use crate::bridge::app_handle;
 
 const HOME_CATALOG_FRESH_SECS: u64 = 900;
 const HOME_CATALOG_CACHE_TTL_SECS: u64 = 24 * 3600;
+/// Meta previews kept per Home catalog section. Cinemeta returns 50 per
+/// catalog; keeping the whole page lets the Home grid fill the last row on
+/// wide windows instead of stopping at 20 cards.
+const HOME_SECTION_MAX_ITEMS: usize = 50;
 const DISCOVER_PAGE_CACHE_TTL_SECS: u64 = 1800;
 const WATCHED_PULL_PAGE_SIZE: i32 = 900;
 const WATCHED_DELTA_PAGE_SIZE: i32 = 900;
@@ -76,6 +80,16 @@ const NEXT_UP_ROLLOVER_MAX_MS: i64 = 7 * 24 * 3600 * 1000;
 /// Addon `/meta` cache used by Continue Watching (episode lists and dates
 /// barely change, so a few hours keeps Next Up fresh without refetching).
 const CONTINUE_META_CACHE_TTL_SECS: u64 = 6 * 3600;
+/// Long-lived copy of the last known `/meta` per id: it lets the Continue
+/// snapshot render complete cards after the freshness cache expires while the
+/// metadata revalidates in the background.
+const CONTINUE_META_LAST_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Resolved finished-series seeds (Next Up / finished lookups) kept this long,
+/// so the card layout is known from cache. Older entries still define the
+/// layout and are revalidated in the background.
+const CONTINUE_SEED_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Seed resolutions older than this are refreshed in the background.
+const CONTINUE_SEED_FRESH_SECS: u64 = 6 * 3600;
 /// Calendar page: most series to ask for at once.
 pub(crate) const CALENDAR_MAX_SERIES: usize = 60;
 /// Concurrent addon `/meta` lookups while building the calendar.
@@ -598,7 +612,7 @@ struct SearchDoneEvent {
     total: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct ContinueWatchingCard {
     content_id: String,
     content_type: String,
@@ -623,8 +637,73 @@ struct ContinueWatchingCard {
     /// "progress": unfinished playback (the default).
     /// "next": next episode after a finished episode (Next Up).
     /// "done": recently finished/caught-up series (no next episode yet).
+    #[serde(default = "default_cw_kind")]
+    kind: String,
+    /// Air date of a Next Up episode (Unix ms), used for the "Udsendes ..."
+    /// / "Airs ..." badge while the episode is still upcoming.
     #[serde(default)]
-    kind: &'static str,
+    released_ms: Option<i64>,
+    /// Unix ms when the finished seed episode was watched. The UI derives the
+    /// release-alert badge at display time from this, so cached cards flip to
+    /// "Nyt afsnit" as soon as the episode airs.
+    #[serde(default)]
+    seed_at: i64,
+    /// Season of the finished seed episode; the UI compares it with `season`
+    /// for the amber "Ny sæson" badge.
+    #[serde(default)]
+    seed_season: Option<i32>,
+}
+
+fn default_cw_kind() -> String {
+    "progress".to_string()
+}
+
+/// One in-progress Continue slot before `/meta` is applied.
+struct ContinueProgressPlan {
+    entry: WatchProgressSyncEntry,
+    base: ContinueWatchingCard,
+}
+
+/// Background `/meta` refresh for one in-progress Continue card.
+struct ProgressJob {
+    base: ContinueWatchingCard,
+    /// True when the snapshot already shows last-known metadata; a failed
+    /// refresh keeps that card instead of falling back to the raw id.
+    stale: bool,
+}
+
+struct ProgressOutcome {
+    idx: usize,
+    card: Option<ContinueWatchingCard>,
+}
+
+/// Outcome of one background seed lookup. A failed `/meta` lookup is not the
+/// same as a resolved "no card": a failure must keep whatever the snapshot
+/// already shows and must not overwrite the cached seed.
+enum SeedLookup {
+    Resolved(Option<ResolvedSeed>),
+    Failed,
+}
+
+struct SeedOutcome {
+    idx: usize,
+    result: SeedLookup,
+}
+
+/// Applies a background seed outcome to the planned results and returns true
+/// when the visible seed list changed (so one replan is needed). A failed
+/// lookup leaves the previous result in place.
+fn apply_seed_outcome(results: &mut [Option<ResolvedSeed>], outcome: SeedOutcome) -> bool {
+    match outcome.result {
+        SeedLookup::Failed => false,
+        SeedLookup::Resolved(resolution) => match results.get_mut(outcome.idx) {
+            Some(slot) if *slot != resolution => {
+                *slot = resolution;
+                true
+            }
+            _ => false,
+        },
+    }
 }
 
 /// One series the calendar asks an addon `/meta` for.
@@ -1435,8 +1514,10 @@ async fn start_home_catalogs(
         .map(String::as_str)
         .filter(|key| *key != HOME_CONTINUE_KEY)
         .collect();
+    // v2: Home sections keep up to HOME_SECTION_MAX_ITEMS previews (earlier
+    // caches stopped at 20 and could not fill the last grid row).
     let signature = format!(
-        "{}#{}#{}",
+        "v2#{}#{}#{}",
         requests
             .iter()
             .map(|(_, _, m, t, id, _)| format!("{}|{t}|{id}", m.transport_url))
@@ -1515,7 +1596,7 @@ async fn start_home_catalogs(
                 match fetched {
                     Ok(mut full_items) if !full_items.is_empty() => {
                         // Pre-warm Discover / Full Catalog page 0 cache using the full response
-                        // we already downloaded instead of discarding items beyond 20.
+                        // we already downloaded instead of discarding extra items.
                         let page_cache_key = format!(
                             "catalog_page:{}:{media_type}:{catalog_id}:",
                             manifest.transport_url
@@ -1527,8 +1608,8 @@ async fn start_home_catalogs(
                                 Some(DISCOVER_PAGE_CACHE_TTL_SECS),
                             );
                         }
-                        if full_items.len() > 20 {
-                            full_items.truncate(20);
+                        if full_items.len() > HOME_SECTION_MAX_ITEMS {
+                            full_items.truncate(HOME_SECTION_MAX_ITEMS);
                         }
                         let items = full_items;
                         let prev = cached_map.get(&order);
@@ -1759,13 +1840,8 @@ async fn image_url_ok(url: &str) -> bool {
 }
 
 /// Copies title, artwork, and episode info from an addon `/meta` object to a
-/// Continue Watching card. With `verify_still`, an episode still URL that
-/// does not load is skipped.
-async fn apply_cw_meta(
-    card: &mut ContinueWatchingCard,
-    meta: &Value,
-    verify_still: bool,
-) {
+/// Continue Watching card and returns the matched episode still (if any).
+fn apply_cw_meta_fields(card: &mut ContinueWatchingCard, meta: &Value) -> Option<String> {
     if let Some(name) = meta.get("name").and_then(|v| v.as_str()) {
         card.title = name.to_string();
     }
@@ -1808,6 +1884,32 @@ async fn apply_cw_meta(
                 .map(str::to_string);
         }
     }
+    ep_thumb
+}
+
+/// Sets the card artwork: the episode still wins, then backdrop, then poster.
+fn set_cw_artwork(card: &mut ContinueWatchingCard, thumb: Option<String>) {
+    card.artwork = thumb
+        .or_else(|| card.background.clone())
+        .or_else(|| card.poster.clone());
+}
+
+/// Applies `/meta` from the local cache without network access (for the
+/// immediate Continue snapshot).
+fn apply_cw_meta_cached(card: &mut ContinueWatchingCard, meta: &Value) {
+    let thumb = apply_cw_meta_fields(card, meta);
+    set_cw_artwork(card, thumb);
+}
+
+/// Copies title, artwork, and episode info from an addon `/meta` object to a
+/// Continue Watching card. With `verify_still`, an episode still URL that
+/// does not load is skipped.
+async fn apply_cw_meta(
+    card: &mut ContinueWatchingCard,
+    meta: &Value,
+    verify_still: bool,
+) {
+    let mut ep_thumb = apply_cw_meta_fields(card, meta);
     // Some episode stills from the addon metadata 404. Only keep a still
     // that really loads, else fall back to backdrop or poster.
     if verify_still
@@ -1816,9 +1918,7 @@ async fn apply_cw_meta(
     {
         ep_thumb = None;
     }
-    card.artwork = ep_thumb
-        .or_else(|| card.background.clone())
-        .or_else(|| card.poster.clone());
+    set_cw_artwork(card, ep_thumb);
 }
 
 fn progress_is_complete(e: &WatchProgressSyncEntry) -> bool {
@@ -2135,6 +2235,10 @@ fn next_up_sort_at(seed_at: i64, next: &ContinueEpisode, now_ms: i64) -> i64 {
     }
 }
 
+fn continue_meta_last_key(media_type: &str, id: &str) -> String {
+    format!("continue_meta_last_v1:{media_type}:{id}")
+}
+
 async fn fetch_meta_cached(
     http: &AddonClient,
     addons: &[AddonManifest],
@@ -2153,8 +2257,31 @@ async fn fetch_meta_cached(
     let meta = fetch_meta_from_addons(http, addons, media_type, id).await?;
     if let Ok(bytes) = serde_json::to_vec(&meta) {
         let _ = cache.set(&key, &bytes, Some(CONTINUE_META_CACHE_TTL_SECS));
+        let _ = cache.set(
+            &continue_meta_last_key(media_type, id),
+            &bytes,
+            Some(CONTINUE_META_LAST_TTL_SECS),
+        );
     }
     Some(meta)
+}
+
+/// `/meta` from the local cache only (no network): the fresh cache first,
+/// else the last known copy even after the 6-hour freshness TTL. The bool is
+/// true when the fresh cache answered (no background revalidation needed).
+fn cached_continue_meta(cache: &CacheStore, media_type: &str, id: &str) -> Option<(Value, bool)> {
+    let fresh_key = format!("continue_meta_v1:{media_type}:{id}");
+    if let Ok(Some(raw)) = cache.peek(&fresh_key)
+        && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
+    {
+        return Some((meta, true));
+    }
+    let raw = cache
+        .peek(&continue_meta_last_key(media_type, id))
+        .ok()
+        .flatten()?;
+    let meta = serde_json::from_slice::<Value>(&raw).ok()?;
+    Some((meta, false))
 }
 
 /// Resolves addon `/meta` for a Continue Watching id, mapping `tmdb:<id>` to
@@ -2177,37 +2304,104 @@ async fn fetch_continue_meta(
     {
         meta = fetch_meta_cached(http, addons, cache, media_type, &imdb, fresh).await;
         verify_still = meta.is_some();
+        // Remember the resolved meta under the original `tmdb:` id too, so the
+        // next Continue snapshot renders the card from cache at once and needs
+        // no repeated fallback lookup.
+        if let Some(meta) = &meta
+            && let Ok(bytes) = serde_json::to_vec(meta)
+        {
+            let _ = cache.set(
+                &format!("continue_meta_v1:{media_type}:{content_id}"),
+                &bytes,
+                Some(CONTINUE_META_CACHE_TTL_SECS),
+            );
+            let _ = cache.set(
+                &continue_meta_last_key(media_type, content_id),
+                &bytes,
+                Some(CONTINUE_META_LAST_TTL_SECS),
+            );
+        }
     }
     (meta, verify_still)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct ResolvedSeed {
     sort_at: i64,
     done: bool,
     card: ContinueWatchingCard,
 }
 
-/// Turns a finished-series seed into either a Next Up card (next episode
-/// after the seed) or, when no next episode can be surfaced, a recently
-/// finished/caught-up card ("Set").
-async fn resolve_continue_seed(
-    seed: ContinueSeed,
-    http: &AddonClient,
-    addons: &[AddonManifest],
-    tmdb_key: &str,
+/// Cached outcome of resolving one finished-series seed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedSeedResolution {
+    /// Unix seconds when the seed was last resolved.
+    at: u64,
+    /// Seed timestamps the outcome was computed for.
+    seed_at: i64,
+    hint_at: i64,
+    resolution: Option<ResolvedSeed>,
+}
+
+fn continue_seed_cache_key(seed: &ContinueSeed) -> String {
+    // v4: cards store the next episode's air date plus the seed's finish time
+    // and season, so the UI computes the release-alert badge at display time
+    // (v3 stored a precomputed alert; v2/v1 lacked the air date and could also
+    // hold an episode still that 404s for an unreleased or "TBA" episode).
+    format!(
+        "continue_seed_v4:{}:{}:{}",
+        seed.content_id, seed.season, seed.episode
+    )
+}
+
+fn load_cached_seed(cache: &CacheStore, seed: &ContinueSeed) -> Option<CachedSeedResolution> {
+    let raw = cache.peek(&continue_seed_cache_key(seed)).ok().flatten()?;
+    serde_json::from_slice::<CachedSeedResolution>(&raw).ok()
+}
+
+/// Cached seed outcome that still matches the seed's current timestamps.
+fn cached_seed_for(cache: &CacheStore, seed: &ContinueSeed) -> Option<CachedSeedResolution> {
+    load_cached_seed(cache, seed)
+        .filter(|cached| cached.seed_at == seed.seed_at && cached.hint_at == seed.hint_at())
+}
+
+fn save_cached_seed(
     cache: &CacheStore,
+    seed: &ContinueSeed,
+    resolution: Option<&ResolvedSeed>,
+    now_secs: u64,
+) {
+    let entry = CachedSeedResolution {
+        at: now_secs,
+        seed_at: seed.seed_at,
+        hint_at: seed.hint_at(),
+        resolution: resolution.cloned(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = cache.set(
+            &continue_seed_cache_key(seed),
+            &bytes,
+            Some(CONTINUE_SEED_CACHE_TTL_SECS),
+        );
+    }
+}
+
+/// Pure part of `resolve_continue_seed`: builds the Next Up card (next
+/// episode after the seed) or, when no next episode can be surfaced, a
+/// recently finished/caught-up card ("Set") from an addon `/meta` object.
+/// Also returns the episode still to verify when the meta came from a TMDB
+/// fallback.
+fn seed_resolution_from_meta(
+    seed: &ContinueSeed,
+    meta: &Value,
     now_ms: i64,
-) -> Option<ResolvedSeed> {
-    let (meta, verify_still) =
-        fetch_continue_meta(http, addons, tmdb_key, cache, "series", &seed.content_id, false)
-            .await;
-    let meta = meta?;
+) -> Option<(ResolvedSeed, Option<String>)> {
     let name = meta
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let episodes = meta_episodes(&meta, &seed.content_id);
+    let episodes = meta_episodes(meta, &seed.content_id);
     let seed_ep = episodes
         .iter()
         .find(|e| e.season == seed.season && e.episode == seed.episode)?;
@@ -2236,31 +2430,35 @@ async fn resolve_continue_seed(
         duration_ms: 0,
         last_watched: 0,
         detail_id,
-        kind: "progress",
+        kind: "progress".to_string(),
+        released_ms: None,
+        seed_at: seed.seed_at,
+        seed_season: Some(seed.season),
     };
     if let Some(next) = next_episode_after(&episodes, seed.season, seed.episode, now_ms) {
-        card.kind = "next";
+        card.kind = "next".to_string();
         card.video_id = next.video_id.clone();
         card.season = Some(next.season);
         card.episode = Some(next.episode);
         card.episode_title = next.title.clone();
-        let mut thumb = next.thumbnail.clone();
-        if verify_still
-            && let Some(url) = thumb.as_deref()
-            && !image_url_ok(url).await
-        {
-            thumb = None;
-        }
-        card.artwork = thumb
-            .or_else(|| card.background.clone())
-            .or_else(|| card.poster.clone());
+        card.released_ms = next.released_ms;
+        // An unreleased episode (or a "TBA" episode without an air date) has
+        // no episode still yet: Cinemeta's episodes.metahub.space URL answers
+        // 404, so use the backdrop/poster right away instead of pointing the
+        // card at a missing image.
+        let aired = next.released_ms.is_some_and(|rel| rel <= now_ms);
+        let thumb = next.thumbnail.clone().filter(|_| aired);
+        set_cw_artwork(&mut card, thumb.clone());
         let sort_at = next_up_sort_at(seed.seed_at, next, now_ms);
         card.last_watched = sort_at;
-        return Some(ResolvedSeed {
-            sort_at,
-            done: false,
-            card,
-        });
+        return Some((
+            ResolvedSeed {
+                sort_at,
+                done: false,
+                card,
+            },
+            thumb,
+        ));
     }
     // No next episode to surface: a recently finished or caught-up series gets
     // a finished card instead of vanishing from Continue.
@@ -2268,23 +2466,132 @@ async fn resolve_continue_seed(
     if sort_at <= 0 || now_ms.saturating_sub(sort_at) > FINISHED_RECENT_MS {
         return None;
     }
-    card.kind = "done";
-    let mut thumb = seed_ep.thumbnail.clone();
-    if verify_still
-        && let Some(url) = thumb.as_deref()
+    card.kind = "done".to_string();
+    let thumb = seed_ep.thumbnail.clone();
+    set_cw_artwork(&mut card, thumb.clone());
+    card.last_watched = sort_at;
+    Some((
+        ResolvedSeed {
+            sort_at,
+            done: true,
+            card,
+        },
+        thumb,
+    ))
+}
+
+/// Turns a finished-series seed into either a Next Up card (next episode
+/// after the seed) or, when no next episode can be surfaced, a recently
+/// finished/caught-up card ("Set").
+async fn resolve_continue_seed(
+    seed: ContinueSeed,
+    http: &AddonClient,
+    addons: &[AddonManifest],
+    tmdb_key: &str,
+    cache: &CacheStore,
+    now_ms: i64,
+) -> SeedLookup {
+    let (meta, _) =
+        fetch_continue_meta(http, addons, tmdb_key, cache, "series", &seed.content_id, false)
+            .await;
+    let Some(meta) = meta else {
+        return SeedLookup::Failed;
+    };
+    let Some((mut resolved, still)) = seed_resolution_from_meta(&seed, &meta, now_ms) else {
+        return SeedLookup::Resolved(None);
+    };
+    // Episode stills from Cinemeta can 404 even for aired episodes (and the
+    // addon may be a TMDB fallback), so only keep a still that really loads;
+    // otherwise use the backdrop or poster, as the official app does.
+    if let Some(url) = still.as_deref()
         && !image_url_ok(url).await
     {
-        thumb = None;
+        set_cw_artwork(&mut resolved.card, None);
     }
-    card.artwork = thumb
-        .or_else(|| card.background.clone())
-        .or_else(|| card.poster.clone());
-    card.last_watched = sort_at;
-    Some(ResolvedSeed {
-        sort_at,
-        done: true,
-        card,
-    })
+    SeedLookup::Resolved(Some(resolved))
+}
+
+/// Local fields of an in-progress Continue card; used for the instant snapshot
+/// and as the base when the addon `/meta` arrives later.
+fn continue_progress_base_card(e: &WatchProgressSyncEntry) -> ContinueWatchingCard {
+    let pct = if e.duration > 0 {
+        ((e.position as f64 / e.duration as f64) * 100.0)
+            .round()
+            .clamp(1.0, 99.0) as u8
+    } else {
+        5
+    };
+    let remaining_minutes = if e.duration > e.position {
+        Some(((e.duration - e.position) / 60_000).max(1))
+    } else {
+        None
+    };
+    ContinueWatchingCard {
+        content_id: e.content_id.clone(),
+        content_type: e.content_type.clone(),
+        video_id: e.video_id.clone(),
+        season: e.season,
+        episode: e.episode,
+        title: e.content_id.clone(),
+        episode_title: None,
+        artwork: None,
+        poster: None,
+        background: None,
+        logo: None,
+        progress_percent: pct,
+        remaining_minutes,
+        position_ms: e.position,
+        duration_ms: e.duration,
+        last_watched: e.last_watched,
+        detail_id: e.content_id.clone(),
+        kind: "progress".to_string(),
+        released_ms: None,
+        seed_at: 0,
+        seed_season: None,
+    }
+}
+
+fn continue_progress_media_type(e: &WatchProgressSyncEntry) -> &str {
+    if e.content_type == "tv" {
+        "series"
+    } else {
+        e.content_type.as_str()
+    }
+}
+
+/// Orders the Continue slots: in-progress cards plus the resolved Next Up
+/// (max `NEXT_UP_LIMIT`) and finished (max `FINISHED_LIMIT`) seed cards,
+/// newest first with the content id as tie-breaker.
+fn build_continue_slots(
+    progress: &[(i64, String, ContinueWatchingCard)],
+    seeds: &[Option<ResolvedSeed>],
+) -> Vec<(i64, String, ContinueWatchingCard)> {
+    let mut next_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
+    let mut finished_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
+    for resolved in seeds.iter().flatten() {
+        let item = (resolved.sort_at, resolved.card.clone());
+        if resolved.done {
+            finished_cards.push(item);
+        } else {
+            next_cards.push(item);
+        }
+    }
+    next_cards.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.content_id.cmp(&b.1.content_id))
+    });
+    next_cards.truncate(NEXT_UP_LIMIT);
+    finished_cards.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.content_id.cmp(&b.1.content_id))
+    });
+    finished_cards.truncate(FINISHED_LIMIT);
+    let mut slots: Vec<(i64, String, ContinueWatchingCard)> = progress.to_vec();
+    for (at, card) in next_cards.into_iter().chain(finished_cards) {
+        slots.push((at, card.content_id.clone(), card));
+    }
+    slots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    slots
 }
 
 /// Picks the dated episodes of one series inside the calendar window,
@@ -2480,8 +2787,11 @@ pub async fn start_calendar(
     })
 }
 
-/// Pulls `sync_pull_watch_progress` from Supabase and emits Continue Watching items
-/// progressively as addon `/meta` resolves titles, artwork, and episode thumbnails.
+/// Pulls `sync_pull_watch_progress` from Supabase and emits the Continue
+/// Watching list. The first snapshot uses local progress and cached metadata
+/// only, so a slow addon `/meta` lookup never holds the whole list back:
+/// missing titles and artwork arrive later as in-place updates, and finished
+/// series seeds are resolved from cache first with one replan if they change.
 async fn start_continue_watching(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2546,9 +2856,33 @@ async fn start_continue_watching(
     }
 
     // The official Nuvio desktop app keeps its progress and watched history
-    // locally and does not always reach the cloud. Merge the local files when
-    // they belong to this account and server, so Continue shows the same
-    // in-progress titles as the official app.
+    // locally and does not always reach the cloud. Import newer progress into
+    // the local store and push it, so resume positions, Continue and the Nuvio
+    // server all agree with what was watched in the other player.
+    let imported_official = import_official_progress_to_cloud(&state, active_profile_index).await;
+    if !imported_official.is_empty() {
+        let deleted: HashSet<String> = load_session_inner(&state.kv)
+            .map(|session| {
+                let uid = sync_account_id(&session);
+                load_progress_pending(&state.kv, &uid, active_profile_index)
+                    .into_iter()
+                    .filter(|op| op.delete)
+                    .map(|op| op.progress_key)
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.retain(|e| {
+            !deleted.contains(&e.progress_key)
+                && !deleted.contains(&e.video_id)
+                && !imported_official
+                    .iter()
+                    .any(|n| n.progress_key == e.progress_key)
+        });
+        entries.extend(imported_official.into_iter().filter(|e| {
+            !deleted.contains(&e.progress_key) && !deleted.contains(&e.video_id)
+        }));
+        app.emit("progress:synced", serde_json::json!({}));
+    }
     let official = load_official_local_data(&state.kv, active_profile_index);
     merge_official_progress(&mut entries, &official.progress);
 
@@ -2604,7 +2938,7 @@ async fn start_continue_watching(
         // list so it can clear cards left over from an earlier refresh.
         app.emit(
             "home:continue-watching-done",
-            serde_json::json!({ "gen": run_id }),
+            serde_json::json!({ "gen": run_id, "seeds_pending": false }),
         );
         return Ok(ProgressiveStartAck { total: 0 });
     }
@@ -2620,7 +2954,7 @@ async fn start_continue_watching(
             // waiting on a run that will not deliver any card.
             app.emit(
                 "home:continue-watching-done",
-                serde_json::json!({ "gen": run_id }),
+                serde_json::json!({ "gen": run_id, "seeds_pending": false }),
             );
             return Err(err);
         }
@@ -2629,149 +2963,228 @@ async fn start_continue_watching(
     let tmdb_api_key = load_settings_inner(&state.kv).tmdb_api_key;
     let cache_store = state.cache.clone();
     let shared_http = state.addons_http.clone();
+    let scan: Vec<ContinueSeed> = seed_candidates
+        .into_iter()
+        .take(NEXT_UP_SCAN_LIMIT)
+        .collect();
+    let progress: Vec<ContinueProgressPlan> = deduped
+        .into_iter()
+        .map(|entry| ContinueProgressPlan {
+            base: continue_progress_base_card(&entry),
+            entry,
+        })
+        .collect();
+
     tokio::spawn(async move {
         let now_ms = now_unix_ms();
-        // Resolve metadata for the most recent seeds, at most
-        // NEXT_UP_CONCURRENCY at a time.
-        let scan: Vec<ContinueSeed> = seed_candidates
-            .into_iter()
-            .take(NEXT_UP_SCAN_LIMIT)
-            .collect();
-        let mut next_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
-        let mut finished_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
-        let mut pending = tokio::task::JoinSet::new();
-        let mut iter = scan.into_iter();
-        loop {
-            while pending.len() < NEXT_UP_CONCURRENCY {
-                let Some(seed) = iter.next() else { break };
-                let addons_clone = meta_addons.clone();
-                let http = shared_http.clone();
-                let tmdb_key = tmdb_api_key.clone();
-                let cache = cache_store.clone();
-                pending.spawn(async move {
-                    resolve_continue_seed(seed, &http, &addons_clone, &tmdb_key, &cache, now_ms)
-                        .await
-                });
+        let now_secs = now_unix_secs();
+
+        // 1. Plan the in-progress cards from local data and cached metadata
+        // only. Missing or stale `/meta` is fetched in the background and
+        // patched into the same slot, so it never holds the list back.
+        let mut progress_cards: Vec<(i64, String, ContinueWatchingCard)> =
+            Vec::with_capacity(progress.len());
+        let mut progress_jobs: Vec<(usize, ProgressJob)> = Vec::new();
+        for (idx, item) in progress.iter().enumerate() {
+            let media_type = continue_progress_media_type(&item.entry);
+            let cached = cached_continue_meta(&cache_store, media_type, &item.entry.content_id);
+            let mut card = item.base.clone();
+            match &cached {
+                Some((meta, _)) => apply_cw_meta_cached(&mut card, meta),
+                // The UI shows its loading text while the title is empty.
+                None => card.title.clear(),
             }
-            let Some(joined) = pending.join_next().await else {
-                break;
+            let job = match cached {
+                Some((_, true)) => None,
+                Some((_, false)) => Some(ProgressJob {
+                    base: item.base.clone(),
+                    stale: true,
+                }),
+                None => Some(ProgressJob {
+                    base: item.base.clone(),
+                    stale: false,
+                }),
             };
-            if let Ok(Some(res)) = joined {
-                if res.done {
-                    finished_cards.push((res.sort_at, res.card));
-                } else {
-                    next_cards.push((res.sort_at, res.card));
-                }
+            progress_cards.push((item.entry.last_watched, item.entry.content_id.clone(), card));
+            if let Some(job) = job {
+                progress_jobs.push((idx, job));
             }
         }
-        next_cards.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.content_id.cmp(&b.1.content_id))
-        });
-        next_cards.truncate(NEXT_UP_LIMIT);
-        finished_cards.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.content_id.cmp(&b.1.content_id))
-        });
-        finished_cards.truncate(FINISHED_LIMIT);
 
-        enum Slot {
-            Progress(WatchProgressSyncEntry),
-            Ready(ContinueWatchingCard),
-        }
-        let mut slots: Vec<(i64, String, Slot)> = Vec::new();
-        for e in deduped {
-            slots.push((e.last_watched, e.content_id.clone(), Slot::Progress(e)));
-        }
-        for (at, card) in next_cards.into_iter().chain(finished_cards) {
-            slots.push((at, card.content_id.clone(), Slot::Ready(card)));
-        }
-        slots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-        let mut handles = Vec::new();
-        for (order, (_, _, slot)) in slots.into_iter().enumerate() {
-            match slot {
-                Slot::Ready(card) => {
-                    app.emit(
-                        "home:continue-watching-item",
-                        serde_json::json!({ "gen": run_id, "order": order, "card": card }),
-                    );
+        // 2. Plan the Next Up / finished seed cards from the seed cache and
+        // cached series metadata. Seeds without any cached data are resolved
+        // in the background; a changed seed result causes one replan.
+        let mut seed_results: Vec<Option<ResolvedSeed>> = Vec::with_capacity(scan.len());
+        let mut seed_jobs: Vec<(usize, ContinueSeed)> = Vec::new();
+        // Seeds derived from cached meta are saved after the snapshot is out,
+        // so redb writes never delay the list.
+        let mut seed_saves: Vec<(usize, Option<ResolvedSeed>)> = Vec::new();
+        for (idx, seed) in scan.iter().enumerate() {
+            let mut resolved: Option<ResolvedSeed> = None;
+            let needs_job;
+            let cached_seed = cached_seed_for(&cache_store, seed);
+            if let Some(cached) = cached_seed {
+                resolved = cached.resolution;
+                needs_job = now_secs.saturating_sub(cached.at) >= CONTINUE_SEED_FRESH_SECS;
+            } else if let Some((meta, fresh)) =
+                cached_continue_meta(&cache_store, "series", &seed.content_id)
+            {
+                let mut still_pending = false;
+                if let Some((resolved_seed, still)) =
+                    seed_resolution_from_meta(seed, &meta, now_ms)
+                {
+                    // A still from cached meta has not been verified yet.
+                    still_pending = still.is_some();
+                    resolved = Some(resolved_seed);
                 }
-                Slot::Progress(e) => {
-                    let app_clone = app.clone();
-                    let addons_clone = meta_addons.clone();
-                    let http = shared_http.clone();
-                    let tmdb_key = tmdb_api_key.clone();
-                    let cache = cache_store.clone();
-                    handles.push(tokio::spawn(async move {
-                        let pct = if e.duration > 0 {
-                            ((e.position as f64 / e.duration as f64) * 100.0)
-                                .round()
-                                .clamp(1.0, 99.0) as u8
-                        } else {
-                            5
-                        };
-                        let remaining_minutes = if e.duration > e.position {
-                            Some(((e.duration - e.position) / 60_000).max(1))
-                        } else {
-                            None
-                        };
-
-                        let mut card = ContinueWatchingCard {
-                            content_id: e.content_id.clone(),
-                            content_type: e.content_type.clone(),
-                            video_id: e.video_id.clone(),
-                            season: e.season,
-                            episode: e.episode,
-                            title: e.content_id.clone(),
-                            episode_title: None,
-                            artwork: None,
-                            poster: None,
-                            background: None,
-                            logo: None,
-                            progress_percent: pct,
-                            remaining_minutes,
-                            position_ms: e.position,
-                            duration_ms: e.duration,
-                            last_watched: e.last_watched,
-                            detail_id: e.content_id.clone(),
-                            kind: "progress",
-                        };
-
-                        let media_type = if e.content_type == "tv" {
-                            "series"
-                        } else {
-                            e.content_type.as_str()
-                        };
-                        let (meta, verify_still) = fetch_continue_meta(
-                            &http,
-                            &addons_clone,
-                            &tmdb_key,
-                            &cache,
-                            media_type,
-                            &e.content_id,
-                            false,
-                        )
-                        .await;
-                        if let Some(meta) = meta {
-                            apply_cw_meta(&mut card, &meta, verify_still).await;
-                        }
-
-                        app_clone.emit(
-                            "home:continue-watching-item",
-                            serde_json::json!({ "gen": run_id, "order": order, "card": card }),
-                        );
-                    }));
-                }
+                seed_saves.push((idx, resolved.clone()));
+                // The background job reads the same cached meta and only
+                // checks the still URL, so a 404 falls back to backdrop/poster
+                // and is saved that way instead of keeping the dead URL.
+                needs_job = !fresh || still_pending;
+            } else {
+                needs_job = true;
             }
+            if needs_job {
+                seed_jobs.push((idx, seed.clone()));
+            }
+            seed_results.push(resolved);
         }
-        for h in handles {
-            let _ = h.await;
+
+        // 3. Emit the first complete snapshot right away, then let the
+        // background jobs fill cards in place (or send one replan when seed
+        // results changed the list).
+        let slots = build_continue_slots(&progress_cards, &seed_results);
+        for (order, (_, _, card)) in slots.iter().enumerate() {
+            app.emit(
+                "home:continue-watching-item",
+                serde_json::json!({ "gen": run_id, "order": order, "card": card }),
+            );
         }
+        let seeds_pending = !seed_jobs.is_empty();
         app.emit(
             "home:continue-watching-done",
-            serde_json::json!({ "gen": run_id }),
+            serde_json::json!({ "gen": run_id, "seeds_pending": seeds_pending }),
         );
+        for (idx, resolution) in seed_saves {
+            save_cached_seed(&cache_store, &scan[idx], resolution.as_ref(), now_secs);
+        }
+        if progress_jobs.is_empty() && seed_jobs.is_empty() {
+            return;
+        }
+
+        let mut progress_tasks = tokio::task::JoinSet::new();
+        let progress_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(NEXT_UP_CONCURRENCY));
+        for (idx, job) in progress_jobs {
+            let http = shared_http.clone();
+            let addons = meta_addons.clone();
+            let tmdb_key = tmdb_api_key.clone();
+            let cache = cache_store.clone();
+            let entry = progress[idx].entry.clone();
+            let gate = progress_gate.clone();
+            progress_tasks.spawn(async move {
+                let _permit = gate.acquire().await.ok();
+                let media_type = continue_progress_media_type(&entry);
+                let (meta, verify_still) = fetch_continue_meta(
+                    &http,
+                    &addons,
+                    &tmdb_key,
+                    &cache,
+                    media_type,
+                    &entry.content_id,
+                    false,
+                )
+                .await;
+                let card = match meta {
+                    Some(meta) => {
+                        let mut card = job.base;
+                        apply_cw_meta(&mut card, &meta, verify_still).await;
+                        Some(card)
+                    }
+                    // Keep the last known metadata when a refresh fails;
+                    // otherwise fall back to the raw id (old behaviour).
+                    None if job.stale => None,
+                    None => Some(job.base),
+                };
+                ProgressOutcome { idx, card }
+            });
+        }
+
+        let mut seed_tasks = tokio::task::JoinSet::new();
+        let seed_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(NEXT_UP_CONCURRENCY));
+        for (idx, seed) in seed_jobs {
+            let http = shared_http.clone();
+            let addons = meta_addons.clone();
+            let tmdb_key = tmdb_api_key.clone();
+            let cache = cache_store.clone();
+            let gate = seed_gate.clone();
+            seed_tasks.spawn(async move {
+                let _permit = gate.acquire().await.ok();
+                let result = resolve_continue_seed(
+                    seed.clone(),
+                    &http,
+                    &addons,
+                    &tmdb_key,
+                    &cache,
+                    now_ms,
+                )
+                .await;
+                if let SeedLookup::Resolved(resolution) = &result {
+                    save_cached_seed(&cache, &seed, resolution.as_ref(), now_unix_secs());
+                }
+                SeedOutcome { idx, result }
+            });
+        }
+
+        let mut seeds_left = seed_tasks.len();
+        let mut seeds_changed = false;
+        loop {
+            if progress_tasks.is_empty() && seed_tasks.is_empty() {
+                break;
+            }
+            tokio::select! {
+                joined = progress_tasks.join_next(), if !progress_tasks.is_empty() => {
+                    if let Some(Ok(ProgressOutcome { idx, card })) = joined
+                        && let Some(card) = card
+                        && progress_cards[idx].2 != card
+                    {
+                        progress_cards[idx].2 = card.clone();
+                        app.emit(
+                            "home:continue-watching-update",
+                            serde_json::json!({ "gen": run_id, "card": card }),
+                        );
+                    }
+                }
+                joined = seed_tasks.join_next(), if !seed_tasks.is_empty() => {
+                    if let Some(Ok(outcome)) = joined
+                        && apply_seed_outcome(&mut seed_results, outcome)
+                    {
+                        seeds_changed = true;
+                    }
+                    seeds_left = seeds_left.saturating_sub(1);
+                    if seeds_left == 0 {
+                        if seeds_changed {
+                            let slots = build_continue_slots(&progress_cards, &seed_results);
+                            let items: Vec<Value> = slots
+                                .iter()
+                                .enumerate()
+                                .map(|(order, (_, _, card))| {
+                                    serde_json::json!({ "order": order, "card": card })
+                                })
+                                .collect();
+                            app.emit(
+                                "home:continue-watching-plan",
+                                serde_json::json!({ "gen": run_id, "items": items }),
+                            );
+                        }
+                        app.emit(
+                            "home:continue-watching-settled",
+                            serde_json::json!({ "gen": run_id }),
+                        );
+                    }
+                }
+            }
+        }
     });
 
     Ok(ProgressiveStartAck { total })
@@ -2876,6 +3289,15 @@ async fn start_addon_search(
     Ok(ProgressiveStartAck { total })
 }
 
+/// Stable fingerprint for API keys in cache signatures (the key itself is
+/// never written to the cache key).
+fn hash_key(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.trim().hash(&mut hasher);
+    hasher.finish()
+}
+
 async fn fetch_meta_details(
     state: State<'_, AppState>,
     media_type: String,
@@ -2889,14 +3311,29 @@ async fn fetch_meta_details(
         .map(|a| a.manifest.id.as_str())
         .collect();
     let desc_lang = effective_description_lang(&settings);
+    let services = &settings.services;
+    // The signature includes key fingerprints and the enrichment switches, so
+    // a corrected key or a changed switch never serves stale metadata.
     let cache_key = format!(
-        "meta_details_v2:{media_type}:{id}:{}:{}:{}:{}:{}:{}",
+        "meta_details_v3:{media_type}:{id}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         meta_addons_sig.join(","),
-        settings.services.tmdb_enabled,
-        settings.services.tmdb_collections,
-        settings.services.mdblist_enabled,
+        services.tmdb_enabled,
+        services.tmdb_collections,
+        services.mdblist_enabled,
         !settings.tmdb_api_key.trim().is_empty(),
         desc_lang,
+        hash_key(&settings.tmdb_api_key),
+        hash_key(&services.mdblist_key),
+        services.tmdb_text,
+        services.tmdb_images,
+        services.tmdb_details,
+        services.tmdb_credits,
+        services.tmdb_trailers,
+        services.tmdb_similar,
+        services.tmdb_collections,
+        services.tmdb_productions,
+        services.tmdb_networks,
+        services.providers.join("-"),
     );
     if let Ok(Some(bytes)) = state.cache.get(&cache_key)
         && let Ok(cached) = serde_json::from_slice::<Value>(&bytes)
@@ -4253,6 +4690,44 @@ fn merge_cloud_progress_into_local(kv: &KvStore, cloud: &[WatchProgressSyncEntry
 
 /// Replaces the local map with a complete cloud list plus pending local
 /// operations, so deletions from other devices take effect too.
+/// Merges the official Nuvio desktop app's local progress into the local
+/// store. Only entries newer than the local copy (by `last_watched`) are
+/// imported. Returns the imported entries so they can be sent to the Nuvio
+/// server too.
+fn import_official_progress_into_local(
+    kv: &KvStore,
+    official: &[WatchProgressSyncEntry],
+) -> Vec<WatchProgressSyncEntry> {
+    if official.is_empty() {
+        return Vec::new();
+    }
+    let mut map = load_local_progress_inner(kv);
+    let mut imported = Vec::new();
+    for off in official {
+        let pkey = progress_key_of(off);
+        if pkey.is_empty() {
+            continue;
+        }
+        let mut stored = off.clone();
+        stored.progress_key = pkey.clone();
+        let newer = match map.get(&pkey) {
+            Some(cur) => {
+                stored.last_watched > cur.last_watched
+                    && progress_entry_differs(cur, &stored)
+            }
+            None => true,
+        };
+        if newer {
+            map.insert(pkey, stored.clone());
+            imported.push(stored);
+        }
+    }
+    if !imported.is_empty() && save_local_progress_inner(kv, &map).is_err() {
+        return Vec::new();
+    }
+    imported
+}
+
 fn replace_local_progress_with_cloud(
     kv: &KvStore,
     cloud: &[WatchProgressSyncEntry],
@@ -4278,6 +4753,15 @@ fn replace_local_progress_with_cloud(
             let mut stored = entry.clone();
             if stored.progress_key.is_empty() {
                 stored.progress_key = op.progress_key.clone();
+            }
+            // A pending change that is older than the cloud entry must not
+            // replace it (for example an old offline save after another
+            // player has watched further).
+            if next
+                .get(&op.progress_key)
+                .is_some_and(|cur| stored.last_watched < cur.last_watched)
+            {
+                continue;
             }
             next.insert(op.progress_key.clone(), stored);
         }
@@ -4339,6 +4823,50 @@ fn clear_progress_pending_up_to(kv: &KvStore, uid: &str, pid: i32, key: &str, at
     }
 }
 
+/// Imports newer progress from the official Nuvio desktop app's local files
+/// and pushes it to the Nuvio server (or queues it when the push fails).
+/// Returns the imported entries when local progress changed.
+async fn import_official_progress_to_cloud(
+    state: &AppState,
+    profile_index: i32,
+) -> Vec<WatchProgressSyncEntry> {
+    let official = load_official_local_data(&state.kv, profile_index);
+    let newer = import_official_progress_into_local(&state.kv, &official.progress);
+    if newer.is_empty() {
+        return newer;
+    }
+    if let Some(session) = load_session_inner(&state.kv) {
+        let uid = sync_account_id(&session);
+        let mut delivered = false;
+        if let Some(client) = current_supabase(state) {
+            client.import_session(session);
+            match client.push_watch_progress(profile_index, &newer).await {
+                Ok(()) => delivered = true,
+                Err(err) => {
+                    tracing::warn!("Failed to push official local progress: {err}")
+                }
+            }
+        }
+        if !delivered {
+            let at = now_unix_ms();
+            for entry in &newer {
+                record_progress_pending(
+                    &state.kv,
+                    &uid,
+                    profile_index,
+                    ProgressPendingOp {
+                        delete: false,
+                        progress_key: entry.progress_key.clone(),
+                        entry: Some(entry.clone()),
+                        at,
+                    },
+                );
+            }
+        }
+    }
+    newer
+}
+
 async fn flush_progress_pending(
     client: &SupabaseClient,
     kv: &KvStore,
@@ -4365,6 +4893,62 @@ async fn flush_progress_pending(
         }
     }
     load_progress_pending(kv, uid, pid)
+}
+
+/// Pushes all queued progress changes for the active profile. Used with a
+/// short timeout right before the app exits so the Nuvio server gets the last
+/// position instead of waiting for the next launch.
+async fn flush_progress_pending_now(state: State<'_, AppState>) -> Result<(), String> {
+    let Some(session) = load_session_inner(&state.kv) else {
+        return Ok(());
+    };
+    let pid = active_profile_idx(&state.kv);
+    let uid = sync_account_id(&session);
+    let (client, _) = ensure_supabase_client(&state).await?;
+    client.import_session(session);
+    let remaining = flush_progress_pending(&client, &state.kv, pid, &uid).await;
+    if remaining.is_empty() {
+        Ok(())
+    } else {
+        Err("Some progress updates could not be sent.".to_string())
+    }
+}
+
+/// Pulls the account's Nuvio progress into the local store and merges newer
+/// progress from the official desktop app without rebuilding Continue
+/// Watching. Emits `progress:synced` when local progress changed. Called when
+/// the detail page or the streams page opens, so a position saved by another
+/// player is used before playback starts.
+async fn sync_progress_for_playback(state: State<'_, AppState>) {
+    let pid = active_profile_idx(&state.kv);
+    let mut changed = false;
+    if let Some(session) = load_session_inner(&state.kv)
+        && let Ok((client, _)) = ensure_supabase_client(&state).await
+    {
+        let uid = sync_account_id(&session);
+        client.import_session(session);
+        let _ = flush_progress_pending(&client, &state.kv, pid, &uid).await;
+        match client
+            .pull_watch_progress(pid, CONTINUE_WATCHING_LIMIT as i32)
+            .await
+        {
+            Ok(cloud) => {
+                let pending = load_progress_pending(&state.kv, &uid, pid);
+                changed |= if (cloud.len() as i32) < CONTINUE_WATCHING_LIMIT as i32 {
+                    replace_local_progress_with_cloud(&state.kv, &cloud, &pending)
+                } else {
+                    merge_cloud_progress_into_local(&state.kv, &cloud)
+                };
+            }
+            Err(err) => tracing::warn!("Progress refresh failed: {err}"),
+        }
+    }
+    if !import_official_progress_to_cloud(&state, pid).await.is_empty() {
+        changed = true;
+    }
+    if changed {
+        bridge::app_handle().emit("progress:synced", serde_json::json!({}));
+    }
 }
 
 fn opt_json_string(item: &Value, keys: &[&str]) -> Option<String> {
@@ -4897,6 +5481,72 @@ fn upsert_watch_progress(
     Ok(())
 }
 
+/// Removes the local resume points of a title (a movie's own entry or every
+/// episode entry of a series), pushes the deletes to the server (or queues
+/// them), and remembers the removal so the official app's older local copy
+/// does not bring the entries back. Returns the removed progress keys.
+async fn clear_watch_progress_for_content(
+    state: State<'_, AppState>,
+    content_id: &str,
+) -> Result<Vec<String>, String> {
+    let content_id = content_id.trim();
+    if content_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut map = load_local_progress_inner(&state.kv);
+    let mut keys: Vec<String> = map
+        .iter()
+        .filter(|(key, entry)| entry.content_id == content_id || key.as_str() == content_id)
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    if keys.is_empty() {
+        return Ok(keys);
+    }
+    let at = now_unix_ms();
+    for key in &keys {
+        map.remove(key);
+        record_official_ignored(&state.kv, &format!("p:{key}"), at);
+    }
+    save_local_progress_inner(&state.kv, &map)?;
+
+    if let Some(session) = load_session_inner(&state.kv) {
+        let pid = active_profile_idx(&state.kv);
+        let uid = sync_account_id(&session);
+        for key in &keys {
+            record_progress_pending(
+                &state.kv,
+                &uid,
+                pid,
+                ProgressPendingOp {
+                    delete: true,
+                    progress_key: key.clone(),
+                    entry: None,
+                    at,
+                },
+            );
+        }
+        let mut delivered = false;
+        if let Some(client) = current_supabase(&state) {
+            client.import_session(session);
+            delivered = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    client.delete_watch_progress(pid, &keys),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+        }
+        if delivered {
+            for key in &keys {
+                clear_progress_pending_up_to(&state.kv, &uid, pid, key, at);
+            }
+        }
+    }
+    Ok(keys)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn player_play_native(
     url: String,
@@ -5003,19 +5653,65 @@ fn player_set_subtitle_delay(state: State<'_, AppState>, delay_ms: i64) -> Resul
     state.player.set_subtitle_delay_ms(delay_ms)
 }
 
+/// Everything known about the chosen stream that helps subtitle matching.
+#[derive(Clone, Default)]
+pub(crate) struct SubtitleSource {
+    pub url: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub video_hash: Option<String>,
+    pub video_size: Option<u64>,
+    pub filename: Option<String>,
+}
+
+fn subtitle_filename_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next()?.trim();
+    (!name.is_empty() && name.contains('.')).then(|| name.to_string())
+}
+
 async fn player_fetch_addon_subtitles(
     state: State<'_, AppState>,
     media_type: String,
     id: String,
-    stream_url: Option<String>,
+    source: SubtitleSource,
 ) -> Result<Vec<AddonSubtitle>, String> {
     let addons = load_addons_inner(&state.kv)?;
     let http = state.addons_http.clone();
-    let hash_info = match stream_url.as_deref() {
-        Some(url) => http.compute_opensubtitles_hash(url).await,
-        None => None,
+    let hint_hash = source
+        .video_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string);
+    let hint_size = source.video_size.filter(|s| *s > 0);
+    let (video_hash, video_size) = if let (Some(h), Some(size)) = (hint_hash.clone(), hint_size) {
+        (Some(h), Some(size))
+    } else if let Some(url) = source.url.as_deref() {
+        // Bound hash probing (HEAD + Range requests) so a slow host cannot
+        // hold the subtitle menu for tens of seconds.
+        let computed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            http.compute_opensubtitles_hash_with_headers(url, source.headers.as_ref()),
+        )
+        .await
+        .ok()
+        .flatten();
+        match computed {
+            Some((hash, size)) => (Some(hash), Some(size)),
+            None => (hint_hash, hint_size),
+        }
+    } else {
+        (hint_hash, hint_size)
     };
-    let extra = hash_info.map(|(h, size)| format!("videoHash={h}&videoSize={size}"));
+    let filename = source
+        .filename
+        .clone()
+        .or_else(|| source.url.as_deref().and_then(subtitle_filename_from_url));
+    let extra = nuvio_core::integrations::addons::build_subtitle_extra(
+        video_hash.as_deref(),
+        video_size,
+        filename.as_deref(),
+    );
 
     let mut handles = Vec::new();
     for addon in addons.into_iter().filter(|a| a.enabled) {
@@ -5044,13 +5740,27 @@ async fn player_fetch_addon_subtitles(
             out.extend(subs);
         }
     }
+    // Built-in OpenSubtitles v3 fallback, like official Nuvio. Skipped when
+    // installed addons already produced tracks so the list has no duplicates.
+    if out.is_empty() {
+        if let Ok(subs) = http
+            .fetch_opensubtitles(&media_type, &id, extra.as_deref())
+            .await
+        {
+            out.extend(subs);
+        }
+    }
     Ok(out)
 }
 
-async fn player_load_subtitle_cues(state: State<'_, AppState>, url: String) -> Result<Vec<SubtitleCueItem>, String> {
+async fn player_load_subtitle_cues(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<Vec<SubtitleCueItem>, String> {
     let text = state
         .addons_http
-        .fetch_subtitle_text(&url)
+        .fetch_subtitle_text_with_headers(&url, headers.as_ref())
         .await
         .map_err(|e| e.to_string())?;
     Ok(parse_subtitle_cues(&text))
@@ -5387,6 +6097,11 @@ struct OfficialLocalData {
 }
 
 fn official_nuvio_dir() -> Option<PathBuf> {
+    // Unit tests must not read the user's real official app data; the parser
+    // tests use `load_official_local_data_from` with a temp directory.
+    if cfg!(test) {
+        return None;
+    }
     let base = std::env::var_os("APPDATA")?;
     let dir = PathBuf::from(base).join("Nuvio");
     dir.is_dir().then_some(dir)
@@ -6451,6 +7166,10 @@ mod sync_tests {
         addons: Vec<Value>,
         addons_push_calls: usize,
         last_addons_push: Option<Value>,
+        progress: HashMap<String, WatchProgressSyncEntry>,
+        progress_pull_calls: usize,
+        progress_push_calls: usize,
+        last_progress_push: Option<Vec<WatchProgressSyncEntry>>,
         manifest: Value,
     }
 
@@ -6667,6 +7386,73 @@ mod sync_tests {
                             watched_at: 0,
                         });
                         st.watched_cursor = event_id;
+                    }
+                    Value::Null
+                }
+                ("POST", "/rest/v1/rpc/sync_pull_watch_progress") => {
+                    st.progress_pull_calls += 1;
+                    let limit = body_json
+                        .get("p_limit")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(300)
+                        .max(1) as usize;
+                    let mut list: Vec<WatchProgressSyncEntry> =
+                        st.progress.values().cloned().collect();
+                    list.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
+                    list.truncate(limit);
+                    serde_json::to_value(list).unwrap()
+                }
+                ("POST", "/rest/v1/rpc/sync_push_watch_progress") => {
+                    st.progress_push_calls += 1;
+                    let entries = body_json
+                        .get("p_entries")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut pushed = Vec::new();
+                    for v in entries {
+                        if let Ok(mut entry) =
+                            serde_json::from_value::<WatchProgressSyncEntry>(v)
+                        {
+                            let pkey = progress_key_of(&entry);
+                            entry.progress_key = pkey.clone();
+                            // Mirrors the server RPC: an older timestamp is
+                            // ignored, and small position changes need either
+                            // a 30 s newer timestamp or a completion crossing.
+                            let accepts = match st.progress.get(&pkey) {
+                                None => true,
+                                Some(cur) => {
+                                    let ts_newer = entry.last_watched >= cur.last_watched;
+                                    let delta = (entry.position - cur.position).abs();
+                                    let completion = entry.duration > 0
+                                        && cur.duration > 0
+                                        && (entry.position as f64 / entry.duration as f64)
+                                            >= 0.9
+                                        && (cur.position as f64 / cur.duration as f64) < 0.9;
+                                    let ts_jump =
+                                        entry.last_watched >= cur.last_watched + 30_000;
+                                    ts_newer && (delta >= 15_000 || completion || ts_jump)
+                                }
+                            };
+                            if accepts {
+                                st.progress.insert(pkey, entry.clone());
+                            }
+                            pushed.push(entry);
+                        }
+                    }
+                    st.last_progress_push = Some(pushed);
+                    Value::Null
+                }
+                ("POST", "/rest/v1/rpc/sync_delete_watch_progress") => {
+                    let keys = body_json
+                        .get("p_keys")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for k in keys {
+                        if let Some(key) = k.as_str() {
+                            st.progress.remove(key);
+                        }
                     }
                     Value::Null
                 }
@@ -6982,6 +7768,177 @@ mod sync_tests {
         assert!(!map.contains_key("a"));
         assert!(!map.contains_key("b"));
         assert!(!replace_local_progress_with_cloud(&kv, &cloud2, &pending));
+    }
+
+    #[test]
+    fn official_progress_import_only_takes_newer_entries() {
+        let kv = KvStore::open_in_memory().unwrap();
+        let mut local = HashMap::new();
+        local.insert(
+            "tts_s1e1".to_string(),
+            progress_entry("tts", "tts_s1e1", 60_000, 2_700_000, 100),
+        );
+        save_local_progress_inner(&kv, &local).unwrap();
+        let older = progress_entry("tts", "tts_s1e1", 30_000, 2_700_000, 50);
+        let same = progress_entry("tts", "tts_s1e1", 60_000, 2_700_000, 100);
+        let newer = progress_entry("tts", "tts_s1e1", 900_000, 2_700_000, 200);
+        let missing = progress_entry("tt2", "tt2_s1e2", 10_000, 2_700_000, 150);
+        let imported =
+            import_official_progress_into_local(&kv, &[older, same, newer, missing]);
+        assert_eq!(imported.len(), 2);
+        let map = load_local_progress_inner(&kv);
+        assert_eq!(map["tts_s1e1"].position, 900_000);
+        assert_eq!(map["tts_s1e1"].last_watched, 200);
+        assert_eq!(map["tt2_s1e2"].position, 10_000);
+        assert!(import_official_progress_into_local(&kv, &imported).is_empty());
+    }
+
+    #[test]
+    fn playback_progress_pull_uses_newer_cloud_and_flushes_pending() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        save_server_config_inner(
+            &state.kv,
+            &ServerConfigState {
+                backend_url: server.url.clone(),
+                publishable_key: "anon".to_string(),
+                capabilities: ServerCapabilities {
+                    email_password_auth: false,
+                    tv_login: false,
+                    watch_party: false,
+                },
+                is_custom: true,
+                discovery_url: None,
+            },
+        )
+        .unwrap();
+        let mut local = HashMap::new();
+        local.insert(
+            "tts_s1e1".to_string(),
+            progress_entry("tts", "tts_s1e1", 60_000, 2_700_000, 100),
+        );
+        save_local_progress_inner(&state.kv, &local).unwrap();
+        server.shared.lock().unwrap().progress.insert(
+            "tts_s1e1".to_string(),
+            progress_entry("tts", "tts_s1e1", 900_000, 2_700_000, 200),
+        );
+        block_on(sync_progress_for_playback(bridge::State::new(state)));
+        assert_eq!(load_local_progress_inner(&state.kv)["tts_s1e1"].position, 900_000);
+
+        record_progress_pending(
+            &state.kv,
+            "user-1",
+            1,
+            ProgressPendingOp {
+                delete: false,
+                progress_key: "tts_s1e1".to_string(),
+                entry: Some(progress_entry("tts", "tts_s1e1", 960_000, 2_700_000, 300)),
+                at: 1,
+            },
+        );
+        block_on(flush_progress_pending_now(bridge::State::new(state))).unwrap();
+        assert_eq!(
+            server.shared.lock().unwrap().progress["tts_s1e1"].position,
+            960_000
+        );
+        assert!(load_progress_pending(&state.kv, "user-1", 1).is_empty());
+        block_on(sync_progress_for_playback(bridge::State::new(state)));
+        assert_eq!(load_local_progress_inner(&state.kv)["tts_s1e1"].position, 960_000);
+
+        // A stale queued update is ignored when the cloud copy is newer.
+        let cloud = vec![progress_entry("tts", "tts_s1e1", 1_200_000, 2_700_000, 400)];
+        let pending = vec![ProgressPendingOp {
+            delete: false,
+            progress_key: "tts_s1e1".to_string(),
+            entry: Some(progress_entry("tts", "tts_s1e1", 30_000, 2_700_000, 50)),
+            at: 2,
+        }];
+        assert!(replace_local_progress_with_cloud(&state.kv, &cloud, &pending));
+        assert_eq!(
+            load_local_progress_inner(&state.kv)["tts_s1e1"].position,
+            1_200_000
+        );
+    }
+
+    #[test]
+    fn upsert_progress_pushes_to_server_and_clears_pending() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        block_on(async {
+            let entry = progress_entry("ttfast", "ttfast", 120_000, 1_800_000, 500);
+            upsert_watch_progress(bridge::State::new(state), entry, true).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        });
+        let st = server.shared.lock().unwrap();
+        assert_eq!(st.progress.get("ttfast").map(|e| e.position), Some(120_000));
+        assert!(load_progress_pending(&state.kv, "user-1", 1).is_empty());
+    }
+
+    #[test]
+    fn clear_progress_for_content_removes_only_that_title() {
+        let env = make_env();
+        let state = env.state();
+        let server = env.server.as_ref().unwrap();
+        let mut ep1 = progress_entry("ttseries", "ttseries_s1e1", 100_000, 1_800_000, 500);
+        ep1.content_type = "series".to_string();
+        ep1.video_id = "ttseries_s1e1".to_string();
+        ep1.season = Some(1);
+        ep1.episode = Some(1);
+        let mut ep2 = progress_entry("ttseries", "ttseries_s1e2", 200_000, 1_800_000, 600);
+        ep2.content_type = "series".to_string();
+        ep2.video_id = "ttseries_s1e2".to_string();
+        ep2.season = Some(1);
+        ep2.episode = Some(2);
+        block_on(async {
+            upsert_watch_progress(
+                bridge::State::new(state),
+                progress_entry("ttgone", "ttgone", 120_000, 1_800_000, 700),
+                true,
+            )
+            .unwrap();
+            upsert_watch_progress(
+                bridge::State::new(state),
+                progress_entry("ttkeep", "ttkeep", 60_000, 1_800_000, 800),
+                true,
+            )
+            .unwrap();
+            upsert_watch_progress(bridge::State::new(state), ep1, true).unwrap();
+            upsert_watch_progress(bridge::State::new(state), ep2, true).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let removed = clear_watch_progress_for_content(bridge::State::new(state), "ttseries")
+                .await
+                .unwrap();
+            assert_eq!(removed, vec!["ttseries_s1e1", "ttseries_s1e2"]);
+            let removed_movie =
+                clear_watch_progress_for_content(bridge::State::new(state), "ttgone")
+                    .await
+                    .unwrap();
+            assert_eq!(removed_movie, vec!["ttgone"]);
+            assert!(
+                clear_watch_progress_for_content(bridge::State::new(state), "ttseries")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        });
+        let map = load_local_progress_inner(&state.kv);
+        assert!(!map.contains_key("ttseries_s1e1"));
+        assert!(!map.contains_key("ttseries_s1e2"));
+        assert!(!map.contains_key("ttgone"));
+        assert!(map.contains_key("ttkeep"));
+        let ignored = load_official_ignored_inner(&state.kv);
+        assert!(ignored.contains_key("p:ttseries_s1e1"));
+        assert!(ignored.contains_key("p:ttseries_s1e2"));
+        assert!(ignored.contains_key("p:ttgone"));
+        assert!(load_progress_pending(&state.kv, "user-1", 1).is_empty());
+        let st = server.shared.lock().unwrap();
+        assert!(st.progress.contains_key("ttkeep"));
+        assert!(!st.progress.contains_key("ttgone"));
+        assert!(!st.progress.contains_key("ttseries_s1e1"));
+        assert!(!st.progress.contains_key("ttseries_s1e2"));
     }
 
     #[test]
@@ -7830,6 +8787,317 @@ mod continue_tests {
         assert!(late > early);
         assert_eq!(parse_iso_millis("bad"), None);
     }
+
+    fn seed(cid: &str, season: i32, episode: i32, seed_at: i64) -> ContinueSeed {
+        ContinueSeed {
+            content_id: cid.to_string(),
+            season,
+            episode,
+            seed_at,
+            activity_at: seed_at,
+        }
+    }
+
+    #[test]
+    fn seed_resolution_builds_next_up_then_finished_then_none() {
+        let s = seed("tt1", 1, 1, 10_000);
+        let meta = serde_json::json!({
+            "id": "tt1",
+            "name": "Show",
+            "poster": "p1",
+            "background": "b1",
+            "videos": [
+                { "id": "tt1:1:1", "season": 1, "episode": 1, "title": "One", "thumbnail": "t1" },
+                { "id": "tt1:1:2", "season": 1, "episode": 2, "title": "Two", "thumbnail": "t2",
+                  "released": "1970-01-01T00:00:01.000Z" }
+            ]
+        });
+        let (res, still) = seed_resolution_from_meta(&s, &meta, 20_000).unwrap();
+        assert!(!res.done);
+        assert_eq!(res.sort_at, 10_000);
+        assert_eq!(still.as_deref(), Some("t2"));
+        assert_eq!(res.card.kind, "next");
+        assert_eq!(res.card.video_id, "tt1:1:2");
+        assert_eq!(res.card.season, Some(1));
+        assert_eq!(res.card.episode, Some(2));
+        assert_eq!(res.card.title, "Show");
+        assert_eq!(res.card.episode_title.as_deref(), Some("Two"));
+        assert_eq!(res.card.artwork.as_deref(), Some("t2"));
+        assert_eq!(res.card.released_ms, Some(1_000));
+        assert_eq!(res.card.seed_at, 10_000);
+        assert_eq!(res.card.seed_season, Some(1));
+
+        // No next episode: a recent finish becomes a "Set" card ...
+        let mut no_next = meta.clone();
+        no_next["videos"].as_array_mut().unwrap().pop();
+        let (res, still) = seed_resolution_from_meta(&s, &no_next, 20_000).unwrap();
+        assert!(res.done);
+        assert_eq!(res.sort_at, 10_000);
+        assert_eq!(res.card.kind, "done");
+        assert_eq!(res.card.video_id, "tt1:1:1");
+        assert_eq!(still.as_deref(), Some("t1"));
+        // ... and an old finish without a next episode gives no card.
+        let old = 10_000 + FINISHED_RECENT_MS + 1;
+        assert!(seed_resolution_from_meta(&s, &no_next, old).is_none());
+        // The seed episode must exist in the metadata.
+        let mut missing_ep = meta.clone();
+        missing_ep["videos"] =
+            serde_json::json!([{ "id": "tt1:2:1", "season": 2, "episode": 1 }]);
+        assert!(seed_resolution_from_meta(&s, &missing_ep, 20_000).is_none());
+    }
+
+    #[test]
+    fn next_up_uses_backdrop_when_next_episode_still_is_unavailable() {
+        let s = seed("tt1", 1, 1, 10_000);
+        let meta = serde_json::json!({
+            "id": "tt1",
+            "name": "Show",
+            "poster": "p1",
+            "background": "b1",
+            "videos": [
+                { "id": "tt1:1:1", "season": 1, "episode": 1, "title": "One", "thumbnail": "t1",
+                  "released": "1970-01-01T00:00:01.000Z" },
+                { "id": "tt1:1:2", "season": 1, "episode": 2, "title": "Two", "thumbnail": "t2",
+                  "released": "1970-01-01T00:01:00.000Z" }
+            ]
+        });
+        // An unaired next episode has no still yet: use the backdrop at once.
+        let (res, still) = seed_resolution_from_meta(&s, &meta, 20_000).unwrap();
+        assert_eq!(res.card.kind, "next");
+        assert_eq!(still, None);
+        assert_eq!(res.card.artwork.as_deref(), Some("b1"));
+        // A "TBA" episode without a release date also has no still yet.
+        let mut tba = meta.clone();
+        tba["videos"][1].as_object_mut().unwrap().remove("released");
+        let (res, still) = seed_resolution_from_meta(&s, &tba, 20_000).unwrap();
+        assert_eq!(res.card.kind, "next");
+        assert_eq!(still, None);
+        assert_eq!(res.card.artwork.as_deref(), Some("b1"));
+        // Without a backdrop the poster is the fallback.
+        let mut only_poster = tba.clone();
+        only_poster.as_object_mut().unwrap().remove("background");
+        let (res, still) = seed_resolution_from_meta(&s, &only_poster, 20_000).unwrap();
+        assert_eq!(still, None);
+        assert_eq!(res.card.artwork.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn next_up_stores_air_date_and_seed_finish_for_badges() {
+        let seed_ms = parse_iso_millis("2027-01-01T00:00:00Z").unwrap();
+        let released_ms = parse_iso_millis("2027-01-08T00:00:00Z").unwrap();
+        let now_ms = parse_iso_millis("2027-01-10T00:00:00Z").unwrap();
+        let s = seed("tt1", 1, 1, seed_ms);
+        let meta = serde_json::json!({
+            "id": "tt1",
+            "name": "Show",
+            "videos": [
+                { "id": "tt1:1:1", "season": 1, "episode": 1, "title": "One", "released": "2026-12-25" },
+                { "id": "tt1:1:2", "season": 1, "episode": 2, "title": "Two", "released": "2027-01-08" }
+            ]
+        });
+        // The card keeps the air date and the seed finish so the UI can compute
+        // the blue "Nyt afsnit" badge at display time (also for cached cards).
+        let (res, _) = seed_resolution_from_meta(&s, &meta, now_ms).unwrap();
+        assert_eq!(res.card.kind, "next");
+        assert_eq!(res.card.released_ms, Some(released_ms));
+        assert_eq!(res.card.seed_at, seed_ms);
+        assert_eq!(res.card.seed_season, Some(1));
+        assert_eq!(res.card.season, Some(1));
+        // A new-season next episode keeps the finished seed's season so the UI
+        // can pick the amber "Ny sæson" badge.
+        let season_meta = serde_json::json!({
+            "id": "tt1",
+            "name": "Show",
+            "videos": [
+                { "id": "tt1:1:1", "season": 1, "episode": 1, "title": "One" },
+                { "id": "tt1:2:1", "season": 2, "episode": 1, "title": "Two", "released": "2027-01-08" }
+            ]
+        });
+        let (res, _) = seed_resolution_from_meta(&s, &season_meta, now_ms).unwrap();
+        assert_eq!(res.card.season, Some(2));
+        assert_eq!(res.card.seed_season, Some(1));
+        assert_eq!(res.card.released_ms, Some(released_ms));
+        assert_eq!(res.card.seed_at, seed_ms);
+        // A future air date keeps released_ms for the "Udsendes ..." badge.
+        let future = serde_json::json!({
+            "id": "tt1",
+            "name": "Show",
+            "videos": [
+                { "id": "tt1:1:1", "season": 1, "episode": 1, "title": "One" },
+                { "id": "tt1:1:2", "season": 1, "episode": 2, "title": "Two", "released": "2027-02-21" }
+            ]
+        });
+        let (res, _) = seed_resolution_from_meta(&s, &future, now_ms).unwrap();
+        assert_eq!(
+            res.card.released_ms,
+            parse_iso_millis("2027-02-21T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn continue_slots_order_progress_and_seed_cards_and_apply_limits() {
+        let card = |cid: &str| ContinueWatchingCard {
+            content_id: cid.to_string(),
+            content_type: "series".to_string(),
+            video_id: format!("{cid}:1:1"),
+            season: Some(1),
+            episode: Some(1),
+            title: cid.to_string(),
+            episode_title: None,
+            artwork: None,
+            poster: None,
+            background: None,
+            logo: None,
+            progress_percent: 0,
+            remaining_minutes: None,
+            position_ms: 0,
+            duration_ms: 0,
+            last_watched: 0,
+            detail_id: cid.to_string(),
+            kind: "next".to_string(),
+            released_ms: None,
+            seed_at: 0,
+            seed_season: None,
+        };
+        let progress = vec![
+            (300, "p2".to_string(), card("p2")),
+            (500, "p1".to_string(), card("p1")),
+        ];
+        let mut seeds: Vec<Option<ResolvedSeed>> = (0..20)
+            .map(|i| {
+                Some(ResolvedSeed {
+                    sort_at: 400 + i as i64,
+                    done: false,
+                    card: card(&format!("tt{i:02}")),
+                })
+            })
+            .collect();
+        let finished: Vec<Option<ResolvedSeed>> = (0..13)
+            .map(|i| {
+                Some(ResolvedSeed {
+                    sort_at: 100 + i as i64,
+                    done: true,
+                    card: card(&format!("fin{i:02}")),
+                })
+            })
+            .collect();
+        seeds.extend(finished);
+        seeds.push(None);
+        let slots = build_continue_slots(&progress, &seeds);
+        assert_eq!(slots.len(), 2 + NEXT_UP_LIMIT + FINISHED_LIMIT);
+        let ids: Vec<&str> = slots.iter().map(|(_, id, _)| id.as_str()).collect();
+        assert_eq!(ids[0], "p1");
+        assert_eq!(ids[1], "tt19");
+        let p2_pos = ids.iter().position(|id| *id == "p2").unwrap();
+        assert!(ids.iter().position(|id| *id == "tt05").unwrap() < p2_pos);
+        assert!(ids.contains(&"fin12"));
+        assert_eq!(ids.last(), Some(&"fin01"));
+        assert!(!ids.contains(&"tt04"));
+        assert!(!ids.contains(&"fin00"));
+    }
+
+    #[test]
+    fn seed_failure_keeps_previous_card_and_real_changes_replan() {
+        let resolved = |cid: &str| ResolvedSeed {
+            sort_at: 5_000,
+            done: false,
+            card: continue_progress_base_card(&episode_entry(cid, 1, 1, 100, 1000, 5_000)),
+        };
+        let a = resolved("tt1");
+        let b = resolved("tt2");
+        let mut results = vec![Some(a.clone()), Some(b.clone()), None];
+        // A failed lookup keeps the card already shown and needs no replan.
+        assert!(!apply_seed_outcome(
+            &mut results,
+            SeedOutcome {
+                idx: 0,
+                result: SeedLookup::Failed,
+            }
+        ));
+        assert_eq!(results[0], Some(a.clone()));
+        // A successful "no card" answer removes the card with a replan.
+        assert!(apply_seed_outcome(
+            &mut results,
+            SeedOutcome {
+                idx: 0,
+                result: SeedLookup::Resolved(None),
+            }
+        ));
+        assert_eq!(results[0], None);
+        // The same answer needs no replan; a new card does.
+        assert!(!apply_seed_outcome(
+            &mut results,
+            SeedOutcome {
+                idx: 1,
+                result: SeedLookup::Resolved(Some(b.clone())),
+            }
+        ));
+        assert!(apply_seed_outcome(
+            &mut results,
+            SeedOutcome {
+                idx: 2,
+                result: SeedLookup::Resolved(Some(a.clone())),
+            }
+        ));
+        assert_eq!(results[2], Some(a));
+        // An out-of-range slot is ignored.
+        assert!(!apply_seed_outcome(
+            &mut results,
+            SeedOutcome {
+                idx: 99,
+                result: SeedLookup::Resolved(Some(b)),
+            }
+        ));
+    }
+
+    #[test]
+    fn cached_continue_meta_prefers_fresh_then_last_known() {
+        let dir = temp_dir("cw-meta");
+        let cache = CacheStore::open(dir.join("cache.redb")).unwrap();
+        let meta = serde_json::json!({ "name": "Fresh Show", "poster": "p" });
+        let bytes = serde_json::to_vec(&meta).unwrap();
+        // Only the long-lived last-known copy: stale, still used for the snapshot.
+        cache
+            .set(&continue_meta_last_key("series", "tt1"), &bytes, Some(60))
+            .unwrap();
+        let (got, fresh) = cached_continue_meta(&cache, "series", "tt1").unwrap();
+        assert_eq!(got["name"], "Fresh Show");
+        assert!(!fresh);
+        // A fresh cache entry wins and needs no background revalidation.
+        cache
+            .set("continue_meta_v1:series:tt1", &bytes, Some(60))
+            .unwrap();
+        let (_, fresh) = cached_continue_meta(&cache, "series", "tt1").unwrap();
+        assert!(fresh);
+        assert!(cached_continue_meta(&cache, "series", "tt2").is_none());
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_cache_roundtrip_matches_seed_timestamps() {
+        let dir = temp_dir("cw-seed-cache");
+        let cache = CacheStore::open(dir.join("cache.redb")).unwrap();
+        let s = seed("tt9", 2, 3, 5_000);
+        let resolved = ResolvedSeed {
+            sort_at: 5_000,
+            done: false,
+            card: continue_progress_base_card(&episode_entry("tt9", 2, 3, 100, 1000, 5_000)),
+        };
+        save_cached_seed(&cache, &s, Some(&resolved), 1_000);
+        let cached = cached_seed_for(&cache, &s).unwrap();
+        assert_eq!(cached.at, 1_000);
+        assert_eq!(cached.resolution, Some(resolved));
+        // The "no card" answer is cached too.
+        save_cached_seed(&cache, &s, None, 1_000);
+        assert!(cached_seed_for(&cache, &s).unwrap().resolution.is_none());
+        // A changed seed timestamp invalidates the cached outcome.
+        let mut moved = s.clone();
+        moved.seed_at = 9_000;
+        assert!(cached_seed_for(&cache, &moved).is_none());
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -8156,5 +9424,42 @@ mod calendar_tests {
         assert_eq!(back.content_id, "tt123");
         assert_eq!(back.title, "Show");
         assert_eq!(back.poster.as_deref(), Some("https://img/p.jpg"));
+    }
+}
+
+#[cfg(test)]
+mod subtitle_source_tests {
+    use super::subtitle_filename_from_url;
+
+    #[test]
+    fn subtitle_filename_comes_from_url_basename() {
+        assert_eq!(
+            subtitle_filename_from_url("https://cdn.example/Film.2024.1080p.mkv?token=x").as_deref(),
+            Some("Film.2024.1080p.mkv")
+        );
+        assert_eq!(subtitle_filename_from_url("https://cdn.example/stream"), None);
+        assert_eq!(subtitle_filename_from_url(" "), None);
+    }
+}
+
+
+#[cfg(test)]
+mod playback_language_tests {
+    use super::{join_lang_prefs, night_mode_filter};
+
+    #[test]
+    fn language_preferences_join_without_duplicates() {
+        assert_eq!(join_lang_prefs(" en ", "da"), "en,da");
+        assert_eq!(join_lang_prefs("en", "en"), "en");
+        assert_eq!(join_lang_prefs("", ""), "");
+    }
+
+    #[test]
+    fn night_mode_maps_to_volume_filter() {
+        assert_eq!(night_mode_filter("low"), Some("dynaudnorm=f=200:g=9"));
+        assert_eq!(night_mode_filter("MEDIUM"), Some("dynaudnorm=f=150:g=15"));
+        assert_eq!(night_mode_filter("high"), Some("dynaudnorm=f=100:g=25"));
+        assert_eq!(night_mode_filter(""), None);
+        assert_eq!(night_mode_filter("off"), None);
     }
 }

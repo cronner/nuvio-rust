@@ -58,6 +58,8 @@ unsafe extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn WindowFromPoint(point: Point) -> Hwnd;
+    fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn CallWindowProcW(prev: isize, hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
@@ -131,6 +133,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
+    fn GetProcAddress(module: isize, name: *const u8) -> isize;
     fn SystemTimeToTzSpecificLocalTime(
         time_zone: *const core::ffi::c_void,
         universal: *const WinSystemTime,
@@ -143,6 +146,11 @@ unsafe extern "system" {
     fn Shell_NotifyIconW(message: u32, data: *const NotifyIconDataW) -> i32;
 }
 
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    fn SetWindowTheme(hwnd: Hwnd, sub_app_name: *const u16, sub_id_list: *const u16) -> i32;
+}
+
 const GWLP_WNDPROC: i32 = -4;
 const WS_THICKFRAME: isize = 0x0004_0000;
 const WS_MAXIMIZEBOX: isize = 0x0001_0000;
@@ -152,6 +160,7 @@ const WS_MINIMIZEBOX: isize = 0x0002_0000;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const WM_NCHITTEST: u32 = 0x0084;
 const HTCLIENT: isize = 1;
+const GA_ROOT: u32 = 2;
 const WM_MOVE: u32 = 0x0003;
 const WM_SIZE: u32 = 0x0005;
 const WM_WINDOWPOSCHANGED: u32 = 0x0047;
@@ -460,11 +469,92 @@ fn hook(hwnd: Hwnd, kind: u8, tx: UiSender) {
     }
 }
 
+// ---- Dark theme for native popup menus -------------------------------------
+// Slint shows context menus as native Win32 popup menus (muda /
+// TrackPopupMenu). Windows only draws those dark when the process opts in
+// through the undocumented uxtheme exports (the ones muda's menu bar uses).
+// The app UI is always dark, so ask for ForceDark regardless of the Windows
+// "app mode" setting; builds without these exports keep the default menu.
+
+const UXTHEME_ALLOW_DARK_MODE_FOR_WINDOW: u16 = 133;
+const UXTHEME_SET_PREFERRED_APP_MODE: u16 = 135;
+const UXTHEME_FLUSH_MENU_THEMES: u16 = 136;
+const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2;
+
+type AllowDarkModeForWindowFn = unsafe extern "system" fn(Hwnd, i32) -> i32;
+type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+type FlushMenuThemesFn = unsafe extern "system" fn();
+
+struct DarkModeProcs {
+    allow_window: AllowDarkModeForWindowFn,
+    set_app_mode: SetPreferredAppModeFn,
+    flush_menu_themes: FlushMenuThemesFn,
+}
+
+unsafe fn uxtheme_proc(ordinal: u16) -> isize {
+    // uxtheme.dll is loaded because `SetWindowTheme` is a normal import.
+    let module = unsafe { GetModuleHandleW(wide("uxtheme.dll").as_ptr()) };
+    if module == 0 {
+        return 0;
+    }
+    unsafe { GetProcAddress(module, ordinal as usize as *const u8) }
+}
+
+/// Resolves the uxtheme exports once; `None` when the Windows build lacks
+/// them (then menus keep the system default).
+fn dark_mode_procs() -> Option<&'static DarkModeProcs> {
+    static PROCS: std::sync::OnceLock<Option<DarkModeProcs>> = std::sync::OnceLock::new();
+    PROCS
+        .get_or_init(|| unsafe {
+            let set_app_mode = uxtheme_proc(UXTHEME_SET_PREFERRED_APP_MODE);
+            let flush_menu_themes = uxtheme_proc(UXTHEME_FLUSH_MENU_THEMES);
+            let allow_window = uxtheme_proc(UXTHEME_ALLOW_DARK_MODE_FOR_WINDOW);
+            if set_app_mode == 0 || flush_menu_themes == 0 || allow_window == 0 {
+                return None;
+            }
+            Some(DarkModeProcs {
+                allow_window: std::mem::transmute(allow_window),
+                set_app_mode: std::mem::transmute(set_app_mode),
+                flush_menu_themes: std::mem::transmute(flush_menu_themes),
+            })
+        })
+        .as_ref()
+}
+
+/// Process-wide: make native popup menus (Slint context menus) use the dark
+/// theme. Call once before the windows are shown.
+pub fn enable_dark_menus() {
+    let Some(procs) = dark_mode_procs() else {
+        return;
+    };
+    unsafe {
+        (procs.set_app_mode)(PREFERRED_APP_MODE_FORCE_DARK);
+        (procs.flush_menu_themes)();
+    }
+}
+
+/// Per window: allow dark mode and apply the dark explorer theme, so popup
+/// menus owned by this window draw dark.
+fn apply_dark_window(hwnd: Hwnd) {
+    if hwnd == 0 {
+        return;
+    }
+    let Some(procs) = dark_mode_procs() else {
+        return;
+    };
+    unsafe {
+        (procs.allow_window)(hwnd, 1);
+        let theme = wide("DarkMode_Explorer");
+        SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+    }
+}
+
 /// Main app window: mouse back/forward buttons, and wheel = volume while a
 /// video plays. All other messages go to winit/Slint as before.
 pub fn install_shell_hook(hwnd: Hwnd, tx: UiSender) {
     if hwnd != 0 {
         SHELL_HWND.store(hwnd, Ordering::SeqCst);
+        apply_dark_window(hwnd);
     }
     hook(hwnd, KIND_SHELL, tx);
 }
@@ -1015,6 +1105,16 @@ unsafe extern "system" fn wndproc_inner(
             send_tray(TrayAction::Hide);
             return 0;
         }
+        // A normal close is handled by the UI thread so the player can save
+        // and flush its last progress before the event loop ends. DefWindowProc
+        // would destroy the window (and stop the loop) before that. During
+        // Windows shutdown the default close still runs at once.
+        WM_CLOSE
+            if kind == KIND_SHELL && !SESSION_ENDING.load(Ordering::SeqCst) =>
+        {
+            send_tray(TrayAction::Exit);
+            return 0;
+        }
         // Classic tray callback: lParam is the mouse message. Left click
         // opens the window; right click opens the tray menu.
         WM_TRAY_CALLBACK if kind == KIND_SHELL => {
@@ -1250,6 +1350,32 @@ pub fn cursor_pos() -> (i32, i32) {
         let mut p = Point { x: 0, y: 0 };
         GetCursorPos(&mut p);
         (p.x, p.y)
+    }
+}
+
+/// True when the topmost window under the cursor belongs to the player: the
+/// main window (video host / mpv child) or one of its owned windows (bar,
+/// next-episode card). An overlapping window from another app returns false,
+/// so hovering the player never reveals the bar over another app.
+pub fn cursor_on_player(hwnd: Hwnd, cursor: (i32, i32)) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let under = WindowFromPoint(Point {
+            x: cursor.0,
+            y: cursor.1,
+        });
+        if under == 0 {
+            return false;
+        }
+        let root = GetAncestor(under, GA_ROOT);
+        if root == hwnd {
+            return true;
+        }
+        let bar = BAR_HWND.load(Ordering::SeqCst);
+        let banner = BANNER_HWND.load(Ordering::SeqCst);
+        root == bar || root == banner
     }
 }
 

@@ -222,6 +222,9 @@ impl Services {
             }
         }
         if self.tmdb_details {
+            if let Some(rating) = data["vote_average"].as_f64().filter(|r| *r > 0.0) {
+                meta["tmdbRating"] = json!(rating);
+            }
             copy_text(meta, "status", &data["status"]);
             copy_text(meta, "language", &data["original_language"]);
             let countries = country_codes(&data["production_countries"], &data["origin_country"]);
@@ -900,6 +903,24 @@ mod tests {
     }
 
     #[test]
+    fn tmdb_rating_follows_details_switch() {
+        let prefs = Services {
+            tmdb_details: false,
+            ..Default::default()
+        };
+        let mut meta = json!({});
+        prefs.merge_tmdb(&mut meta, &json!({"vote_average": 8.1}), "series");
+        assert!(meta.get("tmdbRating").is_none());
+        let prefs = Services::default();
+        let mut meta = json!({});
+        prefs.merge_tmdb(&mut meta, &json!({"vote_average": 8.1}), "series");
+        assert_eq!(meta["tmdbRating"], 8.1);
+        let mut meta = json!({});
+        prefs.merge_tmdb(&mut meta, &json!({"vote_average": 0}), "series");
+        assert!(meta.get("tmdbRating").is_none());
+    }
+
+    #[test]
     fn enrichment_includes_director_first_productions_trailers_cert_and_crew() {
         let prefs = Services::default();
         let mut meta = json!({"name": "Jogos Vorazes"});
@@ -908,6 +929,7 @@ mod tests {
             &json!({
                 "title": "Jogos Vorazes",
                 "status": "Released",
+                "vote_average": 7.5,
                 "original_language": "en",
                 "runtime": 142,
                 "production_countries": [{"iso_3166_1": "US", "name": "United States"}],
@@ -935,6 +957,7 @@ mod tests {
         );
 
         assert_eq!(meta["country"], "US");
+        assert_eq!(meta["tmdbRating"], 7.5);
         assert_eq!(meta["ageRating"], "14");
         assert_eq!(meta["castMembers"][0]["name"], "Gary Ross");
         assert_eq!(meta["castMembers"][0]["character"], "Diretor");

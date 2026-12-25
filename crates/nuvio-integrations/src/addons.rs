@@ -2,7 +2,13 @@ use crate::{IntegrationError, Result, default_http_client};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use url::Url;
+
+/// Public OpenSubtitles v3 Stremio service used as a subtitle fallback when
+/// no installed subtitle addon returns results.
+pub const OPEN_SUBTITLES_V3_BASE: &str = "https://opensubtitles-v3.strem.io";
+const OPEN_SUBTITLES_ADDON_NAME: &str = "OpenSubtitles";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AddonManifest {
@@ -94,6 +100,59 @@ pub struct AddonSubtitle {
     pub url: String,
     pub lang: String,
     pub addon_name: Option<String>,
+    /// Release or file hint shown next to the language (for example the
+    /// OpenSubtitles release name) so equal-language tracks can be told apart.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+fn encode_addon_path_segment(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        let ch = byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Builds the Stremio `subtitles` extra path segment used by OpenSubtitles:
+/// `videoHash=..&videoSize=..&filename=..`. Values are percent-encoded; the
+/// `=`/`&` separators stay literal, like official Nuvio.
+pub fn build_subtitle_extra(
+    video_hash: Option<&str>,
+    video_size: Option<u64>,
+    filename: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(hash) = video_hash.map(str::trim).filter(|h| !h.is_empty()) {
+        parts.push(format!("videoHash={}", encode_addon_path_segment(hash)));
+    }
+    if let Some(size) = video_size.filter(|s| *s > 0) {
+        parts.push(format!("videoSize={size}"));
+    }
+    if let Some(name) = filename.map(str::trim).filter(|f| !f.is_empty()) {
+        parts.push(format!("filename={}", encode_addon_path_segment(name)));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
+}
+
+/// OpenSubtitles v3 subtitle lookup URL (`tv` maps to `series`).
+pub fn open_subtitles_url(media_type: &str, id: &str, extra: Option<&str>) -> String {
+    let canonical_type = if media_type == "tv" { "series" } else { media_type };
+    let encoded_id = encode_addon_path_segment(id);
+    match extra.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ex) => format!(
+            "{OPEN_SUBTITLES_V3_BASE}/subtitles/{canonical_type}/{encoded_id}/{ex}.json"
+        ),
+        None => format!("{OPEN_SUBTITLES_V3_BASE}/subtitles/{canonical_type}/{encoded_id}.json"),
+    }
 }
 
 impl AddonCatalog {
@@ -474,6 +533,28 @@ impl AddonClient {
         };
         let canonical_type = if media_type == "tv" { "series" } else { media_type };
         let url = manifest.resource_url(resource, canonical_type, id, extra);
+        self.fetch_subtitles_url(&url, &manifest.name).await
+    }
+
+    /// Queries the public OpenSubtitles v3 service without requiring a
+    /// separate addon install. Used when installed subtitle addons return no
+    /// subtitles.
+    pub async fn fetch_opensubtitles(
+        &self,
+        media_type: &str,
+        id: &str,
+        extra: Option<&str>,
+    ) -> Result<Vec<AddonSubtitle>> {
+        let url = open_subtitles_url(media_type, id, extra);
+        self.fetch_subtitles_url(&url, OPEN_SUBTITLES_ADDON_NAME)
+            .await
+    }
+
+    async fn fetch_subtitles_url(
+        &self,
+        url: &str,
+        addon_name: &str,
+    ) -> Result<Vec<AddonSubtitle>> {
         let resp = self.http.get(url).send().await?;
         let status = resp.status();
         let body = resp.text().await?;
@@ -483,52 +564,7 @@ impl AddonClient {
                 body,
             });
         }
-        let root: Value = serde_json::from_str(&body)?;
-        let subs = root
-            .get("subtitles")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let mut out = Vec::new();
-        for item in subs {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            let Some(sub_url) = obj
-                .get("url")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let id = obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(sub_url)
-                .to_string();
-            let lang = obj
-                .get("lang")
-                .or_else(|| obj.get("language"))
-                .or_else(|| obj.get("languageCode"))
-                .or_else(|| obj.get("locale"))
-                .or_else(|| obj.get("label"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("und")
-                .to_string();
-            out.push(AddonSubtitle {
-                id,
-                url: sub_url.to_string(),
-                lang,
-                addon_name: Some(manifest.name.clone()),
-            });
-        }
-        Ok(out)
+        parse_subtitles_body(&body, addon_name)
     }
 
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
@@ -546,9 +582,21 @@ impl AddonClient {
 
     /// Fetches a subtitle file and decodes it as text. Subtitle files are often
     /// UTF-8 with a BOM, UTF-16, or Windows-1252, so plain `Response::text()`
-    /// can garble the lines.
-    pub async fn fetch_subtitle_text(&self, url: &str) -> Result<String> {
-        let resp = self.http.get(url).send().await?;
+    /// can garble the lines. Optional headers match the playing stream, since
+    /// some hosts protect their subtitle URLs the same way.
+    pub async fn fetch_subtitle_text_with_headers(
+        &self,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Result<String> {
+        let sanitized = sanitize_subtitle_headers(headers);
+        let req = self.http.get(url);
+        let req = if sanitized.is_empty() {
+            req
+        } else {
+            with_headers(req, Some(&sanitized))
+        };
+        let resp = req.send().await?;
         let status = resp.status();
         let bytes = resp.bytes().await?;
         if !status.is_success() {
@@ -560,45 +608,219 @@ impl AddonClient {
         Ok(decode_subtitle_bytes(&bytes))
     }
 
-    /// Computes OpenSubtitles 64-bit hash via HTTP Range headers (head 64 KiB + tail 64 KiB + file size).
-    pub async fn compute_opensubtitles_hash(&self, stream_url: &str) -> Option<(String, u64)> {
+    /// Computes the OpenSubtitles 64-bit hash via HTTP Range headers (head
+    /// 64 KiB + tail 64 KiB + file size), sending the stream's request headers
+    /// (proxy/debrid streams often need them for HEAD and Range).
+    pub async fn compute_opensubtitles_hash_with_headers(
+        &self,
+        stream_url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Option<(String, u64)> {
         if !(stream_url.starts_with("http://") || stream_url.starts_with("https://")) {
             return None;
         }
-        let head_resp = self.http.head(stream_url).send().await.ok()?;
-        let len_str = head_resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)?
-            .to_str()
-            .ok()?;
-        let file_size: u64 = len_str.parse().ok()?;
+        let file_size = match self.stream_size_head(stream_url, headers).await {
+            Some(size) => size,
+            None => self.stream_size_range_probe(stream_url, headers).await?,
+        };
         if file_size < 131_072 {
             return None;
         }
 
-        let head_range = "bytes=0-65535";
         let tail_start = file_size - 65_536;
         let tail_range = format!("bytes={tail_start}-{}", file_size - 1);
-
-        let (head_res, tail_res) = tokio::join!(
-            self.http.get(stream_url).header("Range", head_range).send(),
-            self.http.get(stream_url).header("Range", &tail_range).send(),
-        );
-        let head_bytes = head_res.ok()?.bytes().await.ok()?;
-        let tail_bytes = tail_res.ok()?.bytes().await.ok()?;
-        if head_bytes.len() < 65_536 || tail_bytes.len() < 65_536 {
+        let head_req = with_headers(self.http.get(stream_url), headers)
+            .header(reqwest::header::RANGE, "bytes=0-65535");
+        let tail_req = with_headers(self.http.get(stream_url), headers)
+            .header(reqwest::header::RANGE, &tail_range);
+        let (head_res, tail_res) = tokio::join!(head_req.send(), tail_req.send());
+        let head_res = head_res.ok()?;
+        let tail_res = tail_res.ok()?;
+        if head_res.status() != reqwest::StatusCode::PARTIAL_CONTENT
+            || tail_res.status() != reqwest::StatusCode::PARTIAL_CONTENT
+        {
             return None;
         }
-
-        let mut hash: u64 = file_size;
-        for &chunk in head_bytes[..65_536].as_chunks::<8>().0 {
-            hash = hash.wrapping_add(u64::from_le_bytes(chunk));
-        }
-        for &chunk in tail_bytes[..65_536].as_chunks::<8>().0 {
-            hash = hash.wrapping_add(u64::from_le_bytes(chunk));
-        }
-        Some((format!("{hash:016x}"), file_size))
+        let head_bytes = head_res.bytes().await.ok()?;
+        let tail_bytes = tail_res.bytes().await.ok()?;
+        opensubtitles_hash(file_size, &head_bytes, &tail_bytes).map(|hash| (hash, file_size))
     }
+
+    async fn stream_size_head(
+        &self,
+        stream_url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Option<u64> {
+        let resp = with_headers(self.http.head(stream_url), headers)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+        {
+            return None;
+        }
+        header_u64(resp.headers(), reqwest::header::CONTENT_LENGTH)
+    }
+
+    /// Some stream hosts reject HEAD; a one-byte Range GET exposes the total
+    /// size through `Content-Range: bytes 0-0/<total>` instead.
+    async fn stream_size_range_probe(
+        &self,
+        stream_url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Option<u64> {
+        let resp = with_headers(self.http.get(stream_url), headers)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .send()
+            .await
+            .ok()?;
+        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            let value = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)?
+                .to_str()
+                .ok()?;
+            return value.rsplit('/').next()?.trim().parse::<u64>().ok();
+        }
+        if resp.status().is_success() {
+            return header_u64(resp.headers(), reqwest::header::CONTENT_LENGTH);
+        }
+        None
+    }
+}
+
+fn with_headers(
+    req: reqwest::RequestBuilder,
+    headers: Option<&HashMap<String, String>>,
+) -> reqwest::RequestBuilder {
+    let mut req = req;
+    if let Some(map) = headers {
+        for (key, value) in map {
+            req = req.header(key, value);
+        }
+    }
+    req
+}
+
+/// Drops empty header names/values and `Range` before a subtitle download,
+/// matching the official playback-header cleanup. A stream's byte range must
+/// not leak into a subtitle file request.
+fn sanitize_subtitle_headers(
+    headers: Option<&HashMap<String, String>>,
+) -> HashMap<String, String> {
+    let mut sanitized = HashMap::new();
+    let Some(headers) = headers else {
+        return sanitized;
+    };
+    for (raw_key, raw_value) in headers {
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        if key.is_empty() || value.is_empty() || key.eq_ignore_ascii_case("range") {
+            continue;
+        }
+        sanitized.insert(key.to_string(), value.to_string());
+    }
+    sanitized
+}
+
+fn header_u64(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn opensubtitles_hash(file_size: u64, head: &[u8], tail: &[u8]) -> Option<String> {
+    if head.len() < 65_536 || tail.len() < 65_536 {
+        return None;
+    }
+    let mut hash: u64 = file_size;
+    for &chunk in head[..65_536].as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(chunk));
+    }
+    for &chunk in tail[..65_536].as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(chunk));
+    }
+    Some(format!("{hash:016x}"))
+}
+
+fn subtitle_label(
+    obj: &serde_json::Map<String, Value>,
+    lang: &str,
+    addon_name: &str,
+) -> Option<String> {
+    for key in ["label", "movieReleaseName", "subtitleFileName"] {
+        let Some(value) = obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if value.eq_ignore_ascii_case(lang) || value.eq_ignore_ascii_case(addon_name) {
+            continue;
+        }
+        return Some(value.to_string());
+    }
+    None
+}
+
+fn parse_subtitles_body(body: &str, addon_name: &str) -> Result<Vec<AddonSubtitle>> {
+    let root: Value = serde_json::from_str(body)?;
+    let subs = root
+        .get("subtitles")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    for item in subs {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(sub_url) = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sub_url)
+            .to_string();
+        let lang = obj
+            .get("lang")
+            .or_else(|| obj.get("language"))
+            .or_else(|| obj.get("languageCode"))
+            .or_else(|| obj.get("locale"))
+            .or_else(|| obj.get("label"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("und")
+            .to_string();
+        let label = subtitle_label(obj, &lang, addon_name);
+        out.push(AddonSubtitle {
+            id,
+            url: sub_url.to_string(),
+            lang,
+            addon_name: Some(addon_name.to_string()),
+            label,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -813,6 +1035,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subtitle_headers_drop_range_and_empty_values() {
+        let input: HashMap<String, String> = [
+            (" X-Test ", " secret "),
+            ("Range", "bytes=0-1023"),
+            ("range", "bytes=0-1"),
+            ("X-Empty", "  "),
+            ("", "value"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let out = sanitize_subtitle_headers(Some(&input));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.get("X-Test").map(String::as_str), Some("secret"));
+        assert!(sanitize_subtitle_headers(None).is_empty());
+    }
+
+    #[test]
     fn parses_stremio_manifest_strings_and_objects() {
         let payload = r#"{
             "id": "org.nuvio.test",
@@ -865,5 +1105,150 @@ mod tests {
             decode_subtitle_bytes(&[0xFE, 0xFF, 0x00, b'A', 0x00, 0xE6, 0x99]),
             "Aæ"
         );
+    }
+
+    #[test]
+    fn builds_opensubtitles_extra_and_url() {
+        let extra = build_subtitle_extra(
+            Some("0123456789abcdef"),
+            Some(1234),
+            Some("Min Film (2024).mkv"),
+        );
+        assert_eq!(
+            extra.as_deref(),
+            Some("videoHash=0123456789abcdef&videoSize=1234&filename=Min%20Film%20%282024%29.mkv")
+        );
+        assert_eq!(build_subtitle_extra(None, Some(0), Some("   ")), None);
+        assert_eq!(
+            open_subtitles_url("tv", "tt1:2:3", extra.as_deref()),
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt1%3A2%3A3/videoHash=0123456789abcdef&videoSize=1234&filename=Min%20Film%20%282024%29.mkv.json"
+        );
+        assert_eq!(
+            open_subtitles_url("movie", "tt42", None),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt42.json"
+        );
+    }
+
+    #[test]
+    fn parses_subtitles_and_open_subtitles_labels() {
+        let payload = r#"{"subtitles":[
+            {"id":"1","url":"https://subs.example/a.srt","lang":"eng","movieReleaseName":"Dune.Part.Two.2024.1080p.WEB-DL"},
+            {"id":"2","url":"https://subs.example/b.srt","lang":"dan","subtitleFileName":"Film.2024.DANiSH.srt","label":"dan"},
+            {"url":"https://subs.example/c.srt"}
+        ]}"#;
+        let subs = parse_subtitles_body(payload, "OpenSubtitles").unwrap();
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0].lang, "eng");
+        assert_eq!(subs[0].addon_name.as_deref(), Some("OpenSubtitles"));
+        assert_eq!(subs[0].label.as_deref(), Some("Dune.Part.Two.2024.1080p.WEB-DL"));
+        assert_eq!(subs[1].label.as_deref(), Some("Film.2024.DANiSH.srt"));
+        assert_eq!(subs[2].lang, "und");
+        assert_eq!(subs[2].label, None);
+    }
+
+    #[test]
+    fn computes_opensubtitles_hash_from_chunks() {
+        let zeros = vec![0u8; 65_536];
+        assert_eq!(
+            opensubtitles_hash(131_072, &zeros, &zeros).as_deref(),
+            Some("0000000000020000")
+        );
+        assert_eq!(opensubtitles_hash(131_072, &zeros[..100], &zeros), None);
+    }
+
+    #[tokio::test]
+    async fn computes_hash_with_headers_and_range_probe() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let body: Vec<u8> = (0..=255u8).cycle().take(150_000).collect();
+        let serving = body.clone();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = serving.clone();
+                let seen = seen_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    seen.lock().unwrap().push(req.clone());
+                    let first = req.lines().next().unwrap_or("");
+                    let reply: Vec<u8> = if first.starts_with("HEAD ") {
+                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    } else {
+                        let range = req.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("range")
+                                .then(|| value.trim().to_string())
+                        });
+                        let spec = range
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .unwrap_or("0-0");
+                        let (a, b) = spec.split_once('-').unwrap_or(("0", "0"));
+                        let start: usize = a.parse().unwrap_or(0);
+                        let end: usize = b.parse().unwrap_or(start);
+                        let end = end.min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let mut head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            data.len()
+                        )
+                        .into_bytes();
+                        head.extend_from_slice(slice);
+                        head
+                    };
+                    let _ = socket.write_all(&reply).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let client = AddonClient::new().unwrap();
+        let headers: HashMap<String, String> = [("X-Test", "secret")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let (hash, size) = client
+            .compute_opensubtitles_hash_with_headers(
+                &format!("http://{addr}/video.mp4"),
+                Some(&headers),
+            )
+            .await
+            .expect("hash");
+        server.abort();
+
+        assert_eq!(size, 150_000);
+        assert_eq!(
+            Some(hash),
+            opensubtitles_hash(150_000, &body[..65_536], &body[150_000 - 65_536..])
+        );
+        let requests = seen.lock().unwrap();
+        assert!(requests.first().unwrap().starts_with("HEAD "));
+        assert!(requests.iter().any(|r| r.to_ascii_lowercase().contains("range: bytes=0-0")));
+        for req in requests.iter() {
+            assert!(req.to_ascii_lowercase().contains("x-test: secret"), "{req}");
+        }
     }
 }

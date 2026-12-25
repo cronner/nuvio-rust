@@ -589,12 +589,33 @@ fn apply_watched_snapshot(
     changes
 }
 
+/// True when a Floppy progress row describes activity at or before the user
+/// removed that resume point in Nuvio-rust. Such rows are skipped so a Floppy
+/// snapshot does not bring a removed Continue card back; newer Floppy
+/// activity (watched on another device) still wins.
+fn progress_row_suppressed(
+    ignored: &HashMap<String, i64>,
+    pkey: &str,
+    row: &FloppySyncRow,
+) -> bool {
+    let Some(&removed_at) = ignored.get(&format!("p:{pkey}")) else {
+        return false;
+    };
+    let row_time = row
+        .watched_at
+        .as_deref()
+        .and_then(parse_rfc3339_ms)
+        .unwrap_or(0);
+    row_time <= removed_at
+}
+
 fn apply_progress_snapshot(
     local: &mut LocalData,
     state: &mut FloppySyncState,
     rows: &[FloppySyncRow],
     now_ms: i64,
     sync_start_ms: i64,
+    ignored: &HashMap<String, i64>,
 ) -> Changes {
     let old_mirror = std::mem::take(&mut state.progress_mirror);
     let mut new_mirror: HashMap<String, ProgressMirror> = HashMap::new();
@@ -608,6 +629,9 @@ fn apply_progress_snapshot(
         let delete = row.is_delete();
         let pos_ms = row.position_seconds.unwrap_or(0).max(0) * 1000;
         let dur_ms = row.duration_seconds.unwrap_or(0).max(0) * 1000;
+        if !delete && !completed && pos_ms > 0 && progress_row_suppressed(ignored, &pkey, row) {
+            continue;
+        }
         if delete || completed || pos_ms <= 0 {
             if completed && !delete {
                 let wk = crate::watched_key(&content_id, season, episode);
@@ -743,6 +767,7 @@ fn apply_progress_feed(
     state: &mut FloppySyncState,
     rows: &[FloppySyncRow],
     now_ms: i64,
+    ignored: &HashMap<String, i64>,
 ) -> Changes {
     let mut changes = Changes::default();
     for row in rows {
@@ -755,6 +780,10 @@ fn apply_progress_feed(
         let completed = row.completed.unwrap_or(false);
         let pos_ms = row.position_seconds.unwrap_or(0).max(0) * 1000;
         let dur_ms = row.duration_seconds.unwrap_or(0).max(0) * 1000;
+        if !delete && !completed && pos_ms > 0 && progress_row_suppressed(ignored, &pkey, row) {
+            state.progress_mirror.remove(&pkey);
+            continue;
+        }
         if delete || completed || pos_ms <= 0 {
             if local.progress.remove(&pkey).is_some() {
                 changes.progress = true;
@@ -911,7 +940,10 @@ async fn pull_resource(
         let page = client.fetch_feed_page(&url, cursor).await?;
         let changes = match resource {
             FeedResource::Watched => apply_watched_feed(local, state, &page.results),
-            FeedResource::Progress => apply_progress_feed(local, state, &page.results, now_ms),
+            FeedResource::Progress => {
+                let ignored = crate::load_official_ignored_inner(kv);
+                apply_progress_feed(local, state, &page.results, now_ms, &ignored)
+            }
         };
         let next = page.next_cursor.unwrap_or(cursor).max(cursor);
         match resource {
@@ -966,12 +998,14 @@ async fn bootstrap_and_reconcile(
     let watched_rows = fetch_snapshot(client, &boot.snapshots.watched, "watched").await?;
     let progress_rows = fetch_snapshot(client, &boot.snapshots.progress, "progress").await?;
     let mut changes = apply_watched_snapshot(local, state, &watched_rows);
+    let ignored = crate::load_official_ignored_inner(kv);
     changes.merge(apply_progress_snapshot(
         local,
         state,
         &progress_rows,
         now_ms,
         sync_start_ms,
+        &ignored,
     ));
     state.context = boot.context;
     state.generation = boot.generation;
@@ -1232,7 +1266,7 @@ mod tests {
         assert_eq!(state.watched_mirror.len(), 1);
 
         let progress_changes =
-            apply_progress_snapshot(&mut local, &mut state, &progress_rows, 50_000, 10_000);
+            apply_progress_snapshot(&mut local, &mut state, &progress_rows, 50_000, 10_000, &HashMap::new());
         assert!(progress_changes.progress);
         // Stale mirrored resume entry removed, local-only conflicting kept.
         assert!(!local.progress.contains_key("tmdb:9"));
@@ -1317,7 +1351,7 @@ mod tests {
             .collect(),
         };
         let mut feed_state = sample_state();
-        let ch = apply_progress_feed(&mut progress_local, &mut feed_state, &rows, 99_000);
+        let ch = apply_progress_feed(&mut progress_local, &mut feed_state, &rows, 99_000, &HashMap::new());
         assert!(ch.progress);
         assert!(progress_local.progress.contains_key("tmdb:1668_s1e1"));
         assert!(!progress_local.progress.contains_key("tmdb:603"));
@@ -1325,6 +1359,82 @@ mod tests {
         assert!(progress_local.watched.contains("tmdb:604"));
         assert!(feed_state.progress_mirror.contains_key("tmdb:1668_s1e1"));
         assert!(!feed_state.progress_mirror.contains_key("tmdb:603"));
+    }
+
+    #[test]
+    fn removed_progress_stays_removed_until_floppy_sees_newer_activity() {
+        let mut local = LocalData {
+            watched: HashSet::new(),
+            watched_times: HashMap::new(),
+            progress: HashMap::new(),
+        };
+        let removed_at = parse_rfc3339_ms("2026-01-02T12:00:00Z").unwrap();
+        let ignored: HashMap<String, i64> = [("p:tmdb:21".to_string(), removed_at)]
+            .into_iter()
+            .collect();
+        let snapshot_rows = vec![
+            serde_json::from_value::<FloppySyncRow>(json!({
+                "media_type": "movie", "ids": {"tmdb": "21"},
+                "position_seconds": 300, "duration_seconds": 1200, "completed": false,
+                "watched_at": "2026-01-02T11:00:00Z"
+            }))
+            .unwrap(),
+            serde_json::from_value::<FloppySyncRow>(json!({
+                "media_type": "movie", "ids": {"tmdb": "22"},
+                "position_seconds": 200, "duration_seconds": 1200, "completed": false,
+                "watched_at": "2026-01-02T11:30:00Z"
+            }))
+            .unwrap(),
+        ];
+        let mut state = sample_state();
+        let ch = apply_progress_snapshot(
+            &mut local,
+            &mut state,
+            &snapshot_rows,
+            90_000,
+            80_000,
+            &ignored,
+        );
+        assert!(ch.progress);
+        assert!(!local.progress.contains_key("tmdb:21"));
+        assert!(!state.progress_mirror.contains_key("tmdb:21"));
+        assert!(local.progress.contains_key("tmdb:22"));
+
+        let feed_rows = vec![
+            serde_json::from_value::<FloppySyncRow>(json!({
+                "sequence": 1, "kind": "upsert", "media_type": "movie",
+                "ids": {"tmdb": "21"}, "position_seconds": 300,
+                "duration_seconds": 1200, "completed": false,
+                "watched_at": "2026-01-02T11:59:59Z"
+            }))
+            .unwrap(),
+        ];
+        let _ = apply_progress_feed(&mut local, &mut state, &feed_rows, 95_000, &ignored);
+        assert!(!local.progress.contains_key("tmdb:21"));
+        assert!(!state.progress_mirror.contains_key("tmdb:21"));
+
+        let newer_rows = vec![
+            serde_json::from_value::<FloppySyncRow>(json!({
+                "media_type": "movie", "ids": {"tmdb": "21"},
+                "position_seconds": 600, "duration_seconds": 1200, "completed": false,
+                "watched_at": "2026-01-02T12:00:01Z"
+            }))
+            .unwrap(),
+        ];
+        let ch = apply_progress_snapshot(
+            &mut local,
+            &mut state,
+            &newer_rows,
+            99_000,
+            96_000,
+            &ignored,
+        );
+        assert!(ch.progress);
+        assert_eq!(
+            local.progress.get("tmdb:21").map(|e| e.position),
+            Some(600_000)
+        );
+        assert!(state.progress_mirror.contains_key("tmdb:21"));
     }
 
     #[test]

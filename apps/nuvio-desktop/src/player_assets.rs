@@ -9,49 +9,20 @@ pub struct SubtitleCueItem {
     pub text: String,
 }
 
-/// Parses SRT, WebVTT, or ASS/SSA subtitle text into sorted cue entries for AutoSync.
+/// Parses SRT, WebVTT, ASS/SSA, or TTML/DFXP subtitle text into sorted cue entries for AutoSync.
 pub fn parse_subtitle_cues(raw: &str) -> Vec<SubtitleCueItem> {
-    let cleaned = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let mut cues = Vec::new();
-
-    if cleaned.contains("[Events]") && cleaned.contains("Dialogue:") {
-        for line in cleaned.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("Dialogue:") {
-                let parts: Vec<&str> = rest.splitn(10, ',').collect();
-                if parts.len() == 10
-                    && let Some(start_ms) = parse_timestamp_ms(parts[1].trim())
-                {
-                    let text = strip_tags_and_ass(parts[9].trim());
-                    if !text.is_empty() {
-                        cues.push((start_ms, text));
-                    }
-                }
-            }
-        }
+    let cleaned = raw
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let sample: String = cleaned.chars().take(4096).collect::<String>().to_ascii_lowercase();
+    let mut cues = if sample.contains("[events]") && sample.contains("dialogue:") {
+        parse_ass_cues(&cleaned)
+    } else if (sample.contains("<tt") || sample.contains("ttml")) && sample.contains("<p") {
+        parse_ttml_cues(&cleaned)
     } else {
-        for block in cleaned.split("\n\n") {
-            let lines: Vec<&str> = block
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
-            let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
-                continue;
-            };
-            let timing = lines[arrow_idx];
-            let Some((start_str, _)) = timing.split_once("-->") else {
-                continue;
-            };
-            let Some(start_ms) = parse_timestamp_ms(start_str.trim()) else {
-                continue;
-            };
-            let text = strip_tags_and_ass(&lines[arrow_idx + 1..].join(" "));
-            if !text.is_empty() {
-                cues.push((start_ms, text));
-            }
-        }
-    }
+        parse_timed_text_cues(&cleaned)
+    };
 
     cues.sort_by_key(|(ms, _)| *ms);
     cues.into_iter()
@@ -63,6 +34,226 @@ pub fn parse_subtitle_cues(raw: &str) -> Vec<SubtitleCueItem> {
             text,
         })
         .collect()
+}
+
+/// SRT and WebVTT share `start --> end` timing lines. Scanning line by line
+/// also skips WebVTT headers, NOTE/STYLE blocks and cue ids without breaking on
+/// blank lines that contain spaces.
+fn parse_timed_text_cues(text: &str) -> Vec<(i64, String)> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let timing = |line: &str| -> Option<(i64, Option<i64>)> {
+        let (start_raw, end_raw) = line.split_once("-->")?;
+        let start_ms = parse_timestamp_ms(start_raw.trim())?;
+        Some((start_ms, parse_timestamp_ms(end_raw.trim())))
+    };
+    let mut cues = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some((start_ms, end_ms)) = timing(lines[i]) else {
+            i += 1;
+            continue;
+        };
+        if let Some(end_ms) = end_ms
+            && end_ms <= start_ms
+        {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut parts: Vec<&str> = Vec::new();
+        while j < lines.len() && !lines[j].is_empty() && timing(lines[j]).is_none() {
+            parts.push(lines[j]);
+            j += 1;
+        }
+        let body = strip_tags_and_ass(&parts.join(" "));
+        if !body.is_empty() {
+            cues.push((start_ms, body));
+        }
+        i = j.max(i + 1);
+    }
+    cues
+}
+
+fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &input[prefix.len()..])
+}
+
+/// ASS/SSA events. Reads the `Format:` line so custom field orders work,
+/// instead of assuming the default ten columns with Text at the end.
+fn parse_ass_cues(text: &str) -> Vec<(i64, String)> {
+    let mut cues = Vec::new();
+    let mut in_events = false;
+    let mut field_count = 10usize;
+    let mut start_idx = 1usize;
+    let mut end_idx = 2usize;
+    let mut text_idx = 9usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.eq_ignore_ascii_case("[Events]") {
+            in_events = true;
+            field_count = 10;
+            start_idx = 1;
+            end_idx = 2;
+            text_idx = 9;
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = false;
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(line, "Format:") {
+            let fields: Vec<String> = rest
+                .split(',')
+                .map(|field| field.trim().to_ascii_lowercase())
+                .collect();
+            if !fields.is_empty() {
+                field_count = fields.len();
+                start_idx = fields.iter().position(|f| f == "start").unwrap_or(1);
+                end_idx = fields.iter().position(|f| f == "end").unwrap_or(2);
+                text_idx = fields
+                    .iter()
+                    .position(|f| f == "text")
+                    .unwrap_or(field_count.saturating_sub(1));
+            }
+            continue;
+        }
+        let Some(rest) = strip_prefix_ci(line, "Dialogue:") else {
+            continue;
+        };
+        let columns = field_count.max(text_idx + 1);
+        let parts: Vec<&str> = rest.splitn(columns, ',').collect();
+        if parts.len() <= start_idx || parts.len() <= text_idx {
+            continue;
+        }
+        let Some(start_ms) = parse_timestamp_ms(parts[start_idx].trim()) else {
+            continue;
+        };
+        if let Some(end_ms) = parts.get(end_idx).and_then(|v| parse_timestamp_ms(v.trim()))
+            && end_ms <= start_ms
+        {
+            continue;
+        }
+        let body = strip_tags_and_ass(parts[text_idx]);
+        if !body.is_empty() {
+            cues.push((start_ms, body));
+        }
+    }
+    cues
+}
+
+fn parse_ttml_cues(text: &str) -> Vec<(i64, String)> {
+    let lower = text.to_ascii_lowercase();
+    let mut cues = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<p") {
+        let open = pos + rel;
+        let after = open + 2;
+        let boundary_ok = lower[after..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace() || c == '>');
+        if !boundary_ok {
+            pos = after;
+            continue;
+        }
+        let Some(tag_end_rel) = lower[after..].find('>') else {
+            break;
+        };
+        let tag_end = after + tag_end_rel;
+        if text[..tag_end].ends_with('/') {
+            pos = tag_end + 1;
+            continue;
+        }
+        let Some(close_rel) = lower[tag_end + 1..].find("</p>") else {
+            break;
+        };
+        let close = tag_end + 1 + close_rel;
+        let attrs = &text[after..tag_end];
+        let body_raw = &text[tag_end + 1..close];
+        pos = close + 4;
+        let Some(start_raw) = attr_value(attrs, "begin").or_else(|| attr_value(attrs, "start")) else {
+            continue;
+        };
+        let Some(start_ms) = parse_ttml_timestamp(start_raw) else {
+            continue;
+        };
+        let end_ms = attr_value(attrs, "end")
+            .and_then(parse_ttml_timestamp)
+            .unwrap_or(start_ms + 3000);
+        if end_ms <= start_ms {
+            continue;
+        }
+        let body = strip_tags_and_ass(body_raw);
+        if !body.is_empty() {
+            cues.push((start_ms, body));
+        }
+    }
+    cues
+}
+
+fn attr_value<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(name) {
+        let at = pos + rel;
+        let before_ok = attrs[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_ascii_whitespace());
+        let after = at + name.len();
+        let after_ok = after < attrs.len()
+            && attrs[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '=');
+        if before_ok && after_ok {
+            let rest = attrs[after..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let body = &rest[1..];
+                    return body.find(quote).map(|end| &body[..end]);
+                }
+            }
+        }
+        pos = after.max(pos + 1);
+    }
+    None
+}
+
+fn parse_ttml_timestamp(input: &str) -> Option<i64> {
+    let token = input.split_whitespace().next()?;
+    if let Some(ms) = parse_timestamp_ms(token) {
+        return Some(ms.max(0));
+    }
+    let parts: Vec<&str> = token.split(':').collect();
+    if parts.len() == 4 {
+        let h = parts[0].parse::<i64>().ok()?;
+        let m = parts[1].parse::<i64>().ok()?;
+        let s = parts[2].parse::<i64>().ok()?;
+        let frames = parts[3].split('.').next()?.parse::<i64>().ok()?;
+        return Some((h * 3_600_000 + m * 60_000 + s * 1_000 + frames * 1_000 / 30).max(0));
+    }
+    if parts.len() > 1 {
+        return None;
+    }
+    let split = token.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number, unit) = token.split_at(split);
+    let value = number.parse::<f64>().ok()?;
+    let multiplier = match unit.to_ascii_lowercase().as_str() {
+        "h" => 3_600_000.0,
+        "m" => 60_000.0,
+        "s" => 1_000.0,
+        "ms" => 1.0,
+        _ => return None,
+    };
+    Some(((value * multiplier).round() as i64).max(0))
 }
 
 fn parse_timestamp_ms(input: &str) -> Option<i64> {
@@ -84,48 +275,89 @@ fn parse_timestamp_ms(input: &str) -> Option<i64> {
     Some(((h * 3600 + m * 60) * 1000) + (s * 1000.0).round() as i64)
 }
 
-fn strip_tags_and_ass(input: &str) -> String {
+fn decode_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_angle = false;
-    let mut in_brace = false;
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '<' {
-            in_angle = true;
-            i += 1;
-            continue;
-        }
-        if ch == '>' && in_angle {
-            in_angle = false;
-            i += 1;
-            continue;
-        }
-        if ch == '{' {
-            in_brace = true;
-            i += 1;
-            continue;
-        }
-        if ch == '}' && in_brace {
-            in_brace = false;
-            i += 1;
-            continue;
-        }
-        if !in_angle && !in_brace {
-            if ch == '\\' && i + 1 < chars.len() && (chars[i + 1] == 'N' || chars[i + 1] == 'n') {
-                out.push(' ');
-                i += 2;
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(semi) = after.find(';').filter(|&i| i <= 12) {
+            let entity = &after[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
                 continue;
             }
-            out.push(ch);
         }
-        i += 1;
+        out.push('&');
+        rest = &after[1..];
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out.push_str(rest);
+    out
 }
 
-fn format_cue_clock(ms: i64) -> String {
+fn strip_tags_and_ass(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let Some(pos) = rest.find(|c| matches!(c, '<' | '{' | '\\')) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(tag) = tail.strip_prefix('<') {
+            if let Some(end) = tag.find('>') {
+                let name = tag[..end].trim_start().to_ascii_lowercase();
+                if name.starts_with("br") {
+                    out.push(' ');
+                }
+                rest = &tag[end + 1..];
+                continue;
+            }
+        } else if let Some(block) = tail.strip_prefix('{') {
+            if let Some(end) = block.find('}') {
+                rest = &block[end + 1..];
+                continue;
+            }
+        } else if let Some(after_slash) = tail.strip_prefix('\\') {
+            let mut chars = after_slash.chars();
+            if let Some(next) = chars.next()
+                && matches!(next, 'N' | 'n' | 'h')
+            {
+                out.push(' ');
+                rest = &after_slash[next.len_utf8()..];
+                continue;
+            }
+        }
+        out.push_str(&tail[..1]);
+        rest = &tail[1..];
+    }
+    decode_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn format_cue_clock(ms: i64) -> String {
     let total_secs = (ms.max(0) / 1000) as u64;
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
@@ -134,5 +366,61 @@ fn format_cue_clock(ms: i64) -> String {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_srt_and_strips_markup() {
+        let raw = "1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hello</i> {\\an8}world &amp; more\r\n\r\n2\r\n00:00:04,000 --> 00:00:05,000\r\nSecond line\r\n";
+        let cues = parse_subtitle_cues(raw);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].time_ms, 1_500);
+        assert_eq!(cues[0].time_label, "00:01");
+        assert_eq!(cues[0].text, "Hello world & more");
+        assert_eq!(cues[1].text, "Second line");
+    }
+
+    #[test]
+    fn parses_vtt_with_notes_ids_and_settings() {
+        let raw = "WEBVTT\n\nNOTE ignore this\n\ncue-id\n00:01.000 --> 00:02.500 align:start\n<v Bob>Hi there</v>\n\n00:03.000 --> 00:04.000\nNext line\n";
+        let cues = parse_subtitle_cues(raw);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].time_ms, 1_000);
+        assert_eq!(cues[0].text, "Hi there");
+        assert_eq!(cues[1].time_ms, 3_000);
+        assert_eq!(cues[1].text, "Next line");
+    }
+
+    #[test]
+    fn parses_ass_with_format_line_and_skips_bad_ranges() {
+        let raw = "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1}Hello, world\\Nsecond line\nDialogue: 0,0:00:05.00,0:00:02.00,Default,,0,0,0,,Bad range\n";
+        let cues = parse_subtitle_cues(raw);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].time_ms, 1_000);
+        assert_eq!(cues[0].text, "Hello, world second line");
+    }
+
+    #[test]
+    fn parses_ttml_with_offsets_entities_and_line_breaks() {
+        let raw = "<?xml version=\"1.0\"?><tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:00:01.000\" end=\"00:00:03.000\">Tom &amp; Jerry<br/>line two</p><p begin=\"4s\" end=\"6s\">Next &lt;tag&gt;</p><p begin=\"00:00:07:15\" end=\"00:00:09:00\">Frames</p></div></body></tt>";
+        let cues = parse_subtitle_cues(raw);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].time_ms, 1_000);
+        assert_eq!(cues[0].text, "Tom & Jerry line two");
+        assert_eq!(cues[1].time_ms, 4_000);
+        assert_eq!(cues[1].text, "Next <tag>");
+        assert_eq!(cues[2].time_ms, 7_500);
+        assert_eq!(cues[2].text, "Frames");
+    }
+
+    #[test]
+    fn formats_cue_clocks_for_minutes_and_hours() {
+        assert_eq!(format_cue_clock(-1), "00:00");
+        assert_eq!(format_cue_clock(61_000), "01:01");
+        assert_eq!(format_cue_clock(3_661_000), "01:01:01");
     }
 }

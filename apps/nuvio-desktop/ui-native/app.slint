@@ -15,6 +15,7 @@ export struct CardItem {
     progress: float,
     badge: string,
     watched: bool,
+    in-library: bool,
 }
 
 export struct CardRow {
@@ -25,12 +26,16 @@ export struct CardRow {
 // episode title on top, like the official Nuvio Continue Watching cards.
 export struct ContinueItem {
     key: string,
+    kind: string,
     code: string,
     title: string,
     episode: string,
     image: image,
     progress: float,
     badge: string,
+    // 0 = dark time-left/air-date badge, 1 = blue new episode,
+    // 2 = amber new season (colors from the official Nuvio cards).
+    badge-tone: int,
 }
 
 // One day cell in the Kalender month grid.
@@ -84,6 +89,27 @@ export struct EpisodeItem {
     watched: bool,
 }
 
+// One cast/crew card on the detail page.
+export struct PersonItem {
+    name: string,
+    role: string,
+    initial: string,
+    image: image,
+    has-image: bool,
+}
+
+// One external rating pill (for example IMDb 8.2).
+export struct RatingItem {
+    label: string,
+    value: string,
+}
+
+// One trailer button on the detail page.
+export struct TrailerItem {
+    key: string,
+    label: string,
+}
+
 export struct StreamItem {
     index: int,
     provider: string,
@@ -96,10 +122,24 @@ export struct StreamItem {
     playable: bool,
 }
 
-// One quality filter chip above the stream list (key "" = all).
+// One row in the player's Sources menu (index refers to the stream list).
+export struct SourceItem {
+    index: int,
+    provider: string,
+    name: string,
+    detail: string,
+    meta: string,
+    quality: string,
+    current: bool,
+    playable: bool,
+}
+
+// One filter chip above the stream list (key "" = all). `count` is an
+// optional number shown in parentheses next to the label.
 export struct StreamCat {
     key: string,
     text: string,
+    count: string,
     active: bool,
 }
 
@@ -114,6 +154,7 @@ export struct CueItem {
     id: string,
     time: string,
     text: string,
+    selected: bool,
 }
 
 export struct AddonItem {
@@ -151,6 +192,12 @@ export struct PlayerLabels {
     audio-title: string,
     subtitles-title: string,
     speed-title: string,
+    sources: string,
+    sources-title: string,
+    sources-loading: string,
+    no-sources: string,
+    playing: string,
+    all: string,
     fullscreen: string,
     exit-fullscreen: string,
     next-episode: string,
@@ -204,12 +251,26 @@ export global L {
     in property <string> search-clear: "";
     // Library
     in property <string> library-empty: "";
+    in property <string> library-search-placeholder: "";
+    in property <string> library-no-results: "";
+    in property <string> library-sort-default: "";
+    in property <string> library-sort-title: "";
+    in property <string> library-sort-year: "";
+    in property <string> library-sort-rating: "";
     // Common
     in property <string> back: "";
     in property <string> loading: "";
     // Detail
     in property <string> episodes: "";
     in property <string> no-episodes: "";
+    in property <string> detail-cast: "";
+    in property <string> detail-trailers: "";
+    // Context menus (right-click)
+    in property <string> ctx-mark-watched: "";
+    in property <string> ctx-mark-unwatched: "";
+    in property <string> ctx-add-library: "";
+    in property <string> ctx-remove-library: "";
+    in property <string> ctx-cw-remove: "";
     // Streams
     in property <string> streams-loading: "";
     in property <string> streams-none: "";
@@ -232,6 +293,44 @@ export global L {
     in property <string> tray-close-note: "";
     in property <string> settings-server: "";
     in property <string> settings-server-note: "";
+    in property <string> settings-services: "";
+    in property <string> settings-services-note: "";
+    in property <string> services-tmdb-key-label: "";
+    in property <string> services-tmdb-key-placeholder: "";
+    in property <string> services-mdblist-key-label: "";
+    in property <string> services-mdblist-key-placeholder: "";
+    in property <string> settings-playback: "";
+    in property <string> playback-note: "";
+    in property <string> pref-audio-label: "";
+    in property <string> pref-audio-placeholder: "";
+    in property <string> pref-sub-label: "";
+    in property <string> pref-sub-placeholder: "";
+    in property <string> mpv-path-label: "";
+    in property <string> mpv-path-placeholder: "";
+    in property <string> auto-subtitle-label: "";
+    in property <string> auto-subtitle-note: "";
+    in property <string> strip-sdh-label: "";
+    in property <string> strip-sdh-note: "";
+    in property <string> next-episode-label: "";
+    in property <string> next-episode-note: "";
+    in property <string> external-player-label: "";
+    in property <string> external-player-note: "";
+    in property <string> night-mode-label: "";
+    in property <string> night-mode-note: "";
+    in property <string> night-off: "";
+    in property <string> night-low: "";
+    in property <string> night-medium: "";
+    in property <string> night-high: "";
+    in property <string> pref-audio-2-label: "";
+    in property <string> pref-audio-2-placeholder: "";
+    in property <string> pref-sub-2-label: "";
+    in property <string> pref-sub-2-placeholder: "";
+    in property <string> sub-style-label: "";
+    in property <string> sub-style-note: "";
+    in property <string> sub-size-label: "";
+    in property <string> sub-bold-label: "";
+    in property <string> sub-outline-label: "";
+    in property <string> sub-shadow-label: "";
     in property <string> settings-account: "";
     in property <string> account-connected: "";
     in property <string> account-not-connected: "";
@@ -303,6 +402,7 @@ export global Ico {
     in property <image> volume;
     in property <image> audio;
     in property <image> subtitles;
+    in property <image> sources;
     in property <image> fullscreen;
     in property <image> fullscreen-exit;
     in property <image> close;
@@ -497,6 +597,8 @@ component PillButton inherits Rectangle {
 // White pill with dark text for a selected option (settings, seasons).
 component ChoiceChip inherits Rectangle {
     in property <string> text;
+    // Optional count shown as a muted "(n)" after the label.
+    in property <string> count: "";
     in property <bool> active: false;
     in property <length> min-w: 0px;
     in property <length> h: 38px;
@@ -512,6 +614,7 @@ component ChoiceChip inherits Rectangle {
         cross-axis-alignment: center;
         padding-left: 16px;
         padding-right: 16px;
+        spacing: root.count != "" ? 5px : 0px;
         Text {
             text: root.text;
             color: root.active ? #111111 : #E8EAED;
@@ -520,6 +623,14 @@ component ChoiceChip inherits Rectangle {
             vertical-alignment: center;
             horizontal-alignment: center;
             overflow: elide;
+        }
+        if (root.count != "") : Text {
+            text: "(" + root.count + ")";
+            color: root.active ? #62626A : #9AA0A8;
+            font-size: root.fs;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-alignment: center;
         }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
@@ -665,6 +776,7 @@ component PosterCard inherits Rectangle {
     in property <length> title-fs: root.poster-w * 0.088;
     in property <length> caption-fs: root.poster-w * 0.074;
     callback picked();
+    callback context-action(string);
     width: root.poster-w;
     height: root.poster-w * 1.5 + root.title-fs * 1.3 + root.caption-fs * 1.35 + 12px;
     VerticalLayout {
@@ -756,6 +868,19 @@ component PosterCard inherits Rectangle {
         }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+    ContextMenuArea {
+        Menu {
+            MenuItem {
+                title: root.card.in-library ? L.ctx-remove-library : L.ctx-add-library;
+                activated => { root.context-action(root.card.in-library ? "unlibrary" : "library"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: root.card.watched ? L.ctx-mark-unwatched : L.ctx-mark-watched;
+                activated => { root.context-action(root.card.watched ? "unwatch" : "watch"); }
+            }
+        }
+    }
 }
 
 // One recent search: poster of the first hit (or a magnifier placeholder) with
@@ -766,6 +891,7 @@ component HistoryCard inherits Rectangle {
     in property <length> label-fs: root.poster-w * 0.088;
     property <length> glyph: root.poster-w * 0.36;
     callback picked();
+    callback removed();
     width: root.poster-w;
     height: root.poster-w * 1.5 + root.label-fs * 1.3 + 12px;
     VerticalLayout {
@@ -825,6 +951,29 @@ component HistoryCard inherits Rectangle {
         }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+    Rectangle {
+        x: root.width - 32px;
+        y: 6px;
+        width: 26px;
+        height: 26px;
+        border-radius: 13px;
+        background: rm-ta.has-hover ? #3A3A42 : rgba(13, 13, 13, 0.78);
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.20);
+        animate background { duration: 140ms; easing: ease-out; }
+        Image {
+            source: Ico.close;
+            width: 13px;
+            height: 13px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            image-fit: contain;
+        }
+        rm-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.removed(); }
+        }
+    }
 }
 
 // Continue-watching card in the official Nuvio style: a 16:9 landscape tile
@@ -834,7 +983,10 @@ component HistoryCard inherits Rectangle {
 component ContinueCard inherits Rectangle {
     in property <ContinueItem> card;
     in property <length> card-w: 300px;
+    // Same badge colors as the official Nuvio Continue Watching cards.
+    property <color> badge-bg: root.card.badge-tone == 1 ? #1D4ED8 : (root.card.badge-tone == 2 ? #B45309 : rgba(13, 13, 13, 0.80));
     callback picked();
+    callback context-action(string);
     width: root.card-w;
     height: root.card-w * 9 / 16;
     border-radius: Theme.radius-control;
@@ -899,8 +1051,8 @@ component ContinueCard inherits Rectangle {
         y: 8px;
         height: 20px;
         width: badge-text.preferred-width + 14px;
-        border-radius: 5px;
-        background: rgba(10, 10, 12, 0.78);
+        border-radius: 4px;
+        background: root.badge-bg;
         badge-text := Text {
             text: root.card.badge;
             color: #FFFFFF;
@@ -938,6 +1090,19 @@ component ContinueCard inherits Rectangle {
         animate background { duration: 160ms; easing: ease-out; }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+    ContextMenuArea {
+        enabled: root.card.kind != "done";
+        Menu {
+            if (root.card.kind != "done") : MenuItem {
+                title: L.ctx-mark-watched;
+                activated => { root.context-action("watch"); }
+            }
+            if (root.card.kind == "progress") : MenuItem {
+                title: L.ctx-cw-remove;
+                activated => { root.context-action("remove"); }
+            }
+        }
+    }
 }
 
 component SectionView inherits VerticalLayout {
@@ -946,6 +1111,13 @@ component SectionView inherits VerticalLayout {
     // wrap to the next line, so they never grow when the window is maximized.
     in property <length> poster-w: 176px;
     callback card-picked(string);
+    callback context-action(string, string);
+    // Number of poster cards that fit on one row at the current width.
+    // Home uses it to show enough cards to complete the last row.
+    property <int> cols: floor((root.width / 1px + 16.0) / (root.poster-w / 1px + 16.0));
+    callback cols-changed(int);
+    init => { root.cols-changed(root.cols); }
+    changed cols => { root.cols-changed(self.cols); }
     spacing: 12px;
     HorizontalLayout {
         spacing: 10px;
@@ -973,6 +1145,7 @@ component SectionView inherits VerticalLayout {
             card: c;
             poster-w: root.poster-w;
             picked => { root.card-picked(c.key); }
+            context-action(action) => { root.context-action(c.key, action); }
         }
     }
 }
@@ -980,6 +1153,8 @@ component SectionView inherits VerticalLayout {
 component EpisodesList inherits VerticalLayout {
     in property <[EpisodeItem]> items;
     callback episode-picked(string);
+    callback episode-watched(string);
+    callback episode-context-action(string, string);
     spacing: 8px;
     for ep in root.items : Rectangle {
         height: 86px;
@@ -1032,8 +1207,46 @@ component EpisodesList inherits VerticalLayout {
                     width: 100%;
                 }
             }
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: ep.watched ? rgba(111, 227, 161, 0.22) : (watch-ta.has-hover ? #2C2C33 : #1E1E23);
+                border-width: 1px;
+                border-color: ep.watched ? Theme.positive : (watch-ta.has-hover ? rgba(255, 255, 255, 0.30) : rgba(255, 255, 255, 0.14));
+                animate background { duration: 140ms; easing: ease-out; }
+                animate border-color { duration: 140ms; easing: ease-out; }
+                Image {
+                    source: Ico.check;
+                    width: 18px;
+                    height: 18px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    image-fit: contain;
+                    opacity: ep.watched ? 1.0 : 0.5;
+                }
+                watch-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.episode-watched(ep.key); }
+                }
+            }
         }
-        ep-ta := TouchArea { mouse-cursor: pointer; clicked => { root.episode-picked(ep.key); } }
+        ep-ta := TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width - 58px;
+            height: parent.height;
+            mouse-cursor: pointer;
+            clicked => { root.episode-picked(ep.key); }
+        }
+        ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: ep.watched ? L.ctx-mark-unwatched : L.ctx-mark-watched;
+                    activated => { root.episode-context-action(ep.key, ep.watched ? "unwatch" : "watch"); }
+                }
+            }
+        }
     }
 }
 
@@ -1204,6 +1417,7 @@ component HomeContinueSection inherits VerticalLayout {
     in property <[ContinueItem]> cards;
     in property <length> cw-w: 345px;
     callback picked(string);
+    callback context-action(string, string);
     spacing: 10px;
     Text {
         text: L.home-continue;
@@ -1219,6 +1433,7 @@ component HomeContinueSection inherits VerticalLayout {
             card: c;
             card-w: root.cw-w;
             picked => { root.picked(c.key); }
+            context-action(action) => { root.context-action(c.key, action); }
         }
     }
 }
@@ -1241,8 +1456,11 @@ component HomeView inherits Rectangle {
     // tiers for narrow windows. The grid wraps, so cards never grow further.
     property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback card-picked(string);
+    callback card-context-action(string, string);
     callback refresh();
     callback open-addons();
+    // Poster columns per row reported by SectionView (follows the width).
+    callback cols-changed(int);
 
     background: Theme.bg;
     VerticalLayout {
@@ -1328,17 +1546,21 @@ component HomeView inherits Rectangle {
                         cards: root.continue-cards;
                         cw-w: root.cw-w;
                         picked(k) => { root.card-picked(k); }
+                        context-action(k, a) => { root.card-context-action(k, a); }
                     }
                     SectionView {
                         section: s;
                         poster-w: root.card-w;
+                        cols-changed(c) => { root.cols-changed(c); }
                         card-picked(key) => { root.card-picked(key); }
+                        context-action(k, a) => { root.card-context-action(k, a); }
                     }
                 }
                 if (root.continue-visible && root.continue-cards.length > 0 && root.continue-index >= root.sections.length) : HomeContinueSection {
                     cards: root.continue-cards;
                     cw-w: root.cw-w;
                     picked(k) => { root.card-picked(k); }
+                    context-action(k, a) => { root.card-context-action(k, a); }
                 }
                 Rectangle { height: 20px; }
             }
@@ -1354,6 +1576,7 @@ component ContinueView inherits Rectangle {
     in property <bool> empty;
     property <length> cw-w: clamp((root.width - 100px) / 3, 240px, 345px);
     callback card-picked(string);
+    callback card-context-action(string, string);
     callback refresh();
 
     background: Theme.bg;
@@ -1410,6 +1633,7 @@ component ContinueView inherits Rectangle {
                         card: c;
                         card-w: root.cw-w;
                         picked => { root.card-picked(c.key); }
+                        context-action(action) => { root.card-context-action(c.key, action); }
                     }
                 }
                 Rectangle { height: 16px; }
@@ -1912,8 +2136,10 @@ component SearchView inherits Rectangle {
     property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback submit();
     callback card-picked(string);
+    callback card-context-action(string, string);
     callback history-picked(string);
     callback history-clear();
+    callback history-removed(string);
     callback query-changed(string);
 
     background: Theme.bg;
@@ -1984,6 +2210,7 @@ component SearchView inherits Rectangle {
                             card: h;
                             poster-w: root.card-w;
                             picked => { root.history-picked(h.query); }
+                            removed => { root.history-removed(h.query); }
                         }
                     }
                 }
@@ -1991,6 +2218,7 @@ component SearchView inherits Rectangle {
                     section: s;
                     poster-w: root.card-w;
                     card-picked(key) => { root.card-picked(key); }
+                    context-action(k, a) => { root.card-context-action(k, a); }
                 }
                 Rectangle { height: 16px; }
             }
@@ -2001,10 +2229,17 @@ component SearchView inherits Rectangle {
 component LibraryView inherits Rectangle {
     in property <[Section]> sections;
     in property <string> status-text;
+    in property <string> summary-text;
     in property <bool> loading;
+    in property <bool> searching;
+    in-out property <string> query;
+    in property <string> sort: "added";
     property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback card-picked(string);
+    callback card-context-action(string, string);
     callback refresh();
+    callback query-changed(string);
+    callback sort-picked(string);
 
     background: Theme.bg;
     VerticalLayout {
@@ -2029,12 +2264,54 @@ component LibraryView inherits Rectangle {
                 clicked => { root.refresh(); }
             }
         }
+        HorizontalLayout {
+            spacing: 10px;
+            LineEdit {
+                text <=> root.query;
+                placeholder-text: L.library-search-placeholder;
+                horizontal-stretch: 1;
+                height: Theme.control;
+                font-size: 14px;
+                edited(text) => { root.query-changed(text); }
+            }
+            ChoiceChip {
+                text: L.library-sort-default;
+                active: root.sort == "added";
+                min-w: 104px;
+                clicked => { root.sort-picked("added"); }
+            }
+            ChoiceChip {
+                text: L.library-sort-title;
+                active: root.sort == "title";
+                min-w: 104px;
+                clicked => { root.sort-picked("title"); }
+            }
+            ChoiceChip {
+                text: L.library-sort-year;
+                active: root.sort == "year";
+                min-w: 92px;
+                clicked => { root.sort-picked("year"); }
+            }
+            ChoiceChip {
+                text: L.library-sort-rating;
+                active: root.sort == "rating";
+                min-w: 92px;
+                clicked => { root.sort-picked("rating"); }
+            }
+        }
         Text {
             text: root.status-text;
             color: Theme.accent;
             font-size: 13px;
             horizontal-alignment: left;
             visible: root.status-text != "";
+        }
+        Text {
+            text: root.summary-text;
+            color: Theme.muted;
+            font-size: 13px;
+            horizontal-alignment: left;
+            visible: root.summary-text != "";
         }
         ScrollView {
             vertical-stretch: 1;
@@ -2052,7 +2329,7 @@ component LibraryView inherits Rectangle {
                     }
                 }
                 if (!root.loading && root.sections.length == 0) : Text {
-                    text: L.library-empty;
+                    text: root.searching ? L.library-no-results : L.library-empty;
                     color: Theme.muted;
                     font-size: 15px;
                     horizontal-alignment: left;
@@ -2061,6 +2338,7 @@ component LibraryView inherits Rectangle {
                     section: s;
                     poster-w: root.card-w;
                     card-picked(key) => { root.card-picked(key); }
+                    context-action(k, a) => { root.card-context-action(k, a); }
                 }
                 Rectangle { height: 16px; }
             }
@@ -2085,12 +2363,24 @@ component DetailView inherits Rectangle {
     in property <int> season-index;
     in property <[EpisodeItem]> episodes;
     in property <bool> episodes-loading;
+    in property <string> facts-text;
+    in property <string> crew-text;
+    in property <string> progress-text;
+    in property <[RatingItem]> ratings;
+    in property <[PersonItem]> cast;
+    in property <[TrailerItem]> trailers;
+    in property <[Section]> extra-sections;
     callback back();
     callback play();
     callback toggle-library();
     callback toggle-watched();
     callback season-picked(int);
     callback episode-picked(string);
+    callback episode-watched(string);
+    callback episode-context-action(string, string);
+    callback trailer-picked(string);
+    callback card-picked(string);
+    callback card-context-action(string, string);
 
     background: Theme.bg;
     VerticalLayout {
@@ -2188,6 +2478,13 @@ component DetailView inherits Rectangle {
                     font-size: 13px;
                     horizontal-alignment: left;
                 }
+                if (root.progress-text != "") : Text {
+                    text: root.progress-text;
+                    color: Theme.accent;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: left;
+                }
                 Text {
                     text: root.overview-text;
                     color: #C6CAD1;
@@ -2196,6 +2493,143 @@ component DetailView inherits Rectangle {
                     horizontal-alignment: left;
                     width: 100%;
                     visible: root.overview-text != "";
+                }
+                if (root.facts-text != "") : Text {
+                    text: root.facts-text;
+                    color: #C6CAD1;
+                    font-size: 13px;
+                    height: 18px;
+                    overflow: elide;
+                    horizontal-alignment: left;
+                    width: 100%;
+                }
+                if (root.crew-text != "") : Text {
+                    text: root.crew-text;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    height: 18px;
+                    overflow: elide;
+                    horizontal-alignment: left;
+                    width: 100%;
+                }
+                if (root.ratings.length > 0) : FlexboxLayout {
+                    spacing: 8px;
+                    flex-wrap: FlexboxLayoutWrap.wrap;
+                    for r in root.ratings : Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: #1B1B1F;
+                        border-width: 1px;
+                        border-color: rgba(255, 255, 255, 0.08);
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            spacing: 6px;
+                            Text {
+                                text: r.label;
+                                color: Theme.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: r.value;
+                                color: Theme.text-strong;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                if (root.trailers.length > 0) : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: L.detail-trailers;
+                        color: Theme.text-strong;
+                        font-size: 17px;
+                        font-weight: 700;
+                        horizontal-alignment: left;
+                    }
+                    FlexboxLayout {
+                        spacing: 8px;
+                        flex-wrap: FlexboxLayoutWrap.wrap;
+                        for tr in root.trailers : GhostButton {
+                            text: tr.label;
+                            icon: Ico.play;
+                            has-icon: true;
+                            height: Theme.control-compact;
+                            clicked => { root.trailer-picked(tr.key); }
+                        }
+                    }
+                }
+                if (root.cast.length > 0) : VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: L.detail-cast;
+                        color: Theme.text-strong;
+                        font-size: 17px;
+                        font-weight: 700;
+                        horizontal-alignment: left;
+                    }
+                    FlexboxLayout {
+                        spacing: 12px;
+                        flex-wrap: FlexboxLayoutWrap.wrap;
+                        for p in root.cast : Rectangle {
+                            width: 124px;
+                            height: 172px;
+                            background: transparent;
+                            VerticalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 124px;
+                                    height: 124px;
+                                    border-radius: 10px;
+                                    clip: true;
+                                    background: #1B1B1F;
+                                    if (p.has-image) : Image {
+                                        source: p.image;
+                                        width: 100%;
+                                        height: 100%;
+                                        image-fit: cover;
+                                    }
+                                    if (!p.has-image) : Text {
+                                        text: p.initial;
+                                        color: Theme.muted;
+                                        font-size: 30px;
+                                        font-weight: 700;
+                                        width: 100%;
+                                        height: 100%;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Text {
+                                    text: p.name;
+                                    color: Theme.text-strong;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    width: 100%;
+                                    horizontal-alignment: left;
+                                }
+                                Text {
+                                    text: p.role;
+                                    color: Theme.muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    width: 100%;
+                                    horizontal-alignment: left;
+                                    visible: p.role != "";
+                                }
+                            }
+                        }
+                    }
+                }
+                for s in root.extra-sections : SectionView {
+                    section: s;
+                    poster-w: 176px;
+                    card-picked(key) => { root.card-picked(key); }
+                    context-action(k, a) => { root.card-context-action(k, a); }
                 }
                 if (root.is-series) : VerticalLayout {
                     spacing: 10px;
@@ -2235,6 +2669,8 @@ component DetailView inherits Rectangle {
                     EpisodesList {
                         items: root.episodes;
                         episode-picked(key) => { root.episode-picked(key); }
+                        episode-watched(key) => { root.episode-watched(key); }
+                        episode-context-action(key, action) => { root.episode-context-action(key, action); }
                     }
                 }
             }
@@ -2296,6 +2732,7 @@ component StreamsView inherits Rectangle {
             flex-wrap: FlexboxLayoutWrap.wrap;
             for c in root.quality-cats : ChoiceChip {
                 text: c.text;
+                count: c.count;
                 active: c.active;
                 h: 32px;
                 fs: 12px;
@@ -2519,6 +2956,21 @@ component SettingsView inherits Rectangle {
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching;
     in property <bool> calendar-include-library;
+    in-out property <string> pref-audio;
+    in-out property <string> pref-sub;
+    in-out property <string> pref-audio-2;
+    in-out property <string> pref-sub-2;
+    in-out property <string> mpv-path;
+    in property <string> playback-status;
+    in property <bool> auto-subtitle-select;
+    in property <bool> subtitle-strip-sdh;
+    in property <bool> next-episode-enabled;
+    in property <bool> external-player-enabled;
+    in property <string> night-mode;
+    in property <string> subtitle-size: "20";
+    in property <bool> subtitle-bold;
+    in property <bool> subtitle-outline: true;
+    in property <bool> subtitle-shadow: true;
     in-out property <string> server-url;
     in-out property <string> floppy-url;
     in-out property <string> floppy-token;
@@ -2526,6 +2978,9 @@ component SettingsView inherits Rectangle {
     in property <string> floppy-status-tone;
     in property <bool> floppy-connected;
     in property <bool> floppy-busy;
+    in-out property <string> tmdb-key;
+    in-out property <string> mdblist-key;
+    in property <string> services-status;
     // Derived Floppy badge/status state so the colors and label stay in sync.
     property <bool> floppy-badge-error: root.floppy-connected && root.floppy-status-tone == "error";
     property <string> floppy-badge-label: root.floppy-connected
@@ -2555,8 +3010,19 @@ component SettingsView inherits Rectangle {
     callback close-to-tray-toggle();
     callback calendar-include-watching-toggle();
     callback calendar-include-library-toggle();
+    callback save-playback(string, string, string, string, string);
+    callback subtitle-size-picked(string);
+    callback subtitle-bold-toggle();
+    callback subtitle-outline-toggle();
+    callback subtitle-shadow-toggle();
+    callback auto-subtitle-toggle();
+    callback subtitle-sdh-toggle();
+    callback next-episode-toggle();
+    callback external-player-toggle();
+    callback night-mode-picked(string);
     callback save-server(string);
     callback reset-server();
+    callback save-services(string, string);
     callback floppy-connect(string, string);
     callback floppy-sync();
     callback floppy-disconnect();
@@ -2654,6 +3120,431 @@ component SettingsView inherits Rectangle {
                             wrap: word-wrap;
                             horizontal-alignment: left;
                             width: 100%;
+                        }
+                    }
+                }
+                // Playback
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text {
+                            text: L.settings-playback;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.playback-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Text {
+                                    text: L.pref-audio-label;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: left;
+                                }
+                                LineEdit {
+                                    text <=> root.pref-audio;
+                                    placeholder-text: L.pref-audio-placeholder;
+                                    height: Theme.control;
+                                    font-size: 14px;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Text {
+                                    text: L.pref-sub-label;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: left;
+                                }
+                                LineEdit {
+                                    text <=> root.pref-sub;
+                                    placeholder-text: L.pref-sub-placeholder;
+                                    height: Theme.control;
+                                    font-size: 14px;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Text {
+                                    text: L.pref-audio-2-label;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: left;
+                                }
+                                LineEdit {
+                                    text <=> root.pref-audio-2;
+                                    placeholder-text: L.pref-audio-2-placeholder;
+                                    height: Theme.control;
+                                    font-size: 14px;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Text {
+                                    text: L.pref-sub-2-label;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: left;
+                                }
+                                LineEdit {
+                                    text <=> root.pref-sub-2;
+                                    placeholder-text: L.pref-sub-2-placeholder;
+                                    height: Theme.control;
+                                    font-size: 14px;
+                                }
+                            }
+                        }
+                        Text {
+                            text: L.mpv-path-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        LineEdit {
+                            text <=> root.mpv-path;
+                            placeholder-text: L.mpv-path-placeholder;
+                            height: Theme.control;
+                            font-size: 14px;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+                            GhostButton {
+                                text: L.btn-save-server;
+                                width: 96px;
+                                clicked => { root.save-playback(root.pref-audio, root.pref-sub, root.pref-audio-2, root.pref-sub-2, root.mpv-path); }
+                            }
+                            Text {
+                                text: root.playback-status;
+                                color: Theme.accent;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle { height: 1px; background: rgba(255, 255, 255, 0.06); }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.auto-subtitle-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.auto-subtitle-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.auto-subtitle-select;
+                                    toggled => { root.auto-subtitle-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.strip-sdh-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.strip-sdh-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.subtitle-strip-sdh;
+                                    toggled => { root.subtitle-sdh-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.next-episode-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.next-episode-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.next-episode-enabled;
+                                    toggled => { root.next-episode-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.external-player-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                        width: 100%;
+                                    }
+                                    Text {
+                                        text: L.external-player-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.external-player-enabled;
+                                    toggled => { root.external-player-toggle(); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: L.night-mode-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.night-mode-note;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.night-off;
+                                active: root.night-mode == "";
+                                min-w: 104px;
+                                clicked => { root.night-mode-picked(""); }
+                            }
+                            ChoiceChip {
+                                text: L.night-low;
+                                active: root.night-mode == "low";
+                                min-w: 104px;
+                                clicked => { root.night-mode-picked("low"); }
+                            }
+                            ChoiceChip {
+                                text: L.night-medium;
+                                active: root.night-mode == "medium";
+                                min-w: 104px;
+                                clicked => { root.night-mode-picked("medium"); }
+                            }
+                            ChoiceChip {
+                                text: L.night-high;
+                                active: root.night-mode == "high";
+                                min-w: 104px;
+                                clicked => { root.night-mode-picked("high"); }
+                            }
+                        }
+                        Rectangle { height: 1px; background: rgba(255, 255, 255, 0.06); }
+                        Text {
+                            text: L.sub-style-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.sub-style-note;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        Text {
+                            text: L.sub-size-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: "16";
+                                active: root.subtitle-size == "16";
+                                min-w: 76px;
+                                clicked => { root.subtitle-size-picked("16"); }
+                            }
+                            ChoiceChip {
+                                text: "20";
+                                active: root.subtitle-size == "20";
+                                min-w: 76px;
+                                clicked => { root.subtitle-size-picked("20"); }
+                            }
+                            ChoiceChip {
+                                text: "24";
+                                active: root.subtitle-size == "24";
+                                min-w: 76px;
+                                clicked => { root.subtitle-size-picked("24"); }
+                            }
+                            ChoiceChip {
+                                text: "28";
+                                active: root.subtitle-size == "28";
+                                min-w: 76px;
+                                clicked => { root.subtitle-size-picked("28"); }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.sub-bold-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.subtitle-bold;
+                                    toggled => { root.subtitle-bold-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.sub-outline-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.subtitle-outline;
+                                    toggled => { root.subtitle-outline-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.sub-shadow-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.subtitle-shadow;
+                                    toggled => { root.subtitle-shadow-toggle(); }
+                                }
+                            }
                         }
                     }
                 }
@@ -3090,6 +3981,74 @@ component SettingsView inherits Rectangle {
                                     checked: root.close-to-tray;
                                     toggled => { root.close-to-tray-toggle(); }
                                 }
+                            }
+                        }
+                    }
+                }
+                // Services (TMDB and MDBList)
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text {
+                            text: L.settings-services;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.settings-services-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        Text {
+                            text: L.services-tmdb-key-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        LineEdit {
+                            text <=> root.tmdb-key;
+                            placeholder-text: L.services-tmdb-key-placeholder;
+                            input-type: InputType.password;
+                            height: Theme.control;
+                            font-size: 14px;
+                        }
+                        Text {
+                            text: L.services-mdblist-key-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        LineEdit {
+                            text <=> root.mdblist-key;
+                            placeholder-text: L.services-mdblist-key-placeholder;
+                            input-type: InputType.password;
+                            height: Theme.control;
+                            font-size: 14px;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+                            GhostButton {
+                                text: L.btn-save-server;
+                                width: 96px;
+                                clicked => { root.save-services(root.tmdb-key, root.mdblist-key); }
+                            }
+                            Text {
+                                text: root.services-status;
+                                color: Theme.accent;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
                         }
                     }
@@ -3841,7 +4800,11 @@ export component AppWindow inherits Window {
     // library
     in property <bool> library-loading;
     in property <string> library-status;
+    in property <bool> library-searching: false;
     in property <[Section]> library-sections;
+    in-out property <string> library-query;
+    in property <string> library-sort: "added";
+    in property <string> library-summary;
     // detail
     in property <image> detail-backdrop;
     in property <string> detail-title;
@@ -3851,6 +4814,7 @@ export component AppWindow inherits Window {
     in property <string> detail-play-text;
     in property <string> detail-library-text;
     in property <string> detail-watched-text;
+    in property <string> detail-progress-text;
     in property <bool> detail-in-library;
     in property <bool> detail-is-watched;
     in property <bool> detail-busy;
@@ -3859,6 +4823,12 @@ export component AppWindow inherits Window {
     in property <int> detail-season-index;
     in property <[EpisodeItem]> detail-episodes;
     in property <bool> detail-episodes-loading;
+    in property <string> detail-facts;
+    in property <string> detail-crew;
+    in property <[RatingItem]> detail-ratings;
+    in property <[PersonItem]> detail-cast;
+    in property <[TrailerItem]> detail-trailers;
+    in property <[Section]> detail-extra-sections;
     // streams
     in property <string> streams-heading;
     in property <string> streams-sub;
@@ -3875,7 +4845,25 @@ export component AppWindow inherits Window {
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching: true;
     in property <bool> calendar-include-library;
+    in-out property <string> settings-pref-audio;
+    in-out property <string> settings-pref-sub;
+    in-out property <string> settings-pref-audio-2;
+    in-out property <string> settings-pref-sub-2;
+    in-out property <string> settings-mpv-path;
+    in property <string> settings-playback-status;
+    in property <bool> auto-subtitle-select: true;
+    in property <bool> subtitle-strip-sdh;
+    in property <bool> next-episode-enabled: true;
+    in property <bool> external-player-enabled;
+    in property <string> night-mode;
+    in property <string> subtitle-size: "20";
+    in property <bool> subtitle-bold;
+    in property <bool> subtitle-outline: true;
+    in property <bool> subtitle-shadow: true;
     in-out property <string> settings-server-url;
+    in-out property <string> settings-tmdb-key;
+    in-out property <string> settings-mdblist-key;
+    in property <string> services-status;
     in-out property <string> floppy-url;
     in-out property <string> floppy-token;
     in property <string> floppy-status;
@@ -3913,6 +4901,7 @@ export component AppWindow inherits Window {
     callback lang-toggle();
     callback sign-out();
     callback home-refresh();
+    callback home-cols-changed(int);
     callback continue-refresh();
     callback calendar-refresh();
     callback calendar-prev-month();
@@ -3922,14 +4911,19 @@ export component AppWindow inherits Window {
     callback calendar-next-airing();
     callback calendar-open(string);
     callback library-refresh();
+    callback library-query-changed(string);
+    callback library-sort-picked(string);
     callback update-install();
     callback update-check();
     callback update-dismiss();
     callback open-addons();
     callback card-picked(string);
+    callback card-context-action(string, string);
+    callback episode-context-action(string, string);
     callback search-submit();
     callback search-history-picked(string);
     callback search-history-clear();
+    callback search-history-removed(string);
     callback search-query-changed(string);
     callback detail-back();
     callback detail-play();
@@ -3937,6 +4931,9 @@ export component AppWindow inherits Window {
     callback detail-toggle-watched();
     callback detail-season-picked(int);
     callback detail-episode-picked(string);
+    callback detail-episode-watched(string);
+    callback detail-trailer-picked(string);
+    callback detail-card-picked(string);
     callback streams-back();
     callback stream-picked(int);
     callback stream-quality-picked(string);
@@ -3954,6 +4951,17 @@ export component AppWindow inherits Window {
     callback home-layout-reset();
     callback settings-save-server(string);
     callback settings-reset-server();
+    callback settings-save-services(string, string);
+    callback settings-save-playback(string, string, string, string, string);
+    callback subtitle-size-picked(string);
+    callback subtitle-bold-toggle();
+    callback subtitle-outline-toggle();
+    callback subtitle-shadow-toggle();
+    callback auto-subtitle-toggle();
+    callback subtitle-sdh-toggle();
+    callback next-episode-toggle();
+    callback external-player-toggle();
+    callback night-mode-picked(string);
     callback floppy-connect(string, string);
     callback floppy-sync();
     callback floppy-disconnect();
@@ -4148,8 +5156,10 @@ export component AppWindow inherits Window {
                     loading: root.home-loading;
                     empty: root.home-empty;
                     card-picked(key) => { root.card-picked(key); }
+                    card-context-action(k, a) => { root.card-context-action(k, a); }
                     refresh => { root.home-refresh(); }
                     open-addons => { root.open-addons(); }
+                    cols-changed(c) => { root.home-cols-changed(c); }
                 }
                 if (root.page == 8) : ContinueView {
                     vertical-stretch: 1;
@@ -4157,6 +5167,7 @@ export component AppWindow inherits Window {
                     loading: root.continue-loading;
                     empty: root.continue-empty;
                     card-picked(key) => { root.card-picked(key); }
+                    card-context-action(k, a) => { root.card-context-action(k, a); }
                     refresh => { root.continue-refresh(); }
                 }
                 if (root.page == 9) : CalendarView {
@@ -4190,17 +5201,26 @@ export component AppWindow inherits Window {
                     history: root.search-history;
                     submit => { root.search-submit(); }
                     card-picked(key) => { root.card-picked(key); }
+                    card-context-action(k, a) => { root.card-context-action(k, a); }
                     history-picked(h) => { root.search-history-picked(h); }
                     history-clear => { root.search-history-clear(); }
+                    history-removed(q) => { root.search-history-removed(q); }
                     query-changed(q) => { root.search-query-changed(q); }
                 }
                 if (root.page == 3) : LibraryView {
                     vertical-stretch: 1;
                     sections: root.library-sections;
                     status-text: root.library-status;
+                    searching: root.library-searching;
                     loading: root.library-loading;
+                    query <=> root.library-query;
+                    sort: root.library-sort;
+                    summary-text: root.library-summary;
                     card-picked(key) => { root.card-picked(key); }
+                    card-context-action(k, a) => { root.card-context-action(k, a); }
                     refresh => { root.library-refresh(); }
+                    query-changed(q) => { root.library-query-changed(q); }
+                    sort-picked(key) => { root.library-sort-picked(key); }
                 }
                 if (root.page == 4) : DetailView {
                     vertical-stretch: 1;
@@ -4212,6 +5232,7 @@ export component AppWindow inherits Window {
                     play-text: root.detail-play-text;
                     library-text: root.detail-library-text;
                     watched-text: root.detail-watched-text;
+                    progress-text: root.detail-progress-text;
                     in-library: root.detail-in-library;
                     is-watched: root.detail-is-watched;
                     busy: root.detail-busy;
@@ -4220,12 +5241,23 @@ export component AppWindow inherits Window {
                     season-index: root.detail-season-index;
                     episodes: root.detail-episodes;
                     episodes-loading: root.detail-episodes-loading;
+                    facts-text: root.detail-facts;
+                    crew-text: root.detail-crew;
+                    ratings: root.detail-ratings;
+                    cast: root.detail-cast;
+                    trailers: root.detail-trailers;
+                    extra-sections: root.detail-extra-sections;
                     back => { root.detail-back(); }
                     play => { root.detail-play(); }
                     toggle-library => { root.detail-toggle-library(); }
                     toggle-watched => { root.detail-toggle-watched(); }
                     season-picked(index) => { root.detail-season-picked(index); }
                     episode-picked(key) => { root.detail-episode-picked(key); }
+                    episode-watched(key) => { root.detail-episode-watched(key); }
+                    episode-context-action(key, action) => { root.episode-context-action(key, action); }
+                    trailer-picked(key) => { root.detail-trailer-picked(key); }
+                    card-picked(key) => { root.detail-card-picked(key); }
+                    card-context-action(key, action) => { root.card-context-action(key, action); }
                 }
                 if (root.page == 5) : StreamsView {
                     vertical-stretch: 1;
@@ -4262,7 +5294,35 @@ export component AppWindow inherits Window {
                     calendar-include-library: root.calendar-include-library;
                     calendar-include-watching-toggle => { root.calendar-include-watching-toggle(); }
                     calendar-include-library-toggle => { root.calendar-include-library-toggle(); }
+                    pref-audio <=> root.settings-pref-audio;
+                    pref-sub <=> root.settings-pref-sub;
+                    pref-audio-2 <=> root.settings-pref-audio-2;
+                    pref-sub-2 <=> root.settings-pref-sub-2;
+                    mpv-path <=> root.settings-mpv-path;
+                    playback-status: root.settings-playback-status;
+                    auto-subtitle-select: root.auto-subtitle-select;
+                    subtitle-strip-sdh: root.subtitle-strip-sdh;
+                    next-episode-enabled: root.next-episode-enabled;
+                    external-player-enabled: root.external-player-enabled;
+                    night-mode: root.night-mode;
+                    subtitle-size: root.subtitle-size;
+                    subtitle-bold: root.subtitle-bold;
+                    subtitle-outline: root.subtitle-outline;
+                    subtitle-shadow: root.subtitle-shadow;
+                    save-playback(audio, sub, audio2, sub2, path) => { root.settings-save-playback(audio, sub, audio2, sub2, path); }
+                    subtitle-size-picked(size) => { root.subtitle-size-picked(size); }
+                    subtitle-bold-toggle => { root.subtitle-bold-toggle(); }
+                    subtitle-outline-toggle => { root.subtitle-outline-toggle(); }
+                    subtitle-shadow-toggle => { root.subtitle-shadow-toggle(); }
+                    auto-subtitle-toggle => { root.auto-subtitle-toggle(); }
+                    subtitle-sdh-toggle => { root.subtitle-sdh-toggle(); }
+                    next-episode-toggle => { root.next-episode-toggle(); }
+                    external-player-toggle => { root.external-player-toggle(); }
+                    night-mode-picked(mode) => { root.night-mode-picked(mode); }
                     server-url <=> root.settings-server-url;
+                    tmdb-key <=> root.settings-tmdb-key;
+                    mdblist-key <=> root.settings-mdblist-key;
+                    services-status: root.services-status;
                     status-text: root.settings-status;
                     update-status: root.update-status;
                     update-enabled: root.update-enabled;
@@ -4278,6 +5338,7 @@ export component AppWindow inherits Window {
                     readahead-picked(secs) => { root.readahead-picked(secs); }
                     save-server(url) => { root.settings-save-server(url); }
                     reset-server => { root.settings-reset-server(); }
+                    save-services(tmdb, mdblist) => { root.settings-save-services(tmdb, mdblist); }
                     floppy-url <=> root.floppy-url;
                     floppy-token <=> root.floppy-token;
                     floppy-status: root.floppy-status;
@@ -4350,36 +5411,161 @@ component TrackRow inherits Rectangle {
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
 }
 
-// Subtitle line in the Auto Sync list: click to align this line to the captured time.
-component CueRow inherits Rectangle {
-    in property <string> time;
-    in property <string> text;
+// Source row in the player's Sources menu. The current source is highlighted
+// and marked with a "Playing" chip; clicking another source switches to it.
+component SourceRow inherits Rectangle {
+    in property <string> provider;
+    in property <string> name;
+    in property <string> detail;
+    in property <string> meta;
+    in property <string> quality;
+    in property <bool> current: false;
+    in property <bool> playable: true;
+    in property <string> current-label;
     in property <float> k: 1.0;
     callback picked();
-    height: 32px * root.k;
-    border-radius: 9px * root.k;
-    background: ta.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.05);
+    height: 62px * root.k;
+    border-radius: 10px * root.k;
+    border-width: 1px;
+    border-color: root.current ? rgba(240, 199, 94, 0.65) : (ta.has-hover && root.playable ? rgba(255, 255, 255, 0.18) : rgba(255, 255, 255, 0.05));
+    background: root.current ? rgba(240, 199, 94, 0.10) : (ta.has-hover && root.playable ? #202024 : #17181C);
     animate background { duration: 120ms; easing: ease-out; }
+    opacity: root.playable ? 1.0 : 0.5;
     HorizontalLayout {
-        cross-axis-alignment: center;
         padding-left: 12px * root.k;
         padding-right: 12px * root.k;
         spacing: 10px * root.k;
+        cross-axis-alignment: center;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px * root.k;
+            HorizontalLayout {
+                spacing: 8px * root.k;
+                cross-axis-alignment: center;
+                Text {
+                    text: root.provider;
+                    color: Theme.accent;
+                    font-size: 10.5px * root.k;
+                    font-weight: 700;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.quality;
+                    color: #D8DAE0;
+                    font-size: 10.5px * root.k;
+                    font-weight: 600;
+                    visible: root.quality != "";
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.meta;
+                    color: #A9AEB7;
+                    font-size: 10.5px * root.k;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                if (root.current) : Rectangle {
+                    height: 20px * root.k;
+                    border-radius: 10px * root.k;
+                    background: Theme.accent;
+                    HorizontalLayout {
+                        alignment: center;
+                        cross-axis-alignment: center;
+                        padding-left: 8px * root.k;
+                        padding-right: 8px * root.k;
+                        Text {
+                            text: root.current-label;
+                            color: #111111;
+                            font-size: 10px * root.k;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            Text {
+                text: root.name;
+                color: #F1F1F5;
+                font-size: 13.5px * root.k;
+                font-weight: 600;
+                overflow: elide;
+                horizontal-alignment: left;
+                width: 100%;
+            }
+            if (root.detail != "") : Text {
+                text: root.detail;
+                color: #B0B0BC;
+                font-size: 11.5px * root.k;
+                overflow: elide;
+                horizontal-alignment: left;
+                width: 100%;
+            }
+        }
+        if (root.playable) : Rectangle {
+            width: 28px * root.k;
+            height: 28px * root.k;
+            border-radius: 14px * root.k;
+            background: rgba(255, 255, 255, 0.10);
+            Image {
+                source: Ico.play-light;
+                width: 11px * root.k;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                image-fit: contain;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: root.playable ? pointer : default;
+        clicked => { if (root.playable) { root.picked(); } }
+    }
+}
+
+// Subtitle line in the Auto Sync list: click to align this line to the captured time.
+// Two wrapped lines keep long dialogue readable; the picked line is highlighted.
+component CueRow inherits Rectangle {
+    in property <string> time;
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <float> k: 1.0;
+    callback picked();
+    height: 46px * root.k;
+    border-radius: 10px * root.k;
+    background: root.selected ? #F5F5F5 : (ta.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.05));
+    animate background { duration: 120ms; easing: ease-out; }
+    HorizontalLayout {
+        cross-axis-alignment: start;
+        padding-left: 12px * root.k;
+        padding-right: 12px * root.k;
+        padding-top: 7px * root.k;
+        padding-bottom: 7px * root.k;
+        spacing: 10px * root.k;
         Text {
             text: root.time;
-            color: Theme.accent;
+            color: root.selected ? #111111 : Theme.accent;
             font-size: 12px * root.k;
             font-weight: 700;
-            vertical-alignment: center;
             min-width: 46px * root.k;
         }
         Text {
             text: root.text;
-            color: #EDEDF2;
-            font-size: 13px * root.k;
-            vertical-alignment: center;
+            color: root.selected ? #111111 : #EDEDF2;
+            font-size: 12.5px * root.k;
+            font-weight: root.selected ? 600 : 400;
             horizontal-stretch: 1;
+            wrap: word-wrap;
+            max-lines: 2;
             overflow: elide;
+        }
+        if (root.selected) : Text {
+            text: "✓";
+            color: #111111;
+            font-size: 14px * root.k;
+            font-weight: 800;
+            vertical-alignment: center;
         }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
@@ -4424,6 +5610,26 @@ export component PlayerBar inherits Window {
     in-out property <[TrackItem]> audio-tracks;
     in-out property <[TrackItem]> subtitle-tracks;
     in-out property <[TrackItem]> speed-options;
+    in-out property <[SourceItem]> sources;
+    in-out property <[StreamCat]> source-filters;
+    in-out property <string> sources-context;
+    in-out property <bool> sources-loading: false;
+    in-out property <string> sources-status;
+    // Row of the playing source in the list; Rust bumps the tick when the
+    // Sources list should scroll that row into view (after a short delay so
+    // the new list layout is ready).
+    in-out property <int> sources-scroll-row: 0;
+    in-out property <int> sources-scroll-tick: 0;
+    changed sources-scroll-tick => {
+        if (root.menu == 4) {
+            sources_scroll_timer.running = true;
+        }
+    }
+    changed menu => {
+        if (root.menu != 4) {
+            sources_scroll.content-y = 0px;
+        }
+    }
     in-out property <[CueItem]> sync-cues;
     in-out property <string> sync-status;
     in-out property <bool> sync-enabled: false;
@@ -4436,10 +5642,10 @@ export component PlayerBar inherits Window {
     in-out property <bool> bar-compact: false;
     property <length> bar-h: 148px * root.bar-k;
     property <length> menu-h: root.win-h > root.bar-h ? root.win-h - root.bar-h : 0px;
-    // Auto Sync cue list height: full 104px when the menu panel has room, shrinks
-    // first in short windows so the subtitle track list never goes under the bar.
+    // Auto Sync cue list height: room for all five nearest lines (5 × 46px + gaps).
+    // Shrinks first in short windows so the subtitle track list stays reachable.
     property <length> cues-room: root.menu-h - 260px * root.bar-k;
-    property <length> cues-h: root.cues-room < 0px ? 0px : (root.cues-room > 104px * root.bar-k ? 104px * root.bar-k : root.cues-room);
+    property <length> cues-h: root.cues-room < 0px ? 0px : (root.cues-room > 250px * root.bar-k ? 250px * root.bar-k : root.cues-room);
     property <float> display-progress: root.dragging ? root.drag-fraction : (root.duration > 0.0 ? clamp(root.position / root.duration, 0.0, 1.0) : 0.0);
 
     callback play-pause();
@@ -4452,6 +5658,9 @@ export component PlayerBar inherits Window {
     callback audio-picked(string);
     callback subtitle-picked(string);
     callback speed-picked(string);
+    callback sources-picked(int);
+    callback source-filter-picked(string);
+    callback sources-reload();
     callback subtitle-delay(int);
     callback subtitle-delay-reset();
     callback sync-reload();
@@ -4469,11 +5678,14 @@ export component PlayerBar inherits Window {
         height: root.win-h;
         background: #0C0C0F;
 
-        if (root.menu != 0) : Rectangle {
+        // Kept in the tree (hidden when closed) so the Sources scroll timer
+        // can reach the menu's ScrollView by id.
+        menu_panel := Rectangle {
             x: 0;
             y: 0;
             width: root.win-w;
             height: root.menu-h;
+            visible: root.menu != 0;
             background: #141519;
             Rectangle {
                 y: parent.height - 1px;
@@ -4502,7 +5714,7 @@ export component PlayerBar inherits Window {
                             border-radius: 15px * root.bar-k;
                             background: rgba(255, 255, 255, 0.08);
                             Image {
-                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : Ico.speed);
+                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : (root.menu == 3 ? Ico.speed : Ico.sources));
                                 width: 16px * root.bar-k;
                                 height: 16px * root.bar-k;
                                 x: (parent.width - self.width) / 2;
@@ -4511,7 +5723,7 @@ export component PlayerBar inherits Window {
                             }
                         }
                         Text {
-                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : root.labels.speed-title);
+                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : (root.menu == 3 ? root.labels.speed-title : root.labels.sources-title));
                             color: #FFFFFF;
                             font-size: 17px * root.bar-k;
                             font-weight: 700;
@@ -4616,15 +5828,97 @@ export component PlayerBar inherits Window {
                                 k: root.bar-k;
                                 time: c.time;
                                 text: c.text;
+                                selected: c.selected;
                                 picked => { root.sync-cue-picked(c.id); }
                             }
                         }
                     }
-                    ScrollView {
+                    if (root.menu == 4) : HorizontalLayout {
+                        spacing: 8px * root.bar-k;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.sources-context;
+                            color: Theme.muted;
+                            font-size: 12px * root.bar-k;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        GhostButton {
+                            text: root.labels.reload;
+                            icon: Ico.refresh;
+                            has-icon: true;
+                            height: 32px * root.bar-k;
+                            min-w: 100px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.sources-reload(); }
+                        }
+                    }
+                    if (root.menu == 4 && root.source-filters.length > 0) : FlexboxLayout {
+                        spacing: 6px * root.bar-k;
+                        flex-wrap: FlexboxLayoutWrap.wrap;
+                        for f in root.source-filters : ChoiceChip {
+                            text: f.text;
+                            active: f.active;
+                            h: 30px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            clicked => { root.source-filter-picked(f.key); }
+                        }
+                    }
+                    sources_scroll := ScrollView {
                         vertical-stretch: 1;
                         VerticalLayout {
                             alignment: start;
                             spacing: 6px * root.bar-k;
+                            if (root.menu == 4) : VerticalLayout {
+                                spacing: 6px * root.bar-k;
+                                if (root.sources-loading && root.sources.length == 0) : HorizontalLayout {
+                                    spacing: 10px * root.bar-k;
+                                    cross-axis-alignment: center;
+                                    Spinner { size: 18px * root.bar-k; }
+                                    Text {
+                                        text: root.labels.sources-loading;
+                                        color: Theme.muted;
+                                        font-size: 13px * root.bar-k;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if (!root.sources-loading && root.sources.length == 0 && root.sources-status != "") : Text {
+                                    text: root.sources-status;
+                                    color: Theme.negative;
+                                    font-size: 13px * root.bar-k;
+                                    horizontal-alignment: left;
+                                }
+                                if (!root.sources-loading && root.sources.length == 0 && root.sources-status == "") : Text {
+                                    text: root.labels.no-sources;
+                                    color: Theme.muted;
+                                    font-size: 13px * root.bar-k;
+                                    horizontal-alignment: left;
+                                }
+                                if (root.sources-loading && root.sources.length > 0) : HorizontalLayout {
+                                    spacing: 8px * root.bar-k;
+                                    cross-axis-alignment: center;
+                                    Spinner { size: 14px * root.bar-k; }
+                                    Text {
+                                        text: root.labels.sources-loading;
+                                        color: Theme.muted;
+                                        font-size: 12px * root.bar-k;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                for s in root.sources : SourceRow {
+                                    k: root.bar-k;
+                                    provider: s.provider;
+                                    name: s.name;
+                                    detail: s.detail;
+                                    meta: s.meta;
+                                    quality: s.quality;
+                                    current: s.current;
+                                    playable: s.playable;
+                                    current-label: root.labels.playing;
+                                    picked => { root.sources-picked(s.index); }
+                                }
+                            }
                             if (root.menu == 1) : VerticalLayout {
                                 spacing: 6px * root.bar-k;
                                 for t in root.audio-tracks : TrackRow {
@@ -4907,7 +6201,7 @@ export component PlayerBar inherits Window {
                         HorizontalLayout {
                             width: parent.width;
                             height: parent.height;
-                            spacing: 6px * root.bar-k;
+                            spacing: 5px * root.bar-k;
                             alignment: end;
                             cross-axis-alignment: center;
                             if (!root.bar-compact) : PillButton {
@@ -4962,6 +6256,23 @@ export component PlayerBar inherits Window {
                                 clicked => { root.toggle-menu(3); }
                             }
                             if (!root.bar-compact) : PillButton {
+                                text: root.labels.sources;
+                                icon: Ico.sources;
+                                k: root.bar-k;
+                                active: root.menu == 4;
+                                h: 36px * root.bar-k;
+                                fs: 12px * root.bar-k;
+                                icon-size: 15px * root.bar-k;
+                                clicked => { root.toggle-menu(4); }
+                            }
+                            if (root.bar-compact) : RoundButton {
+                                icon: Ico.sources;
+                                active: root.menu == 4;
+                                size: 36px * root.bar-k;
+                                icon-size: 17px * root.bar-k;
+                                clicked => { root.toggle-menu(4); }
+                            }
+                            if (!root.bar-compact) : PillButton {
                                 text: root.fullscreen ? root.labels.exit-fullscreen : root.labels.fullscreen;
                                 icon: root.fullscreen ? Ico.fullscreen-exit : Ico.fullscreen;
                                 k: root.bar-k;
@@ -4979,6 +6290,16 @@ export component PlayerBar inherits Window {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    sources_scroll_timer := Timer {
+        interval: 40ms;
+        running: false;
+        triggered => {
+            if (root.menu == 4) {
+                sources_scroll.content-y = 0px - (root.sources-scroll-row > 0 ? (root.sources-scroll-row - 1) * 68px * root.bar-k : 0px);
             }
         }
     }

@@ -9,6 +9,65 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 
 ### Tilføjet
 
+- **Højreklik-menuer**: højreklik på et plakatkort (Hjem, Søg,
+  Bibliotek, "Mere som dette" og filmserien) for at tilføje eller fjerne
+  titlen fra biblioteket og markere den som set eller uset. Højreklik på
+  et afsnit på detaljesiden markerer afsnittet set eller uset, og højreklik
+  på et Fortsæt-kort markerer titlen set eller fjerner kortet fra Fortsæt.
+  Menupunkterne skifter navn efter tilstanden (fx "Markér som uset", når
+  titlen allerede er set), og kortene opdateres straks uden at rulle listen.
+  Et kort, der er fjernet fra Fortsæt, kommer ikke tilbage, når Floppy
+  synkroniserer igen. Menuen bruger appens mørke tema.
+- **Detalje**: en linje med "Fortsæt S1E4 · 12 min tilbage" (eller
+  "Fortsæt · 12 min tilbage" for en film), og en afkrydsningsknap på hvert
+  afsnit, så enkelte afsnit kan markeres sete eller usete. Afsnitslisten
+  beholder sin plads, når man sætter flueben. Fortsæt-knappen genoptager det
+  samme afsnit som linjen (sete afsnit springes over). TMDB's egen vurdering
+  vises også som rating-pille, selv uden MDBList.
+- **Afspilning**: andet lyd- og undertekstsprog samt undertekststil
+  (tekststørrelse 16/20/24/28, fed tekst, kant og skygge) i Indstillinger →
+  Afspilning.
+- **Bibliotek**: sortering efter år og rating samt en tæller ("24 titler" /
+  "Viser 3 af 24"), der følger søgningen. Kortene viser ★ rating og årstal
+  under titlen, så sorteringen kan ses.
+- **Søg**: fjern en enkelt søgning fra historikken med ×-knappen på kortet.
+- **Indstillinger → Afspilning**: lydsprog og undertekstsprog (første valg),
+  automatisk undertekstvalg, fjern SDH-markeringer, nattilstand (fra, lav,
+  mellem, høj), næste afsnit-kort og -knap samt ekstern mpv med valgfri sti.
+  Skifter og nattilstand gemmes straks; sprogfelter og mpv-sti gemmes med Gem.
+  Alt gælder næste afspilning.
+- **Søgning og sortering i Bibliotek**: filtrér titler mens du skriver, og
+  vælg mellem standardrækkefølgen og A-Å.
+- **Detaljeside med TMDB og MDBList**: detaljesiden viser nu flere data, når
+  berigelsen er slået til: land, aldersgrænse, status og studie/netværk,
+  instruktør/skaber og forfattere, eksterne vurderinger som små mærkater
+  (fx IMDb 8.2 og Rotten Tomatoes 85 %), trailere der åbner i
+  standardbrowseren samt "Mere som dette" og filmserien fra TMDB. Cast vises
+  med billede, navn og rolle. Under Indstillinger → Tjenester indtaster man
+  sin egen TMDB API-nøgle (v3) og/eller MDBList API-nøgle; nøglerne gemmes
+  kun lokalt, og berigelsen slås til automatisk, når en nøgle gemmes. Også
+  uden TMDB vises land, instruktør/forfatter, cast og trailere fra
+  addon'ens metadata (fx Cinemeta).
+- **Kilder i afspilleren**: kontrolbaren har nu en "Kilder"-knap ligesom
+  Nuvio-afspilleren. Den åbner en liste over streams til det afsnit eller den
+  film, der spilles, med afsnittets titel, filtre pr. addon, "Genindlæs" og
+  markering af den kilde, der spiller. Man kan skifte kilde uden at miste
+  afspilningspositionen; lydstyrke, hastighed og pause bevares. Listen
+  huskes, når panelet åbnes igen, og ruller til den aktive kilde.
+- **OpenSubtitles**: undertekster fra installerede undertekst-addons og
+  automatisk OpenSubtitles v3, når ingen addon giver resultater (ingen konto
+  eller API-nøgle). OpenSubtitles-hash og filoplysninger (`videoHash`,
+  `videoSize`, `filename`) hentes fra streamets `behaviorHints` eller
+  beregnes automatisk (første og sidste 64 KiB, også med streamets headers og
+  en tidsgrænse). Undertekstmenuen viser sprognavne (fx "Engelsk") og
+  udgivelsesnavn fra OpenSubtitles, så tracks i samme sprog kan skelnes.
+- **Auto Sync i undertekstmenuen**: "Fang linje" gemmer tidspunktet i videoen
+  og viser de fem nærmeste undertekstlinjer med tidsstempel og tekst (op til
+  to linjer), så man kan vælge den linje, der passer til det, man hører.
+  Valget sætter forsinkelsen og markeres, og status viser både det fangede
+  tidspunkt og den nye forsinkelse. Tekstlinjerne hentes med streamets
+  headers, og SRT, WebVTT, ASS (også egne `Format:`-kolonner) og TTML
+  understøttes.
 - "Fortsæt" viser nu også næste afsnit ("Næste") for serier, hvor man er
   færdig med det seneste afsnit, og "Set" for serier, der er helt set eller
   ajourført inden for de seneste 90 dage. Næste afsnit skal være udsendt; et
@@ -70,6 +129,7 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 
 ### Ændret
 
+- **Fortsæt-badges**: kortene viser nu status øverst til højre som den officielle app. I gang-kort viser tiden tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"; hele timer vises som "1 t 0 min tilbage"), og når varigheden er ukendt, vises intet mærke (ikke en procent). Når næste afsnit er udkommet efter det sete afsnit inden for 60 dage, vises "Nyt afsnit" på blå baggrund (#1D4ED8) eller "Ny sæson" på ravfarvet (#B45309). Kommende afsnit viser "Udsendes 21. jan. 2027" (i dag, i morgen eller om N dage inden for en uge), og ellers vises "Næste" eller "Set". Alt findes på både dansk og engelsk.
 - **UI**: fælles farver, radier og knapstørrelser ligger nu i
   `ui-native/theme.slint`, og Konto/Floppy deler statusmærket `StatusBadge`.
   Kalenderkortene bruger samme stil som Indstillingerne, og den dobbelte
@@ -101,6 +161,24 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 
 ### Rettet
 
+- **Hjem**: hver katalogsektion fylder nu sidste række ud, så der ikke står tomme pladser til højre på brede vinduer. Sektionen viser de første 20 titler (eller alle, hvis kataloget har færre), men bruger flere titler fra samme katalog (op til 50 pr. sektion) til at fylde rækken, når de første 20 ikke går op. Antallet af kort pr. række følger vinduesbredden, også når vinduet ændres.
+- **Fortsæt-billeder**: "Næste"-kort bruger nu seriens baggrundsbillede eller plakat, når næste afsnit ikke har et afsnitsbillede endnu – fx udkommende afsnit som Ghosts sæson 6, Eternally Yours sæson 1 og For All Mankind sæson 6 ("TBA"). Afsnitsbilleder, der giver 404, giver også automatisk plads til baggrunden eller plakaten i stedet for et tomt kort.
+- **Fortsæt**: når fremdriften er hentet (lokalt eller fra kontoen), bygges listen nu straks ud fra lokale data og cache og vises i ét samlet skift, så billederne ikke længere rykker et felt til venstre og tilbage igen, når listen opdateres – fx når man trykker Fortsæt. Metadata, der mangler eller er forældet, hentes i baggrunden og fyldes ind i det samme kort uden at flytte de andre kort, så en langsom metadata-hentning ikke holder hele listen tilbage. En fejlet metadata-hentning beholder det viste kort. Første gang efter opdateringen kan "Næste"/"Set"-kort, der endnu ikke er cachede, komme i ét samlet skift, når de er slået op; derefter ligger de i cachen. En uændret liste tegnes slet ikke om.
+- **Kvalitetsfiltre på streams**: antallet står nu i en dæmpet parentes efter kvaliteten, fx "4K (5)" og "Alle (17)", i stedet for "4K 5", så tallet ikke ligner en del af kvaliteten.
+- **Fremdrift til Nuvio-serveren**: afspilleren gemmer og sender kun
+  fremdrift, når positionen ændrer sig, så en pauset afspiller ikke
+  overskriver nyere fremdrift fra en anden afspiller med et gammelt
+  tidspunkt. Fremdriften gemmes, og køede opdateringer sendes, når appen
+  lukkes. Nuvio-rust henter serverens nyeste position, når en detalje- eller
+  streamside åbnes, og når afspilningen genoptages efter pause; er en anden
+  afspiller nået længere frem, flyttes afspilningen dertil. Nyere fremdrift
+  fra den officielle Nuvio-app på samme pc bliver også sendt til serveren.
+- **Afspiller**: kontrolbaren vises nu, når musen bevæger sig over
+  afspilleren – også i fuldskærm, mens videoen er sat på pause, og når et
+  andet program er aktivt uden at afspilleren bliver aktiv. Den skjules efter
+  4 sekunder uden musebevægelse, også når musen står stille over videoen,
+  eller straks når et andet program bliver aktivt, og bliver stående, så
+  længe musen er over kontrolbaren, eller en menu er åben.
 - **Login**: den ubrugte enheds-login (device flow) og ubrugte
   oversættelser er fjernet.
 

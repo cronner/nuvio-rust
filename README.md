@@ -26,30 +26,75 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 
 - Nativt UI i Rust med Slint. Ingen WebView, ingen browserproces.
 - **Hjem**: kataloger fra installerede addons og "Fortsæt med at se".
-- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Under Indstillinger → Hjem vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge.
+  Hver katalogsektion viser de første 20 titler (eller alle, hvis kataloget har færre) og fylder sidste række ud med flere titler fra samme katalog (op til 50 pr. sektion), så der ikke står tomme pladser til højre på brede vinduer.
+- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Kortene viser status øverst til højre: tid tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"), "Nyt afsnit" på blå eller "Ny sæson" på ravfarvet, når et afsnit er udkommet efter det sete, og "Udsendes 21. jan. 2027" for kommende afsnit. Under Indstillinger → Hjem vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge.
 - **Kalender**: månedskalender og dagsliste med kommende afsnit for de serier, du er i gang med, og serier fra dit bibliotek. Under Indstillinger → Kalender vælger du, om Igangværende serier (standard til) og Bibliotek (standard fra) skal være med. Klik på et afsnit åbner seriens detaljeside.
-- **Søg**: søgning på film og serier med gemt søgehistorik.
+- **Søg**: søgning på film og serier med gemt søgehistorik. Fjern en enkelt
+  søgning med ×-knappen på kortet.
+- **Bibliotek**: søg i biblioteket mens du skriver, skift mellem standard,
+  A-Å, år (nyeste først) og rating (højeste først), og se antal titler (fx
+  "Viser 3 af 24"). Kortene viser ★ rating og årstal under titlen.
+- **Højreklik**: højreklik på et plakatkort for at tilføje eller fjerne titlen
+  fra biblioteket og for at markere den set eller uset. Højreklik på et afsnit
+  på detaljesiden markerer afsnittet set eller uset, og højreklik på et
+  Fortsæt-kort markerer titlen set eller fjerner kortet fra Fortsæt.
 - **Opdatering**: appen tjekker GitHub for en ny release ved opstart og viser en bjælke med "Opdater".
 - **Detalje**: backdrop, beskrivelse, sæsoner og afsnit, bibliotek og
-  set-markering.
+  set-markering. Med TMDB-berigelse (Indstillinger → Tjenester) vises også
+  land, aldersgrænse, status og studie/netværk, instruktør/skaber og
+  forfattere, cast med billeder, trailere (åbner i standardbrowseren),
+  eksterne vurderinger fra MDBList (og TMDB's egen vurdering, når TMDB er
+  slået til) samt "Mere som dette" og filmserien fra TMDB. En linje viser
+  hvor playback fortsætter (fx "Fortsæt S1E4 · 12 min tilbage"), og hvert
+  afsnit har en afkrydsningsknap, så enkelte afsnit kan markeres sete.
+  Fortsæt-knappen genoptager samme afsnit som linjen.
+- **Tjenester**: under Indstillinger → Tjenester indtaster du din egen TMDB
+  API-nøgle (v3) og/eller MDBList API-nøgle. Nøglerne gemmes kun lokalt, og
+  berigelsen slås til automatisk, når en nøgle gemmes. Også uden TMDB vises
+  land, instruktør/forfatter, cast og trailere fra addon'ens metadata (fx
+  Cinemeta).
 - Set-markerede film og serier har et hak i øverste højre hjørne af
   plakaten.
 - **Streams**: streams fra addons, klar til afspilning i den indbyggede
   libmpv-afspiller.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
   hastighed, undertekstforsinkelse, Auto Sync (hent tekstlinjer og vælg den
-  linje der passer til tiden), fuldskærm og en kontrolbar der kan maksimeres
-  med dobbeltklik. Klik på videoen skifter mellem play og pause. I et
-  almindeligt vindue bliver kontrolbaren liggende, så længe musen er over
-  videoen; i fuldskærm vises den, når musen rører sig, og skjules efter 4
-  sekunder uden bevægelse. Kontrolbaren skjules, når et andet program er det
-  aktive vindue. Knapperne på kontrolbaren følger med, mens man trækker i
-  vinduets kanter.
+  linje der passer til tiden), Kilder, fuldskærm og en kontrolbar der kan
+  maksimeres med dobbeltklik. Kilder viser streamlisten for det afsnit eller
+  den film, der spilles, med filter pr. addon, Genindlæs og markering af den
+  kilde, der spiller. Et klik på en anden kilde skifter uden at miste
+  afspilningspositionen. Listen huskes, når panelet åbnes igen, og ruller
+  til den aktive kilde. Klik på videoen skifter mellem play og pause. Kontrolbaren
+  vises, når musen bevæger sig over afspilleren – også i fuldskærm og mens
+  videoen er sat på pause. Den bliver stående, så længe musen er over
+  kontrolbaren eller en menu er åben, og skjules efter 4 sekunder uden
+  musebevægelse, eller straks når et andet program bliver aktivt. Musen kan
+  også vise kontrolbaren over en inaktiv afspiller uden at aktivere den.
+  Knapperne på kontrolbaren følger med, mens man trækker i vinduets kanter.
+- **Undertekster og OpenSubtitles**: undertekster fra installerede
+  undertekst-addons og automatisk OpenSubtitles v3, når ingen addon giver
+  resultater (kræver ingen konto eller API-nøgle). OpenSubtitles-hash
+  (`videoHash`, `videoSize`, `filename`) hentes fra streamets `behaviorHints`
+  eller beregnes automatisk, også for streams med headers. Undertekstmenuen
+  viser sprognavne og udgivelsesnavn, så tracks i samme sprog kan skelnes.
+- **Auto Sync**: pause ved en kendt replik, vælg en addon-undertekst, og tryk
+  "Fang linje". Appen viser de nærmeste undertekstlinjer med tidsstempel og
+  tekst, så du kan trykke på den rigtige linje og sætte forsinkelsen med det
+  samme. Den valgte linje markeres, og status viser tidspunktet og den nye
+  forsinkelse. Tekstlinjerne hentes med streamets headers, så det også virker
+  for beskyttede undertekster.
 - **GPU til video**: vælg adapter i Indstillinger → GPU til video (sendes til
   mpv som `d3d11-adapter`).
 - **Buffer**: vælg bufferstørrelse (36–768 MB) og forspring (10–60 s) i
   Indstillinger → Buffer. Standard er 192 MB og 30 s; 384/768 MB dækker 4K
   med høj datatakt (remux). Større buffer giver mere ro på ustabile netværk.
+- **Afspilning**: under Indstillinger → Afspilning vælger du lydsprog og
+  undertekstsprog (første og andet valg), automatisk undertekstvalg, fjern
+  SDH-markeringer, nattilstand (fra, lav, mellem, høj), næste afsnit-kort og
+  -knap samt ekstern mpv med valgfri sti. Under Undertekststil vælger du
+  tekststørrelse (16/20/24/28), fed tekst, kant og skygge. Sprogfelterne
+  gælder næste afspilning; undertekststilen gemmes straks og slår igennem
+  med det samme.
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
@@ -59,7 +104,11 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   skiftes. Set-markering, "Fortsæt med at se", bibliotek og addons
   synkroniseres med kontoen (set-historik i sider à 900 med delta, bibliotek
   i sider à 500). Ændringer, der ikke kan sendes, prøves igen ved næste
-  synkronisering.
+  synkronisering. Afspillerens fremdrift sendes til Nuvio-serveren under
+  afspilning og ved lukning, og den nyeste position hentes igen, når en
+  detalje- eller streamside åbnes, og når afspilningen genoptages efter pause.
+  Dermed bruges nyere fremdrift fra en anden afspiller frem for en gammel
+  lokal position.
 - **Floppy**: forbind til en selvhostet Floppy-server med server-URL og app-token under Indstillinger → Floppy. Når du er forbundet, viser kortet et grønt "Forbundet"-mærke, serveren og en grøn synkroniseringsstatus; Forbind-formularen skjules. Afspilning og manuelle set-markeringer sendes til Floppy, og Floppy-set-status og fremskridt vises i Fortsæt og på plakater. Synkroniserer automatisk hvert minut; "Synkroniser nu" henter straks.
 - **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → Systembakke for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut".
 - **Sprog**: dansk og engelsk. Dansk er standard. I dansk UI har Cinemeta-katalogerne danske navne (fx "Populært · Film"), og film- og seriebeskrivelser er danske: først fra dansk Wikipedia, ellers automatisk oversat fra engelsk. Afsnitsbeskrivelser bliver også oversat til dansk, når en sæson vises.
