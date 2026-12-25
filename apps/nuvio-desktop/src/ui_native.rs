@@ -3611,6 +3611,7 @@ struct Ctl {
     pref_hold_to_speed: bool,
     pref_hold_speed_value: f64,
     hold_speed_active: bool,
+    hold_prev_speed: Option<f64>,
     search_focus_tick: i32,
     search_focus_pending: bool,
     // Signatures of the player menu models (see sync_bar_models)
@@ -8548,7 +8549,12 @@ impl Ctl {
         if self.bar.get_vol_text().as_str() != vol_text.as_str() {
             self.bar.set_vol_text(shared(&vol_text));
         }
-        let speed_text = fmt_speed(self.player_speed);
+        let shown_speed = if self.hold_speed_active {
+            crate::video_options::normalize_hold_speed(self.pref_hold_speed_value)
+        } else {
+            self.player_speed
+        };
+        let speed_text = fmt_speed(shown_speed);
         if self.bar.get_speed_text().as_str() != speed_text.as_str() {
             self.bar.set_speed_text(shared(&speed_text));
         }
@@ -8573,7 +8579,9 @@ impl Ctl {
         if st.volume > 0.0 {
             self.player_volume = st.volume.clamp(0.0, 200.0);
         }
-        if st.speed > 0.0 {
+        // Mens hold-for-hastighed er aktiv, maa mpv's 2x ikke overskrive
+        // den gemte normale hastighed.
+        if st.speed > 0.0 && !self.hold_speed_active {
             self.player_speed = st.speed;
         }
         let to_dto = |t: &crate::player::MediaTrack| TrackDto {
@@ -9588,13 +9596,9 @@ impl Ctl {
             }
             VideoAction::HoldSpeedStart => {
                 if self.pref_hold_to_speed && !self.hold_speed_active {
-                    let speed = if self.pref_hold_speed_value.is_finite()
-                        && self.pref_hold_speed_value > 0.0
-                    {
-                        self.pref_hold_speed_value
-                    } else {
-                        2.0
-                    };
+                    let speed =
+                        crate::video_options::normalize_hold_speed(self.pref_hold_speed_value);
+                    self.hold_prev_speed = Some(self.player_speed);
                     let _ = crate::player_set_speed(state, speed);
                     self.hold_speed_active = true;
                     self.bar.set_speed_text(shared(&fmt_speed(speed)));
@@ -9603,9 +9607,10 @@ impl Ctl {
             VideoAction::HoldSpeedEnd => {
                 if self.hold_speed_active {
                     self.hold_speed_active = false;
-                    let _ = crate::player_set_speed(state, self.player_speed);
-                    self.bar
-                        .set_speed_text(shared(&fmt_speed(self.player_speed)));
+                    let restore = self.hold_prev_speed.take().unwrap_or(self.player_speed);
+                    self.player_speed = restore;
+                    let _ = crate::player_set_speed(state, restore);
+                    self.bar.set_speed_text(shared(&fmt_speed(restore)));
                 }
             }
             VideoAction::DismissNext => self.dismiss_next_banner(),
@@ -10271,6 +10276,7 @@ impl Ctl {
         self.video_host_hwnd = 0;
         self.player_active = false;
         self.hold_speed_active = false;
+        self.hold_prev_speed = None;
         self.hide_player_bar();
         self.player_menu = 0;
         self.bar.set_menu(0);
@@ -12821,6 +12827,7 @@ pub fn run() {
         pref_hold_to_speed: true,
         pref_hold_speed_value: 2.0,
         hold_speed_active: false,
+        hold_prev_speed: None,
         search_focus_tick: 0,
         search_focus_pending: false,
         audio_sig: u64::MAX,

@@ -60,7 +60,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 182 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 183 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-integrations floppy   # Floppy client
@@ -270,7 +270,12 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    `sub-ass-override=yes`.
 5. Buffer and network options: `VideoOptions::buffer_options()` returns
    `demuxer-max-bytes`, `demuxer-max-back-bytes`, `demuxer-readahead-secs`
-   and `cache-secs` from one place. The embedded player adds
+   and `cache-secs` from one place. Indstillinger → Video adds
+   `audio-channels=stereo` + `audio-normalize-downmix=yes` (downmix) and
+   `target-colorspace-hint=yes` (HDR passthrough), plus explicit `vo` /
+   `hwdec` overrides (`gpu-next`/`gpu`, `no`/`auto-safe`) that replace the
+   default attempt; an explicit hwdec choice also suppresses SVP's
+   `hwdec=auto-copy`. The embedded player adds
    `network-timeout=20` and
    `stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5`.
    An option the libmpv build rejects is logged to `crash.log`
@@ -329,7 +334,22 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    (Alt+F4 while the controls have focus) is forwarded to the main window so
    the app closes; otherwise Windows only hides the bar window and the
    player keeps running without controls. Keyboard and mouse bindings are
-   listed in `README.md`. The hooks also count activity: clicks, the wheel,
+   listed in `README.md`. With no video playing, the main-window hook
+   (`KIND_SHELL`) handles Ctrl+F (Search with focus), Ctrl+1..6 (pages;
+   2 = Search) and Alt+Left (Back, arrives as `WM_SYSKEYDOWN`); other keys
+   fall through to Slint. `Ctl::focus_search` sets `search_focus_pending`
+   and `tick` bumps `search-focus-tick`, which `SearchView` watches with
+   `changed focus-tick => { search-edit.focus(); }` once the page is shown.
+   On the video host, with hold-to-speed on (`win::set_hold_to_speed`),
+   `WM_LBUTTONDOWN` captures the mouse and arms a 350 ms timer
+   (`TIMER_HOLD_SPEED`): release before the timer is a pause click, else
+   `WM_TIMER` sends `HoldSpeedStart` and release sends `HoldSpeedEnd`.
+   With the setting off a press sends `TogglePause` at once.
+   `HoldSpeedStart` saves the normal speed in `hold_prev_speed` (live mpv
+   speed updates are ignored while holding) and plays at
+   `normalize_hold_speed` (0.25x-4x, default 2x); `HoldSpeedEnd` restores
+   the saved speed.
+   The hooks also count activity: clicks, the wheel,
    keys, and `WM_SIZE` / `WM_MOVE` / `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE`
    on the main window touch the idle timer, and `WM_ENTERSIZEMOVE` queues
    `VideoAction::ShowBar` (a hidden bar comes back when the drag ends). Real
@@ -454,7 +474,12 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   control heights instead of adding one-off literals. Cards use
   `Theme.surface`, `Theme.radius-card` (14 px) and `Theme.border`; buttons and
   inputs are 42 px tall, compact/toolbar buttons 36 px and small icon buttons
-  34 px.
+  34 px. The colour properties (`bg`, `sidebar`, `surface`, `surface_alt`,
+  `accent`) are `in-out` and set from Rust by `apply_theme_global` in
+  `ui_native.rs`, using `theme_palette` / `normalize_ui_theme` in `lib.rs`:
+  Gold (default), Jade, ArcticBlue, and the AMOLED switch for a pure black
+  background. `run()` applies the saved theme before the first frame. This
+  covers the main window; `PlayerBar` keeps fixed colours.
 - Minimum main window is 960×620 (logical pixels, scaled by DPI) via
   `MIN_MAIN_W` / `MIN_MAIN_H` in `ui_native_win.rs`; keep every page usable at
   that size.

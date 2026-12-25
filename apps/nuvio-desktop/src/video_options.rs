@@ -36,6 +36,16 @@ pub fn normalize_video_output(key: &str) -> &'static str {
     }
 }
 
+/// Hastighed mens museknappen holdes nede paa videoen (mpv `speed`).
+/// Ugyldig eller uden for 0,25x-4x giver 2x (standarden).
+pub fn normalize_hold_speed(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(0.25, 4.0)
+    } else {
+        2.0
+    }
+}
+
 fn snap_to_preset(value: u32, presets: &[u32]) -> u32 {
     presets
         .iter()
@@ -257,6 +267,11 @@ impl PlaybackOptions {
         } else {
             None
         };
+        let hwdec = match normalize_hwdec(&self.hwdec) {
+            "off" => Some("no".to_string()),
+            "safe" => Some("auto-safe".to_string()),
+            _ => None,
+        };
         if self.svp {
             let socket = if cfg!(windows) {
                 "mpvpipe"
@@ -265,10 +280,13 @@ impl PlaybackOptions {
             };
             options.extend([
                 ("input-ipc-server", socket),
-                ("hwdec", "auto-copy"),
                 ("hwdec-codecs", "all"),
                 ("hr-seek-framedrop", "no"),
             ]);
+            // SVP kraever auto-copy, men et eksplicit valg i Indstillinger vinder.
+            if hwdec.is_none() {
+                options.push(("hwdec", "auto-copy"));
+            }
         }
         let config = if self.custom_enabled && !self.custom_config.trim().is_empty() {
             std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
@@ -302,11 +320,6 @@ impl PlaybackOptions {
             "gpu" => Some("gpu".to_string()),
             _ => None,
         };
-        let hwdec = match normalize_hwdec(&self.hwdec) {
-            "off" => Some("no".to_string()),
-            "safe" => Some("auto-safe".to_string()),
-            _ => None,
-        };
         Ok(VideoOptions {
             options,
             config,
@@ -326,7 +339,8 @@ impl PlaybackOptions {
 mod tests {
     use super::{
         DEFAULT_CACHE_MB, DEFAULT_READAHEAD_SECS, PlaybackOptions, expand_mpv_lang_list,
-        normalize_hwdec, normalize_video_output, snap_cache_mb, snap_readahead_secs,
+        normalize_hwdec, normalize_hold_speed, normalize_video_output, snap_cache_mb,
+        snap_readahead_secs,
     };
     use std::path::Path;
 
@@ -461,6 +475,17 @@ mod tests {
     }
 
     #[test]
+    fn hold_speed_is_clamped_to_a_sane_range() {
+        assert_eq!(normalize_hold_speed(2.0), 2.0);
+        assert_eq!(normalize_hold_speed(0.0), 2.0);
+        assert_eq!(normalize_hold_speed(-3.0), 2.0);
+        assert_eq!(normalize_hold_speed(f64::NAN), 2.0);
+        assert_eq!(normalize_hold_speed(f64::INFINITY), 2.0);
+        assert_eq!(normalize_hold_speed(1e9), 4.0);
+        assert_eq!(normalize_hold_speed(0.01), 0.25);
+    }
+
+    #[test]
     fn prepare_applies_hwdec_output_downmix_and_hdr() {
         let auto = PlaybackOptions::default()
             .prepare(false, Path::new("."))
@@ -497,6 +522,24 @@ mod tests {
         .expect("prepare");
         assert_eq!(safe.vo.as_deref(), Some("gpu"));
         assert_eq!(safe.hwdec.as_deref(), Some("auto-safe"));
+
+        // SVP's auto-copy viger for et eksplicit hwdec-valg.
+        let svp_tuned = PlaybackOptions {
+            svp: true,
+            hwdec: "off".into(),
+            ..Default::default()
+        }
+        .prepare(false, Path::new("."))
+        .expect("prepare");
+        assert_eq!(svp_tuned.hwdec.as_deref(), Some("no"));
+        assert!(svp_tuned.options.iter().all(|(k, _)| *k != "hwdec"));
+        let svp_default = PlaybackOptions {
+            svp: true,
+            ..Default::default()
+        }
+        .prepare(false, Path::new("."))
+        .expect("prepare");
+        assert!(svp_default.options.contains(&("hwdec", "auto-copy")));
 
         // Gamle indstillinger uden de nye felter faar standardvaerdierne.
         let legacy: PlaybackOptions = serde_json::from_str(r#"{"upscale":"off"}"#).unwrap();
