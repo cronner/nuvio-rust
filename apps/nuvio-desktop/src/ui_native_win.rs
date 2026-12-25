@@ -65,6 +65,14 @@ unsafe extern "system" {
     fn CallWindowProcW(prev: isize, hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn SetFocus(hwnd: Hwnd) -> Hwnd;
+    fn GetKeyState(vk: i32) -> i16;
+    fn SetTimer(
+        hwnd: Hwnd,
+        id: usize,
+        elapse: u32,
+        func: Option<unsafe extern "system" fn(Hwnd, u32, usize, u32)>,
+    ) -> usize;
+    fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
     fn IsIconic(hwnd: Hwnd) -> i32;
@@ -177,6 +185,13 @@ const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const VK_ESCAPE: u32 = 0x1B;
+// Main-window shortcuts (Ctrl+F, Ctrl+1..6) and Alt+Left = back.
+const VK_CONTROL: u32 = 0x11;
+const VK_MENU: u32 = 0x12;
+const VK_LEFT: u32 = 0x25;
+const VK_F: u32 = 0x46;
+const VK_1: u32 = 0x31;
+const VK_6: u32 = 0x36;
 // Non-client hit codes for the eight window border/corner resize handles.
 const HTLEFT: isize = 10;
 const HTRIGHT: isize = 11;
@@ -218,6 +233,12 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const TRAY_MENU_OPEN: u32 = 1;
 const TRAY_MENU_EXIT: u32 = 2;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_TIMER: u32 = 0x0113;
+const TIMER_HOLD_SPEED: usize = 1;
+// How long the mouse button must stay down on the video before it counts as
+// a hold-to-speed press instead of a pause click.
+const HOLD_SPEED_MS: u32 = 350;
 const WM_APPCOMMAND: u32 = 0x0319;
 const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
 const APPCOMMAND_BROWSER_FORWARD: u32 = 2;
@@ -311,6 +332,12 @@ static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 static SENDER: Mutex<Option<UiSender>> = Mutex::new(None);
 static PLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BAR_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+// Video host mouse press tracking for click (pause) vs hold (speed).
+static HOLD_PRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOLD_SPEED_ON: AtomicBool = AtomicBool::new(false);
+// Mirrors the "hold to speed up" setting: when off, a held click on the video
+// is a normal pause click instead of a speed hold.
+static HOLD_TO_SPEED_ENABLED: AtomicBool = AtomicBool::new(true);
 // Wheel delta left over from high-resolution wheels / touchpads (one notch = 120).
 static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
 // Native windows used to keep the bar and the video glued to the main window
@@ -424,6 +451,12 @@ pub fn set_player_active(on: bool) {
 
 pub fn set_bar_menu_open(on: bool) {
     BAR_MENU_OPEN.store(on, Ordering::SeqCst);
+}
+
+/// Tells the video hook whether a long press on the video is a hold-to-speed
+/// press (setting on) or a normal pause click (setting off).
+pub fn set_hold_to_speed(on: bool) {
+    HOLD_TO_SPEED_ENABLED.store(on, Ordering::SeqCst);
 }
 
 /// Returns the HWND of a Slint window, or 0 when it is not created yet.
@@ -1269,9 +1302,66 @@ unsafe extern "system" fn wndproc_inner(
         WM_NCHITTEST if kind == KIND_VIDEO => return HTCLIENT,
         WM_LBUTTONDOWN if kind == KIND_VIDEO => {
             touch();
-            send_video(VideoAction::TogglePause);
             unsafe {
                 SetFocus(hwnd);
+            }
+            if !HOLD_TO_SPEED_ENABLED.load(Ordering::SeqCst) {
+                // Hold-to-speed is off: every press is a plain pause click,
+                // also when the button stays down for a while.
+                HOLD_PRESS_ACTIVE.store(false, Ordering::SeqCst);
+                HOLD_SPEED_ON.store(false, Ordering::SeqCst);
+                send_video(VideoAction::TogglePause);
+                return 0;
+            }
+            // The click is decided on release: a short press toggles pause, a
+            // press held for HOLD_SPEED_MS plays fast until the button is
+            // released.
+            HOLD_PRESS_ACTIVE.store(true, Ordering::SeqCst);
+            HOLD_SPEED_ON.store(false, Ordering::SeqCst);
+            unsafe {
+                SetCapture(hwnd);
+                SetTimer(hwnd, TIMER_HOLD_SPEED, HOLD_SPEED_MS, None);
+            }
+            return 0;
+        }
+        WM_TIMER if kind == KIND_VIDEO && wparam == TIMER_HOLD_SPEED => {
+            unsafe {
+                KillTimer(hwnd, TIMER_HOLD_SPEED);
+            }
+            if HOLD_PRESS_ACTIVE.load(Ordering::SeqCst)
+                && !HOLD_SPEED_ON.swap(true, Ordering::SeqCst)
+            {
+                send_video(VideoAction::HoldSpeedStart);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP if kind == KIND_VIDEO => {
+            unsafe {
+                KillTimer(hwnd, TIMER_HOLD_SPEED);
+            }
+            // The release after WM_LBUTTONDBLCLK has no matching press here.
+            if !HOLD_PRESS_ACTIVE.swap(false, Ordering::SeqCst) {
+                return 0;
+            }
+            let was_hold = HOLD_SPEED_ON.swap(false, Ordering::SeqCst);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            touch();
+            if was_hold {
+                send_video(VideoAction::HoldSpeedEnd);
+            } else {
+                send_video(VideoAction::TogglePause);
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED if kind == KIND_VIDEO => {
+            unsafe {
+                KillTimer(hwnd, TIMER_HOLD_SPEED);
+            }
+            HOLD_PRESS_ACTIVE.store(false, Ordering::SeqCst);
+            if HOLD_SPEED_ON.swap(false, Ordering::SeqCst) {
+                send_video(VideoAction::HoldSpeedEnd);
             }
             return 0;
         }
@@ -1288,6 +1378,31 @@ unsafe extern "system" fn wndproc_inner(
             touch();
             send_video(VideoAction::ShowBar);
             return 0;
+        }
+        // Shortcuts on the main window (not during playback, where the
+        // player keys below take over). Alt+Left arrives as WM_SYSKEYDOWN
+        // because Alt is a system key. Unhandled keys fall through to Slint.
+        WM_KEYDOWN | WM_SYSKEYDOWN
+            if kind == KIND_SHELL && !PLAYER_ACTIVE.load(Ordering::SeqCst) =>
+        {
+            let vk = wparam as u32;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+            if ctrl && vk == VK_F {
+                touch();
+                send_nav(NavAction::Shortcut(2));
+                return 0;
+            }
+            if ctrl && (VK_1..=VK_6).contains(&vk) {
+                touch();
+                send_nav(NavAction::Shortcut((vk - VK_1 + 1) as u8));
+                return 0;
+            }
+            if alt && vk == VK_LEFT {
+                touch();
+                send_nav(NavAction::Back);
+                return 0;
+            }
         }
         WM_KEYDOWN
             if kind == KIND_VIDEO

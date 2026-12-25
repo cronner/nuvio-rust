@@ -9,6 +9,21 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 
 ### Tilføjet
 
+- **Temaer, AMOLED og udseende**: vælg mellem temaerne Gold, Jade og
+  ArcticBlue under Indstillinger → Udseende, og slå AMOLED-sort til for en
+  helt sort baggrund. Farverne skifter straks i hovedvinduet.
+- **Undertekststil**: vælg baggrundsboks, tekstfarve (hvid, gul, grøn,
+  lyseblå), kantfarve (sort, hvid), lodret placering (lav, mellem, høj) og
+  skrifttype (standard, Segoe UI, Arial, Verdana). Ændringer gemmes og slår
+  igennem med det samme.
+- **Videoindstillinger**: hardwaredekoding (automatisk, sikker, fra),
+  videoudgang (automatisk, gpu-next, gpu), mix til stereo, HDR til skærmen
+  og hold museknappen nede på videoen for at afspille i 2x, mens du holder
+  (kan slås fra). Valgene gælder næste afspilning og sendes også til ekstern
+  mpv.
+- **Tastaturgenveje i hovedvinduet**: Ctrl+F åbner Søg med markøren i
+  søgefeltet, Ctrl+1…6 skifter side (Hjem, Søg, Bibliotek, Fortsæt,
+  Kalender, Indstillinger), og Alt+Venstre går tilbage.
 - **Afspiller – intro/outro, kapitler, lydforsinkelse og næste afsnit**:
   IntroDB slår intro, recap, outro og eftertekster op, og en knap i
   kontrolbaren springer over ("Spring intro over", "Spring recap over",

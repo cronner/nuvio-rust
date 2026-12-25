@@ -60,7 +60,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 177 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 182 unit tests at 2026.12.0
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-integrations floppy   # Floppy client

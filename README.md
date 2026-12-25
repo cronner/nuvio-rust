@@ -97,6 +97,13 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Buffer**: vælg bufferstørrelse (36–768 MB) og forspring (10–60 s) i
   Indstillinger → Buffer. Standard er 192 MB og 30 s; 384/768 MB dækker 4K
   med høj datatakt (remux). Større buffer giver mere ro på ustabile netværk.
+- **Udseende**: vælg temaet Gold, Jade eller ArcticBlue og slå AMOLED-sort til
+  under Indstillinger → Udseende. Farverne skifter straks i hovedvinduet.
+- **Video**: under Indstillinger → Video vælger du hardwaredekoding
+  (automatisk, sikker, fra) og videoudgang (automatisk, gpu-next, gpu), og du
+  kan slå mix til stereo, HDR til skærmen og hold-for-hastighed til. Med
+  hold-for-hastighed afspiller videoen i 2x, mens du holder venstre museknap
+  nede på billedet.
 - **Afspilning**: under Indstillinger → Afspilning vælger du lydsprog og
   undertekstsprog (første og andet valg) i en vælger med sprognavne, så du
   ikke skal skrive mpv-koder. Vælgeren har alle 79 sprog: først vises de mest
@@ -109,9 +116,9 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   næste afsnit med tærskel, "Husker du stadig ser du?" med antal afsnit,
   auto-skip af intro/recap/outro, husk lydforsinkelse samt ekstern mpv med
   valgfri sti (feltet vises, når ekstern mpv er slået til, og gemmes med
-  Gem). Under Undertekststil vælger du tekststørrelse
-  (16/20/24/28), fed tekst, kant og skygge; det gemmes straks og slår igennem
-  med det samme.
+  Gem). Under Undertekststil vælger du tekststørrelse (16/20/24/28), fed
+  tekst, kant, skygge, baggrundsboks, tekstfarve, kantfarve, lodret
+  placering og skrifttype; det gemmes straks og slår igennem med det samme.
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
@@ -193,6 +200,7 @@ videoen:
 | Handling | Effekt |
 | --- | --- |
 | Klik eller Space | Play/pause |
+| Hold venstre museknap | Afspil i 2x, mens du holder (kan slås fra i Indstillinger → Video) |
 | ← / → | Spring −10 s / +10 s |
 | ↑ / ↓ | Lydstyrke +5 % / −5 % |
 | M | Slå lyd fra/til |
@@ -211,6 +219,9 @@ Hovedvinduet:
 | --- | --- |
 | Esc | Tilbage, eller luk afspilleren hvis den er åben |
 | Musens sideknapper | Tilbage / frem |
+| Ctrl+F | Åbn Søg med markøren i søgefeltet |
+| Ctrl+1…6 | Skift side: Hjem, Søg, Bibliotek, Fortsæt, Kalender, Indstillinger |
+| Alt+← | Tilbage |
 
 ## Opdateringer
 

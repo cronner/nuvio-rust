@@ -56,6 +56,7 @@ mod win {
     pub fn release_banner() {}
     pub fn hook_child_windows(_parent: Hwnd, _tx: super::UiSender) {}
     pub fn set_player_active(_on: bool) {}
+    pub fn set_hold_to_speed(_on: bool) {}
     pub fn set_bar_menu_open(_on: bool) {}
     pub fn set_tray_enabled(_hwnd: Hwnd, on: bool) -> bool { !on }
     pub fn set_close_to_tray(_on: bool) {}
@@ -207,6 +208,8 @@ pub(crate) enum VideoAction {
     ShowBar,
     Mute,
     NextEpisode,
+    HoldSpeedStart,
+    HoldSpeedEnd,
     DismissNext,
     Close,
 }
@@ -215,6 +218,9 @@ pub(crate) enum VideoAction {
 pub(crate) enum NavAction {
     Back,
     Forward,
+    /// Main-window shortcut: 1-6 switch page (2 = Search with focus), see
+    /// `Ctl::shortcut`.
+    Shortcut(u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2985,6 +2991,28 @@ async fn fetch_image(
 // Labels (Danish / English)
 // ---------------------------------------------------------------------------
 
+/// Pushes theme colours to the Slint `Theme` global (main window and the
+/// player bar share the app instance; the bar keeps its own fixed colours).
+fn apply_theme_global(app: &AppWindow, theme: &str, amoled: bool) {
+    let p = crate::theme_palette(theme, amoled);
+    let g = app.global::<Theme>();
+    g.set_bg(slint::Color::from_rgb_u8(p.bg.0, p.bg.1, p.bg.2));
+    g.set_sidebar(slint::Color::from_rgb_u8(
+        p.sidebar.0, p.sidebar.1, p.sidebar.2,
+    ));
+    g.set_surface(slint::Color::from_rgb_u8(
+        p.surface.0, p.surface.1, p.surface.2,
+    ));
+    g.set_surface_alt(slint::Color::from_rgb_u8(
+        p.surface_alt.0,
+        p.surface_alt.1,
+        p.surface_alt.2,
+    ));
+    g.set_accent(slint::Color::from_rgb_u8(
+        p.accent.0, p.accent.1, p.accent.2,
+    ));
+}
+
 fn apply_labels(app: &AppWindow, en: bool) {
     let l = app.global::<L>();
     let t = |da: &str, en_txt: &str| -> SharedString {
@@ -3126,13 +3154,66 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_pref_lang_show_all(t("Vis alle sprog", "Show all languages"));
     l.set_sub_style_label(t("Undertekststil", "Subtitle style"));
     l.set_sub_style_note(t(
-        "Størrelse og kant på undertekster i den indbyggede afspiller. Ændringer gemmes og slår igennem med det samme.",
-        "Size and outline of subtitles in the built-in player. Changes are saved and apply immediately.",
+        "Størrelse, farver, placering og skrifttype på undertekster i den indbyggede afspiller. Ændringer gemmes og slår igennem med det samme.",
+        "Size, colors, position and font of subtitles in the built-in player. Changes are saved and apply immediately.",
     ));
     l.set_sub_size_label(t("Tekststørrelse", "Text size"));
     l.set_sub_bold_label(t("Fed tekst", "Bold text"));
     l.set_sub_outline_label(t("Kant om teksten", "Text outline"));
     l.set_sub_shadow_label(t("Skygge", "Shadow"));
+    l.set_sub_bg_label(t("Baggrundsboks", "Background box"));
+    l.set_sub_color_label(t("Tekstfarve", "Text color"));
+    l.set_sub_outline_color_label(t("Kantfarve", "Outline color"));
+    l.set_sub_pos_label(t("Lodret placering", "Vertical position"));
+    l.set_sub_font_label(t("Skrifttype", "Font"));
+    l.set_sub_pos_low(t("Lav", "Low"));
+    l.set_sub_pos_mid(t("Mellem", "Middle"));
+    l.set_sub_pos_high(t("Høj", "High"));
+    l.set_sub_color_white(t("Hvid", "White"));
+    l.set_sub_color_yellow(t("Gul", "Yellow"));
+    l.set_sub_color_green(t("Grøn", "Green"));
+    l.set_sub_color_cyan(t("Lyseblå", "Light blue"));
+    l.set_sub_color_black(t("Sort", "Black"));
+    l.set_sub_font_default(t("Standard", "Default"));
+    l.set_sub_font_segoe(t("Segoe UI", "Segoe UI"));
+    l.set_sub_font_arial(t("Arial", "Arial"));
+    l.set_sub_font_verdana(t("Verdana", "Verdana"));
+    l.set_settings_appearance(t("Udseende", "Appearance"));
+    l.set_settings_theme_note(t(
+        "Tema til baggrund og accentfarve. AMOLED gør baggrunden helt sort.",
+        "Theme for background and accent color. AMOLED makes the background pure black.",
+    ));
+    l.set_theme_gold(t("Gold", "Gold"));
+    l.set_theme_jade(t("Jade", "Jade"));
+    l.set_theme_arcticblue(t("ArcticBlue", "ArcticBlue"));
+    l.set_amoled_label(t("AMOLED-sort", "AMOLED black"));
+    l.set_amoled_note(t(
+        "Helt sort baggrund til OLED-skærme.",
+        "Pure black background for OLED screens.",
+    ));
+    l.set_settings_video(t("Video", "Video"));
+    l.set_video_hwdec_label(t("Hardwaredekoding", "Hardware decoding"));
+    l.set_video_hwdec_auto(t("Automatisk", "Automatic"));
+    l.set_video_hwdec_safe(t("Sikker", "Safe"));
+    l.set_video_hwdec_off(t("Fra", "Off"));
+    l.set_video_output_label(t("Videoudgang", "Video output"));
+    l.set_video_output_gpu_next(t("gpu-next", "gpu-next"));
+    l.set_video_output_gpu(t("gpu", "gpu"));
+    l.set_video_downmix_label(t("Mix til stereo", "Downmix to stereo"));
+    l.set_video_downmix_note(t(
+        "Mixer alle lydspor ned til to kanaler (stereo).",
+        "Mixes all audio tracks down to two channels (stereo).",
+    ));
+    l.set_video_hdr_label(t("HDR til skærmen", "HDR passthrough"));
+    l.set_video_hdr_note(t(
+        "Sender HDR-metadata til en HDR-skærm. Kræver understøttet videoudgang og skærm.",
+        "Sends HDR metadata to an HDR display. Needs a supported video output and screen.",
+    ));
+    l.set_hold_speed_label(t("Hold for hastighed", "Hold to speed up"));
+    l.set_hold_speed_note(t(
+        "Hold museknappen nede på videoen for at afspille i 2x, mens du holder.",
+        "Hold the mouse button on the video to play at 2x while you hold.",
+    ));
     l.set_mpv_path_label(t("Sti til mpv (valgfri)", "mpv path (optional)"));
     l.set_mpv_path_placeholder(t(
         "Tom = find mpv automatisk på PATH",
@@ -3527,6 +3608,11 @@ struct Ctl {
     pref_still_watching: bool,
     pref_still_watching_threshold: u32,
     pref_remember_audio_delay: bool,
+    pref_hold_to_speed: bool,
+    pref_hold_speed_value: f64,
+    hold_speed_active: bool,
+    search_focus_tick: i32,
+    search_focus_pending: bool,
     // Signatures of the player menu models (see sync_bar_models)
     audio_sig: u64,
     subs_sig: u64,
@@ -5587,6 +5673,36 @@ impl Ctl {
         match action {
             NavAction::Back => self.nav_back(),
             NavAction::Forward => self.nav_forward(),
+            NavAction::Shortcut(n) => self.shortcut(n),
+        }
+    }
+
+    /// Asks the next tick to focus the search field. The tick runs after Slint
+    /// has created the SearchView, so the focus also works when Ctrl+F comes
+    /// from another page.
+    fn focus_search(&mut self) {
+        self.search_focus_pending = true;
+    }
+
+    /// Keyboard shortcuts from the main window: Ctrl+1..6 switch page
+    /// (Hjem, Søg, Bibliotek, Fortsæt, Kalender, Indstillinger) and Ctrl+F
+    /// opens Search with the field focused.
+    fn shortcut(&mut self, n: u8) {
+        if self.player_active || self.page == PAGE_LOGIN {
+            return;
+        }
+        let (page, focus_search) = match n {
+            1 => (PAGE_HOME, false),
+            2 => (PAGE_SEARCH, true),
+            3 => (PAGE_LIBRARY, false),
+            4 => (PAGE_CONTINUE, false),
+            5 => (PAGE_CALENDAR, false),
+            6 => (PAGE_SETTINGS, false),
+            _ => return,
+        };
+        self.enter_page(page);
+        if focus_search {
+            self.focus_search();
         }
     }
 
@@ -9470,6 +9586,28 @@ impl Ctl {
                 self.next_auto_triggered = true;
                 self.request_next_episode();
             }
+            VideoAction::HoldSpeedStart => {
+                if self.pref_hold_to_speed && !self.hold_speed_active {
+                    let speed = if self.pref_hold_speed_value.is_finite()
+                        && self.pref_hold_speed_value > 0.0
+                    {
+                        self.pref_hold_speed_value
+                    } else {
+                        2.0
+                    };
+                    let _ = crate::player_set_speed(state, speed);
+                    self.hold_speed_active = true;
+                    self.bar.set_speed_text(shared(&fmt_speed(speed)));
+                }
+            }
+            VideoAction::HoldSpeedEnd => {
+                if self.hold_speed_active {
+                    self.hold_speed_active = false;
+                    let _ = crate::player_set_speed(state, self.player_speed);
+                    self.bar
+                        .set_speed_text(shared(&fmt_speed(self.player_speed)));
+                }
+            }
             VideoAction::DismissNext => self.dismiss_next_banner(),
             VideoAction::Close => self.close_player(),
         }
@@ -9633,6 +9771,9 @@ impl Ctl {
         self.pref_still_watching = s.still_watching_enabled;
         self.pref_still_watching_threshold = s.still_watching_threshold;
         self.pref_remember_audio_delay = s.remember_audio_delay;
+        self.pref_hold_to_speed = s.hold_to_speed_enabled;
+        self.pref_hold_speed_value = s.hold_to_speed_value;
+        win::set_hold_to_speed(s.hold_to_speed_enabled);
     }
 
     /// Pauses the new episode and asks "Still watching?" with a 60 s
@@ -10129,6 +10270,7 @@ impl Ctl {
         win::set_bar_menu_open(false);
         self.video_host_hwnd = 0;
         self.player_active = false;
+        self.hold_speed_active = false;
         self.hide_player_bar();
         self.player_menu = 0;
         self.bar.set_menu(0);
@@ -10275,6 +10417,41 @@ impl Ctl {
         self.app.set_subtitle_bold(settings.subtitle_style.bold);
         self.app.set_subtitle_outline(settings.subtitle_style.outline_enabled);
         self.app.set_subtitle_shadow(settings.subtitle_style.shadow_enabled);
+        let style = &settings.subtitle_style;
+        self.app.set_subtitle_bg(
+            !style
+                .background_color
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("#00"),
+        );
+        self.app
+            .set_subtitle_color(shared(crate::subtitle_text_color_key(&style.text_color)));
+        self.app.set_subtitle_outline_color(shared(
+            crate::subtitle_outline_color_key(&style.outline_color),
+        ));
+        self.app
+            .set_subtitle_pos(shared(crate::subtitle_position_key(style.bottom_offset)));
+        self.app.set_subtitle_font(shared(crate::subtitle_font_key(
+            style.font_name.as_deref(),
+        )));
+        let playback = &settings.playback;
+        self.app.set_video_hwdec(shared(
+            crate::video_options::normalize_hwdec(&playback.hwdec),
+        ));
+        self.app.set_video_output(shared(
+            crate::video_options::normalize_video_output(&playback.video_output),
+        ));
+        self.app.set_video_downmix(playback.downmix);
+        self.app.set_video_hdr(playback.hdr_passthrough);
+        self.app.set_hold_to_speed(settings.hold_to_speed_enabled);
+        win::set_hold_to_speed(settings.hold_to_speed_enabled);
+        self.pref_hold_to_speed = settings.hold_to_speed_enabled;
+        self.pref_hold_speed_value = settings.hold_to_speed_value;
+        let theme = crate::normalize_ui_theme(&settings.theme);
+        self.app.set_ui_theme(shared(theme));
+        self.app.set_amoled_black(settings.amoled_black);
+        self.apply_ui_theme(theme, settings.amoled_black);
         let server_cfg = crate::load_server_config_inner(&state.kv);
         let server_url = server_cfg
             .as_ref()
@@ -10808,6 +10985,78 @@ impl Ctl {
         }
     }
 
+    fn pick_video_hwdec(&mut self, key: &str) {
+        let key = crate::video_options::normalize_hwdec(key).to_string();
+        if self.save_playback_edit(|playback| playback.hwdec = key.clone()) {
+            self.app.set_video_hwdec(shared(&key));
+        }
+    }
+
+    fn pick_video_output(&mut self, key: &str) {
+        let key = crate::video_options::normalize_video_output(key).to_string();
+        if self.save_playback_edit(|playback| playback.video_output = key.clone()) {
+            self.app.set_video_output(shared(&key));
+        }
+    }
+
+    fn toggle_video_downmix(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).playback.downmix;
+        if self.save_playback_edit(|playback| playback.downmix = value) {
+            self.app.set_video_downmix(value);
+        }
+    }
+
+    fn toggle_video_hdr(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv)
+            .playback
+            .hdr_passthrough;
+        if self.save_playback_edit(|playback| playback.hdr_passthrough = value) {
+            self.app.set_video_hdr(value);
+        }
+    }
+
+    fn toggle_hold_to_speed(&mut self) {
+        let state = crate::bridge::app_state();
+        let value = !crate::load_settings_inner(&state.kv).hold_to_speed_enabled;
+        if self.save_playback_pref_edit(|s| s.hold_to_speed_enabled = value) {
+            self.pref_hold_to_speed = value;
+            win::set_hold_to_speed(value);
+            self.app.set_hold_to_speed(value);
+            self.mark_playback_saved();
+        }
+    }
+
+    /// Pushes the chosen theme colours to the Slint `Theme` global so every
+    /// view that uses `Theme.*` switches at once.
+    fn apply_ui_theme(&self, theme: &str, amoled: bool) {
+        apply_theme_global(&self.app, theme, amoled);
+    }
+
+    fn pick_ui_theme(&mut self, key: &str) {
+        let norm = crate::normalize_ui_theme(key).to_string();
+        if self.save_playback_pref_edit(|s| s.theme = norm.clone()) {
+            let state = crate::bridge::app_state();
+            let amoled = crate::load_settings_inner(&state.kv).amoled_black;
+            self.app.set_ui_theme(shared(&norm));
+            self.apply_ui_theme(&norm, amoled);
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_amoled_black(&mut self) {
+        let state = crate::bridge::app_state();
+        let settings = crate::load_settings_inner(&state.kv);
+        let value = !settings.amoled_black;
+        if self.save_playback_pref_edit(|s| s.amoled_black = value) {
+            let theme = crate::normalize_ui_theme(&settings.theme);
+            self.app.set_amoled_black(value);
+            self.apply_ui_theme(theme, value);
+            self.mark_playback_saved();
+        }
+    }
+
     fn tray_hwnd(&self) -> isize {
         if self.main_hwnd != 0 {
             self.main_hwnd
@@ -11172,6 +11421,64 @@ impl Ctl {
         let value = !crate::load_settings_inner(&state.kv).subtitle_style.shadow_enabled;
         if self.save_playback_pref_edit(|s| s.subtitle_style.shadow_enabled = value) {
             self.app.set_subtitle_shadow(value);
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn toggle_subtitle_bg(&mut self) {
+        let state = crate::bridge::app_state();
+        let current = crate::load_settings_inner(&state.kv)
+            .subtitle_style
+            .background_color;
+        let on = current.trim().to_ascii_lowercase().starts_with("#00");
+        let value = if on { "#B3000000" } else { "#00000000" };
+        if self.save_playback_pref_edit(|s| {
+            s.subtitle_style.background_color = value.to_string()
+        }) {
+            self.app.set_subtitle_bg(on);
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_subtitle_color(&mut self, key: &str) {
+        let hex = crate::subtitle_text_color_hex(key).to_string();
+        let norm = crate::subtitle_text_color_key(&hex);
+        if self.save_playback_pref_edit(|s| s.subtitle_style.text_color = hex) {
+            self.app.set_subtitle_color(shared(norm));
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_subtitle_outline_color(&mut self, key: &str) {
+        let hex = crate::subtitle_outline_color_hex(key).to_string();
+        let norm = crate::subtitle_outline_color_key(&hex);
+        if self.save_playback_pref_edit(|s| s.subtitle_style.outline_color = hex) {
+            self.app.set_subtitle_outline_color(shared(norm));
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_subtitle_pos(&mut self, key: &str) {
+        let offset = crate::subtitle_position_offset(key);
+        if self
+            .save_playback_pref_edit(|s| s.subtitle_style.bottom_offset = offset)
+        {
+            self.app
+                .set_subtitle_pos(shared(crate::subtitle_position_key(offset)));
+            self.apply_subtitle_style_now();
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_subtitle_font(&mut self, key: &str) {
+        let name = crate::subtitle_font_name(key);
+        let norm = crate::subtitle_font_key(name.as_deref());
+        if self.save_playback_pref_edit(|s| s.subtitle_style.font_name = name) {
+            self.app.set_subtitle_font(shared(norm));
             self.apply_subtitle_style_now();
             self.mark_playback_saved();
         }
@@ -12058,6 +12365,11 @@ impl Ctl {
                 Err(_) => break,
             }
         }
+        if self.search_focus_pending && self.page == PAGE_SEARCH {
+            self.search_focus_pending = false;
+            self.search_focus_tick = self.search_focus_tick.wrapping_add(1);
+            self.app.set_search_focus_tick(self.search_focus_tick);
+        }
         if self.streams_dirty {
             self.streams_dirty = false;
             self.rebuild_streams_model();
@@ -12164,6 +12476,13 @@ pub fn run() {
     load_icons(app.global::<Ico>());
     load_icons(bar.global::<Ico>());
     load_icons(banner.global::<Ico>());
+    // Saved theme and AMOLED must show from the first frame, before (and
+    // without) opening Settings.
+    let start_theme = crate::normalize_ui_theme(&settings.theme);
+    apply_theme_global(&app, start_theme, settings.amoled_black);
+    app.set_ui_theme(shared(start_theme));
+    app.set_amoled_black(settings.amoled_black);
+    win::set_hold_to_speed(settings.hold_to_speed_enabled);
 
     {
         let t = tx.clone();
@@ -12499,6 +12818,11 @@ pub fn run() {
         pref_still_watching: false,
         pref_still_watching_threshold: 3,
         pref_remember_audio_delay: true,
+        pref_hold_to_speed: true,
+        pref_hold_speed_value: 2.0,
+        hold_speed_active: false,
+        search_focus_tick: 0,
+        search_focus_pending: false,
         audio_sig: u64::MAX,
         subs_sig: u64::MAX,
         speed_sig: u64::MAX,
@@ -12850,6 +13174,54 @@ pub fn run() {
         let c = ctl.clone();
         app.on_night_mode_picked(move |mode| {
             guard(|| c.borrow_mut().pick_night_mode(&mode));
+        });
+        let c = ctl.clone();
+        app.on_subtitle_bg_toggle(move || {
+            guard(|| c.borrow_mut().toggle_subtitle_bg());
+        });
+        let c = ctl.clone();
+        app.on_subtitle_color_picked(move |key| {
+            guard(|| c.borrow_mut().pick_subtitle_color(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_subtitle_outline_color_picked(move |key| {
+            guard(|| c.borrow_mut().pick_subtitle_outline_color(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_subtitle_pos_picked(move |key| {
+            guard(|| c.borrow_mut().pick_subtitle_pos(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_subtitle_font_picked(move |key| {
+            guard(|| c.borrow_mut().pick_subtitle_font(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_video_hwdec_picked(move |key| {
+            guard(|| c.borrow_mut().pick_video_hwdec(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_video_output_picked(move |key| {
+            guard(|| c.borrow_mut().pick_video_output(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_video_downmix_toggle(move || {
+            guard(|| c.borrow_mut().toggle_video_downmix());
+        });
+        let c = ctl.clone();
+        app.on_video_hdr_toggle(move || {
+            guard(|| c.borrow_mut().toggle_video_hdr());
+        });
+        let c = ctl.clone();
+        app.on_hold_to_speed_toggle(move || {
+            guard(|| c.borrow_mut().toggle_hold_to_speed());
+        });
+        let c = ctl.clone();
+        app.on_ui_theme_picked(move |key| {
+            guard(|| c.borrow_mut().pick_ui_theme(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_amoled_black_toggle(move || {
+            guard(|| c.borrow_mut().toggle_amoled_black());
         });
         let c = ctl.clone();
         app.on_home_layout_move(move |key, delta| {

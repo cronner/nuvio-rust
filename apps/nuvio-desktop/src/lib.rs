@@ -300,6 +300,129 @@ fn default_custom_colors() -> Vec<String> {
         "#6E7178".to_string(),
     ]
 }
+/// UI keys for the extra subtitle style choices, stored in `subtitle_style`.
+pub(crate) fn subtitle_text_color_hex(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "yellow" => "#FFFFEB3B",
+        "green" => "#FF69F0AE",
+        "cyan" => "#FF40C4FF",
+        _ => "#FFFFFFFF",
+    }
+}
+
+pub(crate) fn subtitle_text_color_key(hex: &str) -> &'static str {
+    match hex.trim().to_ascii_uppercase().as_str() {
+        "#FFFFEB3B" => "yellow",
+        "#FF69F0AE" => "green",
+        "#FF40C4FF" => "cyan",
+        _ => "white",
+    }
+}
+
+pub(crate) fn subtitle_outline_color_hex(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "white" => "#FFFFFFFF",
+        _ => "#FF000000",
+    }
+}
+
+pub(crate) fn subtitle_outline_color_key(hex: &str) -> &'static str {
+    if hex.trim().eq_ignore_ascii_case("#FFFFFFFF") {
+        "white"
+    } else {
+        "black"
+    }
+}
+
+pub(crate) fn subtitle_position_key(bottom_offset: i32) -> &'static str {
+    if bottom_offset >= 57 {
+        "high"
+    } else if bottom_offset >= 37 {
+        "mid"
+    } else {
+        "low"
+    }
+}
+
+pub(crate) fn subtitle_position_offset(key: &str) -> i32 {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "high" => 72,
+        "mid" => 48,
+        _ => 24,
+    }
+}
+
+pub(crate) fn subtitle_font_key(font_name: Option<&str>) -> &'static str {
+    match font_name.map(str::trim).unwrap_or("") {
+        "Segoe UI" => "segoe",
+        "Arial" => "arial",
+        "Verdana" => "verdana",
+        _ => "default",
+    }
+}
+
+pub(crate) fn subtitle_font_name(key: &str) -> Option<String> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "segoe" => Some("Segoe UI".to_string()),
+        "arial" => Some("Arial".to_string()),
+        "verdana" => Some("Verdana".to_string()),
+        _ => None,
+    }
+}
+
+/// Official Nuvio themes: Gold (default), Jade and ArcticBlue.
+pub(crate) fn normalize_ui_theme(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "jade" => "jade",
+        "arcticblue" | "arctic-blue" | "arctic_blue" => "arcticblue",
+        _ => "gold",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThemePalette {
+    pub bg: (u8, u8, u8),
+    pub sidebar: (u8, u8, u8),
+    pub surface: (u8, u8, u8),
+    pub surface_alt: (u8, u8, u8),
+    pub accent: (u8, u8, u8),
+}
+
+/// Fills the UI theme colours. `amoled` replaces the background shades with
+/// pure black (and near-black surfaces) while keeping the theme accent.
+pub(crate) fn theme_palette(theme: &str, amoled: bool) -> ThemePalette {
+    let mut palette = match normalize_ui_theme(theme) {
+        "jade" => ThemePalette {
+            bg: (8, 16, 13),
+            sidebar: (11, 20, 17),
+            surface: (15, 26, 22),
+            surface_alt: (20, 34, 29),
+            accent: (79, 214, 164),
+        },
+        "arcticblue" => ThemePalette {
+            bg: (9, 15, 24),
+            sidebar: (12, 19, 30),
+            surface: (16, 25, 38),
+            surface_alt: (21, 33, 49),
+            accent: (90, 200, 250),
+        },
+        _ => ThemePalette {
+            bg: (13, 13, 13),
+            sidebar: (17, 17, 18),
+            surface: (22, 22, 25),
+            surface_alt: (27, 27, 31),
+            accent: (240, 199, 94),
+        },
+    };
+    if amoled {
+        palette.bg = (0, 0, 0);
+        palette.sidebar = (0, 0, 0);
+        palette.surface = (10, 10, 10);
+        palette.surface_alt = (18, 18, 18);
+    }
+    palette
+}
+
 fn default_subtitle_style() -> SubtitleStylePayload {
     SubtitleStylePayload {
         font_size_sp: 20.0,
@@ -5818,6 +5941,12 @@ fn launch_mpv_external(
     let mpv_bin = resolve_mpv_binary(&settings.mpv_path);
     let mut cmd = Command::new(&mpv_bin);
     cmd.arg("--force-window=yes");
+    if let Some(ref vo) = options.vo {
+        cmd.arg(format!("--vo={vo}"));
+    }
+    if let Some(ref hwdec) = options.hwdec {
+        cmd.arg(format!("--hwdec={hwdec}"));
+    }
     for (name, value) in &options.options {
         cmd.arg(format!("--{name}={value}"));
     }
@@ -9476,6 +9605,72 @@ mod subtitle_source_tests {
     }
 }
 
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::{
+        normalize_ui_theme, subtitle_font_key, subtitle_font_name, subtitle_outline_color_hex,
+        subtitle_outline_color_key, subtitle_position_key, subtitle_position_offset,
+        subtitle_text_color_hex, subtitle_text_color_key, theme_palette,
+    };
+
+    #[test]
+    fn subtitle_colour_choices_round_trip() {
+        for key in ["white", "yellow", "green", "cyan"] {
+            assert_eq!(subtitle_text_color_key(subtitle_text_color_hex(key)), key);
+        }
+        assert_eq!(subtitle_text_color_key("#FF123456"), "white");
+        for key in ["black", "white"] {
+            assert_eq!(
+                subtitle_outline_color_key(subtitle_outline_color_hex(key)),
+                key
+            );
+        }
+        assert_eq!(subtitle_text_color_hex("unknown"), "#FFFFFFFF");
+        assert_eq!(subtitle_outline_color_hex("unknown"), "#FF000000");
+    }
+
+    #[test]
+    fn subtitle_position_and_font_choices_map_to_offsets() {
+        assert_eq!(subtitle_position_offset("low"), 24);
+        assert_eq!(subtitle_position_offset("mid"), 48);
+        assert_eq!(subtitle_position_offset("high"), 72);
+        assert_eq!(subtitle_position_key(24), "low");
+        assert_eq!(subtitle_position_key(48), "mid");
+        assert_eq!(subtitle_position_key(72), "high");
+        assert_eq!(subtitle_position_key(0), "low");
+        assert_eq!(subtitle_position_key(120), "high");
+
+        for key in ["default", "segoe", "arial", "verdana"] {
+            assert_eq!(subtitle_font_key(subtitle_font_name(key).as_deref()), key);
+        }
+        assert_eq!(subtitle_font_name("segoe").as_deref(), Some("Segoe UI"));
+        assert_eq!(subtitle_font_name("default"), None);
+        assert_eq!(subtitle_font_key(Some("Comic Sans MS")), "default");
+    }
+
+    #[test]
+    fn theme_palettes_keep_gold_default_and_amoled_black() {
+        assert_eq!(normalize_ui_theme(""), "gold");
+        assert_eq!(normalize_ui_theme("white"), "gold");
+        assert_eq!(normalize_ui_theme("Jade"), "jade");
+        assert_eq!(normalize_ui_theme("arctic-blue"), "arcticblue");
+        let gold = theme_palette("gold", false);
+        let default = theme_palette("unknown", false);
+        assert_eq!(gold, default);
+        assert_eq!(gold.accent, (240, 199, 94));
+        let jade = theme_palette("jade", false);
+        let arctic = theme_palette("arcticblue", false);
+        assert_ne!(jade.accent, gold.accent);
+        assert_ne!(arctic.accent, jade.accent);
+        assert_ne!(arctic.bg, gold.bg);
+        let amoled = theme_palette("jade", true);
+        assert_eq!(amoled.bg, (0, 0, 0));
+        assert_eq!(amoled.sidebar, (0, 0, 0));
+        assert_eq!(amoled.accent, jade.accent);
+        assert_ne!(amoled.surface, jade.surface);
+    }
+}
 
 #[cfg(test)]
 mod playback_language_tests {

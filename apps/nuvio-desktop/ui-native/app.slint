@@ -3,6 +3,7 @@ import "../ui/assets/jetbrains_sans_regular.ttf";
 import "../ui/assets/jetbrains_sans_semibold.ttf";
 import "../ui/assets/jetbrains_sans_bold.ttf";
 import { Theme } from "theme.slint";
+export { Theme }
 
 // Nuvio native UI (Slint). No WebView2 / Chromium.
 // All text is provided by the Rust controller (Danish and English).
@@ -365,6 +366,44 @@ export global L {
     in property <string> sub-bold-label: "";
     in property <string> sub-outline-label: "";
     in property <string> sub-shadow-label: "";
+    in property <string> sub-bg-label: "";
+    in property <string> sub-color-label: "";
+    in property <string> sub-outline-color-label: "";
+    in property <string> sub-pos-label: "";
+    in property <string> sub-font-label: "";
+    in property <string> sub-pos-low: "";
+    in property <string> sub-pos-mid: "";
+    in property <string> sub-pos-high: "";
+    in property <string> sub-color-white: "";
+    in property <string> sub-color-yellow: "";
+    in property <string> sub-color-green: "";
+    in property <string> sub-color-cyan: "";
+    in property <string> sub-color-black: "";
+    in property <string> sub-font-default: "";
+    in property <string> sub-font-segoe: "";
+    in property <string> sub-font-arial: "";
+    in property <string> sub-font-verdana: "";
+    in property <string> settings-video: "";
+    in property <string> video-hwdec-label: "";
+    in property <string> video-hwdec-auto: "";
+    in property <string> video-hwdec-safe: "";
+    in property <string> video-hwdec-off: "";
+    in property <string> video-output-label: "";
+    in property <string> video-output-gpu-next: "";
+    in property <string> video-output-gpu: "";
+    in property <string> video-downmix-label: "";
+    in property <string> video-downmix-note: "";
+    in property <string> video-hdr-label: "";
+    in property <string> video-hdr-note: "";
+    in property <string> hold-speed-label: "";
+    in property <string> hold-speed-note: "";
+    in property <string> settings-appearance: "";
+    in property <string> settings-theme-note: "";
+    in property <string> theme-gold: "";
+    in property <string> theme-jade: "";
+    in property <string> theme-arcticblue: "";
+    in property <string> amoled-label: "";
+    in property <string> amoled-note: "";
     in property <string> settings-account: "";
     in property <string> account-connected: "";
     in property <string> account-not-connected: "";
@@ -2304,6 +2343,10 @@ component UpdateBar inherits Rectangle {
 
 component SearchView inherits Rectangle {
     in-out property <string> query;
+    in-out property <int> focus-tick: 0;
+    // Ctrl+F: the controller bumps focus-tick on the next tick, after this
+    // view exists, so the field really gets focus.
+    changed focus-tick => { search-edit.focus(); }
     in property <[Section]> sections;
     in property <string> status-text;
     in property <[HistoryCardRow]> history;
@@ -2329,7 +2372,7 @@ component SearchView inherits Rectangle {
         }
         HorizontalLayout {
             spacing: 10px;
-            LineEdit {
+            search-edit := LineEdit {
                 text <=> root.query;
                 placeholder-text: L.search-placeholder;
                 horizontal-stretch: 1;
@@ -3160,6 +3203,18 @@ component SettingsView inherits Rectangle {
     in property <bool> subtitle-bold;
     in property <bool> subtitle-outline: true;
     in property <bool> subtitle-shadow: true;
+    in property <bool> subtitle-bg;
+    in property <string> subtitle-color: "white";
+    in property <string> subtitle-outline-color: "black";
+    in property <string> subtitle-pos: "low";
+    in property <string> subtitle-font: "default";
+    in property <string> video-hwdec: "auto";
+    in property <string> video-output: "auto";
+    in property <bool> video-downmix;
+    in property <bool> video-hdr;
+    in property <bool> hold-to-speed: true;
+    in property <string> ui-theme: "gold";
+    in property <bool> amoled-black;
     in-out property <string> server-url;
     in-out property <string> floppy-url;
     in-out property <string> floppy-token;
@@ -3217,6 +3272,18 @@ component SettingsView inherits Rectangle {
     callback remember-audio-delay-toggle();
     callback external-player-toggle();
     callback night-mode-picked(string);
+    callback subtitle-bg-toggle();
+    callback subtitle-color-picked(string);
+    callback subtitle-outline-color-picked(string);
+    callback subtitle-pos-picked(string);
+    callback subtitle-font-picked(string);
+    callback video-hwdec-picked(string);
+    callback video-output-picked(string);
+    callback video-downmix-toggle();
+    callback video-hdr-toggle();
+    callback hold-to-speed-toggle();
+    callback ui-theme-picked(string);
+    callback amoled-black-toggle();
     callback save-server(string);
     callback reset-server();
     callback save-services(string, string);
@@ -3246,6 +3313,87 @@ component SettingsView inherits Rectangle {
             VerticalLayout {
                 alignment: start;
                 spacing: 18px;
+                // Appearance: theme and AMOLED black
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text {
+                            text: L.settings-appearance;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.settings-theme-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: left;
+                            width: 100%;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.theme-gold;
+                                active: root.ui-theme == "gold";
+                                min-w: 110px;
+                                clicked => { root.ui-theme-picked("gold"); }
+                            }
+                            ChoiceChip {
+                                text: L.theme-jade;
+                                active: root.ui-theme == "jade";
+                                min-w: 110px;
+                                clicked => { root.ui-theme-picked("jade"); }
+                            }
+                            ChoiceChip {
+                                text: L.theme-arcticblue;
+                                active: root.ui-theme == "arcticblue";
+                                min-w: 110px;
+                                clicked => { root.ui-theme-picked("arcticblue"); }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.amoled-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                    }
+                                    Text {
+                                        text: L.amoled-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.amoled-black;
+                                    toggled => { root.amoled-black-toggle(); }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Language
                 Rectangle {
                     background: Theme.surface;
@@ -4019,6 +4167,147 @@ component SettingsView inherits Rectangle {
                                 }
                             }
                         }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: L.sub-bg-label;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: left;
+                                }
+                                Switch {
+                                    checked: root.subtitle-bg;
+                                    toggled => { root.subtitle-bg-toggle(); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: L.sub-color-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.sub-color-white;
+                                active: root.subtitle-color == "white";
+                                min-w: 84px;
+                                clicked => { root.subtitle-color-picked("white"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-color-yellow;
+                                active: root.subtitle-color == "yellow";
+                                min-w: 84px;
+                                clicked => { root.subtitle-color-picked("yellow"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-color-green;
+                                active: root.subtitle-color == "green";
+                                min-w: 84px;
+                                clicked => { root.subtitle-color-picked("green"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-color-cyan;
+                                active: root.subtitle-color == "cyan";
+                                min-w: 84px;
+                                clicked => { root.subtitle-color-picked("cyan"); }
+                            }
+                        }
+                        Text {
+                            text: L.sub-outline-color-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.sub-color-black;
+                                active: root.subtitle-outline-color == "black";
+                                min-w: 84px;
+                                clicked => { root.subtitle-outline-color-picked("black"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-color-white;
+                                active: root.subtitle-outline-color == "white";
+                                min-w: 84px;
+                                clicked => { root.subtitle-outline-color-picked("white"); }
+                            }
+                        }
+                        Text {
+                            text: L.sub-pos-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.sub-pos-low;
+                                active: root.subtitle-pos == "low";
+                                min-w: 84px;
+                                clicked => { root.subtitle-pos-picked("low"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-pos-mid;
+                                active: root.subtitle-pos == "mid";
+                                min-w: 84px;
+                                clicked => { root.subtitle-pos-picked("mid"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-pos-high;
+                                active: root.subtitle-pos == "high";
+                                min-w: 84px;
+                                clicked => { root.subtitle-pos-picked("high"); }
+                            }
+                        }
+                        Text {
+                            text: L.sub-font-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.sub-font-default;
+                                active: root.subtitle-font == "default";
+                                min-w: 96px;
+                                clicked => { root.subtitle-font-picked("default"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-font-segoe;
+                                active: root.subtitle-font == "segoe";
+                                min-w: 96px;
+                                clicked => { root.subtitle-font-picked("segoe"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-font-arial;
+                                active: root.subtitle-font == "arial";
+                                min-w: 96px;
+                                clicked => { root.subtitle-font-picked("arial"); }
+                            }
+                            ChoiceChip {
+                                text: L.sub-font-verdana;
+                                active: root.subtitle-font == "verdana";
+                                min-w: 96px;
+                                clicked => { root.subtitle-font-picked("verdana"); }
+                            }
+                        }
                     }
                 }
                 // Kalender sources
@@ -4359,6 +4648,179 @@ component SettingsView inherits Rectangle {
                             wrap: word-wrap;
                             horizontal-alignment: left;
                             width: 100%;
+                        }
+                    }
+                }
+                // Video options
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text {
+                            text: L.settings-video;
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        Text {
+                            text: L.video-hwdec-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.video-hwdec-auto;
+                                active: root.video-hwdec == "auto";
+                                min-w: 104px;
+                                clicked => { root.video-hwdec-picked("auto"); }
+                            }
+                            ChoiceChip {
+                                text: L.video-hwdec-safe;
+                                active: root.video-hwdec == "safe";
+                                min-w: 104px;
+                                clicked => { root.video-hwdec-picked("safe"); }
+                            }
+                            ChoiceChip {
+                                text: L.video-hwdec-off;
+                                active: root.video-hwdec == "off";
+                                min-w: 104px;
+                                clicked => { root.video-hwdec-picked("off"); }
+                            }
+                        }
+                        Text {
+                            text: L.video-output-label;
+                            color: Theme.text;
+                            font-size: 13px;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            ChoiceChip {
+                                text: L.gpu-auto;
+                                active: root.video-output == "auto";
+                                min-w: 104px;
+                                clicked => { root.video-output-picked("auto"); }
+                            }
+                            ChoiceChip {
+                                text: L.video-output-gpu-next;
+                                active: root.video-output == "gpu-next";
+                                min-w: 104px;
+                                clicked => { root.video-output-picked("gpu-next"); }
+                            }
+                            ChoiceChip {
+                                text: L.video-output-gpu;
+                                active: root.video-output == "gpu";
+                                min-w: 104px;
+                                clicked => { root.video-output-picked("gpu"); }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.video-downmix-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                    }
+                                    Text {
+                                        text: L.video-downmix-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.video-downmix;
+                                    toggled => { root.video-downmix-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.video-hdr-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                    }
+                                    Text {
+                                        text: L.video-hdr-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.video-hdr;
+                                    toggled => { root.video-hdr-toggle(); }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.07);
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: L.hold-speed-label;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                    }
+                                    Text {
+                                        text: L.hold-speed-note;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: left;
+                                    }
+                                }
+                                Switch {
+                                    checked: root.hold-to-speed;
+                                    toggled => { root.hold-to-speed-toggle(); }
+                                }
+                            }
                         }
                     }
                 }
@@ -5314,6 +5776,7 @@ export component AppWindow inherits Window {
     in property <int> gpu-index;
     in property <int> buffer-mb: 192;
     in property <int> readahead-secs: 30;
+    in-out property <int> search-focus-tick: 0;
     in property <bool> tray-enabled;
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching: true;
@@ -5347,6 +5810,18 @@ export component AppWindow inherits Window {
     in property <bool> subtitle-bold;
     in property <bool> subtitle-outline: true;
     in property <bool> subtitle-shadow: true;
+    in property <bool> subtitle-bg;
+    in property <string> subtitle-color: "white";
+    in property <string> subtitle-outline-color: "black";
+    in property <string> subtitle-pos: "low";
+    in property <string> subtitle-font: "default";
+    in property <string> video-hwdec: "auto";
+    in property <string> video-output: "auto";
+    in property <bool> video-downmix;
+    in property <bool> video-hdr;
+    in property <bool> hold-to-speed: true;
+    in property <string> ui-theme: "gold";
+    in property <bool> amoled-black;
     in-out property <string> settings-server-url;
     in-out property <string> settings-tmdb-key;
     in-out property <string> settings-mdblist-key;
@@ -5457,6 +5932,18 @@ export component AppWindow inherits Window {
     callback remember-audio-delay-toggle();
     callback external-player-toggle();
     callback night-mode-picked(string);
+    callback subtitle-bg-toggle();
+    callback subtitle-color-picked(string);
+    callback subtitle-outline-color-picked(string);
+    callback subtitle-pos-picked(string);
+    callback subtitle-font-picked(string);
+    callback video-hwdec-picked(string);
+    callback video-output-picked(string);
+    callback video-downmix-toggle();
+    callback video-hdr-toggle();
+    callback hold-to-speed-toggle();
+    callback ui-theme-picked(string);
+    callback amoled-black-toggle();
     callback floppy-connect(string, string);
     callback floppy-sync();
     callback floppy-disconnect();
@@ -5691,6 +6178,7 @@ export component AppWindow inherits Window {
                 if (root.page == 2) : SearchView {
                     vertical-stretch: 1;
                     query <=> root.search-query;
+                    focus-tick: root.search-focus-tick;
                     sections: root.search-sections;
                     status-text: root.search-status;
                     history: root.search-history;
@@ -5818,6 +6306,18 @@ export component AppWindow inherits Window {
                     subtitle-bold: root.subtitle-bold;
                     subtitle-outline: root.subtitle-outline;
                     subtitle-shadow: root.subtitle-shadow;
+                    subtitle-bg: root.subtitle-bg;
+                    subtitle-color: root.subtitle-color;
+                    subtitle-outline-color: root.subtitle-outline-color;
+                    subtitle-pos: root.subtitle-pos;
+                    subtitle-font: root.subtitle-font;
+                    video-hwdec: root.video-hwdec;
+                    video-output: root.video-output;
+                    video-downmix: root.video-downmix;
+                    video-hdr: root.video-hdr;
+                    hold-to-speed: root.hold-to-speed;
+                    ui-theme: root.ui-theme;
+                    amoled-black: root.amoled-black;
                     save-playback(path) => { root.settings-save-playback(path); }
                     pref-picked(kind, code) => { root.settings-pref-picked(kind, code); }
                     lang-search(query, selected, all) => { root.settings-pref-search(query, selected, all); }
@@ -5836,6 +6336,18 @@ export component AppWindow inherits Window {
                     remember-audio-delay-toggle => { root.remember-audio-delay-toggle(); }
                     external-player-toggle => { root.external-player-toggle(); }
                     night-mode-picked(mode) => { root.night-mode-picked(mode); }
+                    subtitle-bg-toggle => { root.subtitle-bg-toggle(); }
+                    subtitle-color-picked(key) => { root.subtitle-color-picked(key); }
+                    subtitle-outline-color-picked(key) => { root.subtitle-outline-color-picked(key); }
+                    subtitle-pos-picked(key) => { root.subtitle-pos-picked(key); }
+                    subtitle-font-picked(key) => { root.subtitle-font-picked(key); }
+                    video-hwdec-picked(key) => { root.video-hwdec-picked(key); }
+                    video-output-picked(key) => { root.video-output-picked(key); }
+                    video-downmix-toggle => { root.video-downmix-toggle(); }
+                    video-hdr-toggle => { root.video-hdr-toggle(); }
+                    hold-to-speed-toggle => { root.hold-to-speed-toggle(); }
+                    ui-theme-picked(key) => { root.ui-theme-picked(key); }
+                    amoled-black-toggle => { root.amoled-black-toggle(); }
                     server-url <=> root.settings-server-url;
                     tmdb-key <=> root.settings-tmdb-key;
                     mdblist-key <=> root.settings-mdblist-key;

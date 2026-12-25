@@ -9,12 +9,26 @@
 - UI findes på dansk og engelsk. Dansk er standard.
 - GPU til video vælges i Indstillinger → GPU til video (`d3d11-adapter`).
   Buffer og forspring vælges i Indstillinger → Buffer.
+- Udseende: temaerne Gold, Jade og ArcticBlue samt AMOLED-sort vælges i
+  Indstillinger → Udseende. Farverne sættes på Slint-globalen `Theme`
+  (baggrund, sidepanel, flader og accent) og skifter straks i hovedvinduet.
+  Afspillerens kontrolbar beholder faste farver.
+- Tastatur i hovedvinduet: Ctrl+F åbner Søg med markøren i søgefeltet,
+  Ctrl+1…6 skifter side (Hjem, Søg, Bibliotek, Fortsæt, Kalender,
+  Indstillinger), og Alt+Venstre går tilbage.
 - Afspilning: lyd- og undertekstsprog (første og andet valg) i vælgere med
   alle 79 sprog, sprognavne, de mest brugte sprog først og søgefelt,
   automatisk undertekstvalg, fjern
   SDH-markeringer, nattilstand,
   næste afsnit-kort og -knap, ekstern mpv, undertekststil (størrelse, fed,
-  kant, skygge) og Auto Sync til undertekster.
+  kant, skygge, baggrundsboks, tekstfarve, kantfarve, lodret placering og
+  skrifttype) og Auto Sync til undertekster.
+- Videoindstillinger i Indstillinger → Video: hardwaredekoding (automatisk,
+  sikker, fra), videoudgang (automatisk, gpu-next, gpu), mix til stereo
+  (`audio-channels=stereo`), HDR til skærmen (`target-colorspace-hint`) og
+  hold museknappen nede på videoen for at afspille i 2x, mens du holder
+  (`hold_to_speed_enabled`, `hold_to_speed_value`). Valgene gælder næste
+  afspilning og sendes også til ekstern mpv.
 - Afspiller: IntroDB springer intro, recap, outro og eftertekster over
   (knap i kontrolbaren og auto-skip pr. type), kapitler fra videoen i en
   Kapitler-menu, lydforsinkelse i Lyd-menuen (huskes mellem afspilninger),
@@ -41,13 +55,8 @@
 
 ## Næste skridt (idéer)
 
-- Flere tastaturgenveje i hovedvinduet (fokus på søgning, navigation).
-- Flere undertekstvalg i Indstillinger: baggrundsfarve, tekstfarve,
-  kantfarve, lodret placering og skrifttype (mpv-delen findes allerede i
-  `apply_subtitle_style`).
-- Flere temaer (fx de officielle Nuvio-temaer: Gold, Jade, ArcticBlue) og
-  AMOLED-sort, app-ikon, sidepanel/topbar-navigation, hover-forhåndsvisning
-  og plakat-tilpasning.
+- Resten af udseendet: app-ikon, sidepanel/topbar-navigation,
+  hover-forhåndsvisning og plakat-tilpasning.
 - Profiler: flere profiler, avatar, PIN, baggrund og husk sidste profil.
 - Samlinger: egne samlinger/mapper fastgjort på Hjem.
 - Downloads: offline, pause/genoptag og åbn mappe.
@@ -57,11 +66,8 @@
   men der er ingen UI til at slå plugins til/fra eller konfigurere dem.
 - Discord Rich Presence.
 - Trailere i appen (pt. åbnes de i browseren).
-- Flere videoindstillinger: hold-for-hastighed, forældrevejledning,
-  hardware decoding, video output, RTX-skalering/HDR, DV7→HEVC og downmix.
+- Flere videoindstillinger: forældrevejledning, RTX-skalering og DV7→HEVC.
 - Auto-valg/genbrug/fallback af kilder: felterne `reuse_last_stream`,
   `auto_select_stream`, `stream_select_regex`, `fallback_*` og
   `source_start_timeout_secs` findes i `DesktopSettings`, men bruges ikke.
   Stream-timeout og genbrug af sidste binge group hører også her.
-- Ryd op i gamle Tauri-rester (`apps/nuvio-desktop/ui`, `gen`,
-  `capabilities`, `tauri*.json`).

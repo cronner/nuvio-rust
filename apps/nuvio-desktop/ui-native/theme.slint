@@ -1,15 +1,15 @@
 // Shared colours, radii and control sizes for the native UI. Keep new UI on
 // these values instead of adding one-off literals in app.slint.
 export global Theme {
-    out property <color> bg: #0D0D0D;
-    out property <color> sidebar: #111112;
-    out property <color> surface: #161619;
-    out property <color> surface-alt: #1B1B1F;
+    in-out property <color> bg: #0D0D0D;
+    in-out property <color> sidebar: #111112;
+    in-out property <color> surface: #161619;
+    in-out property <color> surface-alt: #1B1B1F;
     out property <color> border: rgba(255, 255, 255, 0.06);
     out property <color> text: #F2F2F6;
     out property <color> text-strong: #F5F5F8;
     out property <color> muted: #969CA3;
-    out property <color> accent: #F0C75E;
+    in-out property <color> accent: #F0C75E;
     out property <color> positive: #6FE3A1;
     out property <color> negative: #FF8A8A;
 

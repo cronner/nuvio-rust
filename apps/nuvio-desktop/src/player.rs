@@ -1278,6 +1278,7 @@ impl EmbeddedPlayer {
             || !style.outline_enabled
             || !transparent_bg
             || !style.text_color.eq_ignore_ascii_case("#FFFFFFFF")
+            || !style.outline_color.eq_ignore_ascii_case("#FF000000")
             || (style.font_size_sp - 20.0).abs() > 0.25
             || style
                 .font_name
@@ -1486,22 +1487,34 @@ fn create_and_init_mpv(
     ensure_c_lc_numeric();
 
     #[cfg(target_os = "linux")]
-    let attempts: &[(&str, &str, &str)] = &[
+    let base: &[(&str, &str, &str)] = &[
         ("gpu", "x11egl", "auto"),
         ("gpu", "x11vk", "nvdec-copy"),
         ("gpu", "x11", "auto"),
     ];
     #[cfg(target_os = "windows")]
-    let attempts: &[(&str, &str, &str)] = &[
+    let base: &[(&str, &str, &str)] = &[
         ("gpu-next,gpu", "auto", "auto"),
         ("gpu", "d3d11", "d3d11va"),
         ("gpu", "win", "auto"),
     ];
     #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
-    let attempts: &[(&str, &str, &str)] = &[("gpu", "auto", "auto")];
+    let base: &[(&str, &str, &str)] = &[("gpu", "auto", "auto")];
+
+    // Settings choices override the default chain: an explicit video output is
+    // tried first, then the normal fallbacks. `hwdec` replaces the hardware
+    // decoder of every attempt ("no" = off, "auto-safe" = safe mode).
+    let mut attempts: Vec<(&str, &str, &str)> = Vec::new();
+    let hwdec_override = options.hwdec.as_deref();
+    if let Some(vo) = options.vo.as_deref() {
+        attempts.push((vo, "auto", hwdec_override.unwrap_or("auto")));
+    }
+    for &(vo, gpu_ctx, hwdec) in base {
+        attempts.push((vo, gpu_ctx, hwdec_override.unwrap_or(hwdec)));
+    }
 
     let mut last_err = 0;
-    for (vo, gpu_ctx, hwdec) in attempts {
+    for &(vo, gpu_ctx, hwdec) in &attempts {
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
             return Err("mpv_create returned null".into());
@@ -2352,7 +2365,7 @@ mod player_tests {
             let handle = create();
             assert!(!handle.is_null());
             // Stoerste buffer og forspring fra Indstillinger (4K-remux).
-            let expected: [(&str, &str); 6] = [
+            let expected: [(&str, &str); 11] = [
                 ("demuxer-max-bytes", "768MiB"),
                 ("demuxer-max-back-bytes", "128MiB"),
                 ("demuxer-readahead-secs", "60"),
@@ -2362,6 +2375,12 @@ mod player_tests {
                     "stream-lavf-o",
                     "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
                 ),
+                // New video settings from Indstillinger → Video.
+                ("target-colorspace-hint", "yes"),
+                ("audio-normalize-downmix", "yes"),
+                ("audio-channels", "stereo"),
+                ("hwdec", "no"),
+                ("hwdec", "auto-safe"),
             ];
             for (key, value) in expected {
                 let ck = std::ffi::CString::new(key).unwrap();

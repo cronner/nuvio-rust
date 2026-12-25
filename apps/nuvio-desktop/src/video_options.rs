@@ -18,6 +18,24 @@ pub fn snap_readahead_secs(value: u32) -> u32 {
     snap_to_preset(value, &READAHEAD_SECS_PRESETS)
 }
 
+/// Gyldige valg for hardware decoding i Indstillinger.
+pub fn normalize_hwdec(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "safe" => "safe",
+        "off" => "off",
+        _ => "auto",
+    }
+}
+
+/// Gyldige valg for video output i Indstillinger.
+pub fn normalize_video_output(key: &str) -> &'static str {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "gpu-next" => "gpu-next",
+        "gpu" => "gpu",
+        _ => "auto",
+    }
+}
+
 fn snap_to_preset(value: u32, presets: &[u32]) -> u32 {
     presets
         .iter()
@@ -44,6 +62,14 @@ pub struct PlaybackOptions {
     /// (lokale filer) og `cache-secs` (netværk, hvor cache-secs ellers
     /// overstyrer readahead-secs). Snappes til `READAHEAD_SECS_PRESETS`.
     pub readahead_secs: u32,
+    /// Hardware decoding: "auto" (standardkæden), "safe" eller "off".
+    pub hwdec: String,
+    /// Video output: "auto", "gpu-next" eller "gpu".
+    pub video_output: String,
+    /// Mix alle lydspor ned til stereo (mpv `audio-channels=stereo`).
+    pub downmix: bool,
+    /// Send HDR-metadata videre til skærmen (mpv `target-colorspace-hint`).
+    pub hdr_passthrough: bool,
 }
 
 impl Default for PlaybackOptions {
@@ -59,6 +85,10 @@ impl Default for PlaybackOptions {
             gpu_adapter: String::new(),
             cache_mb: DEFAULT_CACHE_MB,
             readahead_secs: DEFAULT_READAHEAD_SECS,
+            hwdec: "auto".into(),
+            video_output: "auto".into(),
+            downmix: false,
+            hdr_passthrough: false,
         }
     }
 }
@@ -79,6 +109,10 @@ pub struct VideoOptions {
     pub gpu_adapter: Option<String>,
     pub cache_mb: u32,
     pub readahead_secs: u32,
+    /// Eksplicit video output fra Indstillinger (None = standardkæden).
+    pub vo: Option<String>,
+    /// Eksplicit hardware decoding ("no" eller "auto-safe"), None = standard.
+    pub hwdec: Option<String>,
 }
 
 fn normalize_lang_token(raw: &str) -> String {
@@ -254,6 +288,25 @@ impl PlaybackOptions {
         };
         let cache_mb = snap_cache_mb(self.cache_mb);
         let readahead_secs = snap_readahead_secs(self.readahead_secs);
+        if self.downmix {
+            options.extend([
+                ("audio-channels", "stereo"),
+                ("audio-normalize-downmix", "yes"),
+            ]);
+        }
+        if self.hdr_passthrough {
+            options.push(("target-colorspace-hint", "yes"));
+        }
+        let vo = match normalize_video_output(&self.video_output) {
+            "gpu-next" => Some("gpu-next".to_string()),
+            "gpu" => Some("gpu".to_string()),
+            _ => None,
+        };
+        let hwdec = match normalize_hwdec(&self.hwdec) {
+            "off" => Some("no".to_string()),
+            "safe" => Some("auto-safe".to_string()),
+            _ => None,
+        };
         Ok(VideoOptions {
             options,
             config,
@@ -263,6 +316,8 @@ impl PlaybackOptions {
             gpu_adapter,
             cache_mb,
             readahead_secs,
+            vo,
+            hwdec,
         })
     }
 }
@@ -271,7 +326,7 @@ impl PlaybackOptions {
 mod tests {
     use super::{
         DEFAULT_CACHE_MB, DEFAULT_READAHEAD_SECS, PlaybackOptions, expand_mpv_lang_list,
-        snap_cache_mb, snap_readahead_secs,
+        normalize_hwdec, normalize_video_output, snap_cache_mb, snap_readahead_secs,
     };
     use std::path::Path;
 
@@ -391,6 +446,64 @@ mod tests {
         let legacy: PlaybackOptions = serde_json::from_str(r#"{"upscale":"off"}"#).unwrap();
         assert_eq!(legacy.cache_mb, DEFAULT_CACHE_MB);
         assert_eq!(legacy.readahead_secs, DEFAULT_READAHEAD_SECS);
+    }
+
+    #[test]
+    fn video_hwdec_and_output_choices_snap_to_supported_values() {
+        assert_eq!(normalize_hwdec(""), "auto");
+        assert_eq!(normalize_hwdec("safe"), "safe");
+        assert_eq!(normalize_hwdec("OFF"), "off");
+        assert_eq!(normalize_hwdec("weird"), "auto");
+        assert_eq!(normalize_video_output(""), "auto");
+        assert_eq!(normalize_video_output("gpu-next"), "gpu-next");
+        assert_eq!(normalize_video_output("GPU"), "gpu");
+        assert_eq!(normalize_video_output("weird"), "auto");
+    }
+
+    #[test]
+    fn prepare_applies_hwdec_output_downmix_and_hdr() {
+        let auto = PlaybackOptions::default()
+            .prepare(false, Path::new("."))
+            .expect("prepare");
+        assert!(auto.vo.is_none());
+        assert!(auto.hwdec.is_none());
+        assert!(
+            auto.options
+                .iter()
+                .all(|(k, _)| *k != "audio-channels" && *k != "target-colorspace-hint")
+        );
+
+        let tuned = PlaybackOptions {
+            hwdec: "off".into(),
+            video_output: "gpu-next".into(),
+            downmix: true,
+            hdr_passthrough: true,
+            ..Default::default()
+        }
+        .prepare(false, Path::new("."))
+        .expect("prepare");
+        assert_eq!(tuned.vo.as_deref(), Some("gpu-next"));
+        assert_eq!(tuned.hwdec.as_deref(), Some("no"));
+        assert!(tuned.options.contains(&("audio-channels", "stereo")));
+        assert!(tuned.options.contains(&("audio-normalize-downmix", "yes")));
+        assert!(tuned.options.contains(&("target-colorspace-hint", "yes")));
+
+        let safe = PlaybackOptions {
+            hwdec: "safe".into(),
+            video_output: "gpu".into(),
+            ..Default::default()
+        }
+        .prepare(false, Path::new("."))
+        .expect("prepare");
+        assert_eq!(safe.vo.as_deref(), Some("gpu"));
+        assert_eq!(safe.hwdec.as_deref(), Some("auto-safe"));
+
+        // Gamle indstillinger uden de nye felter faar standardvaerdierne.
+        let legacy: PlaybackOptions = serde_json::from_str(r#"{"upscale":"off"}"#).unwrap();
+        assert_eq!(legacy.hwdec, "auto");
+        assert_eq!(legacy.video_output, "auto");
+        assert!(!legacy.downmix);
+        assert!(!legacy.hdr_passthrough);
     }
 
     #[test]
