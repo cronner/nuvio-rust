@@ -26,7 +26,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.0; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.1; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -60,7 +60,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 183 unit tests at 2026.12.0
+cargo test --release --workspace --lib     # 183 unit tests at 2026.12.1
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-integrations floppy   # Floppy client

@@ -4731,7 +4731,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-core"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "nuvio-integrations",
  "nuvio-p2p",
@@ -4746,7 +4746,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-desktop"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "flate2",
  "image",
@@ -4768,7 +4768,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-integrations"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "async-trait",
  "nuvio-storage",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-p2p"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "libloading 0.9.1",
  "librqbit",
@@ -4794,7 +4794,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-plugins"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "base64 0.23.1",
  "hex 0.4.3",
@@ -4812,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-storage"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4837,7 +4837,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-supabase"
-version = "2026.12.0"
+version = "2026.12.1"
 dependencies = [
  "futures-util",
  "nuvio-storage",

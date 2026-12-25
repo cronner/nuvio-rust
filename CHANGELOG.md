@@ -3,9 +3,9 @@
 Alle vigtige ændringer i Nuvio-rust står her.
 Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
-## [2026.12.0] - 2026-12-22
+## [2026.12.1] - 2026-12-25
 
-Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
+Opdateringer og forbedringer siden 2026.12.0.
 
 ### Tilføjet
 
@@ -200,9 +200,6 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
 - Et afsnit tæller som færdigt ved 90 % (før 95 %), som i officiel Nuvio.
   Det nyeste afsnit af en serie bestemmer: er det færdigt, kommer ældre
   delvist sete afsnit ikke tilbage i Fortsæt.
-- Versionsnumre bruger formatet `YYYY.M.PATCH`: første release i en måned
-  ender på `.0`, og hver senere release i samme måned øger det sidste tal.
-  Første dato-version er `2026.12.0`. Den forrige release var `0.1.13`.
 - **Konto**: Konto-kortet under Indstillinger viser et grønt "Forbundet"-mærke
   og serveradressen, når man er logget ind på en Nuvio-konto. Som gæst viser
   kortet "Ikke forbundet" og knappen "Log ind".
@@ -229,11 +226,20 @@ Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
   længe musen er over kontrolbaren, eller en menu er åben.
 - **Login**: den ubrugte enheds-login (device flow) og ubrugte
   oversættelser er fjernet.
-
 - **Kalender**: månedskalenderen strækkes ikke længere ud over hele højden i
   maksimerede vinduer. Ugerne beholder deres højde, og kortet tilpasser sig
   indholdet, mens dagslisten fortsat fylder panelet. Tomme dage og tomme
   lister står øverst i panelet.
+
+## [2026.12.0] - 2026-12-22
+
+Versionsnummeret følger nu datoen som Sharkord-klienten og Home Assistant.
+
+### Ændret
+
+- Versionsnumre bruger formatet `YYYY.M.PATCH`: første release i en måned
+  ender på `.0`, og hver senere release i samme måned øger det sidste tal.
+  Første dato-version er `2026.12.0`. Den forrige release var `0.1.13`.
 
 ## [0.1.13] - 2026-12-22
 
