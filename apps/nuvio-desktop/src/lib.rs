@@ -7,6 +7,7 @@ mod metrics;
 mod services;
 mod connected;
 mod floppy;
+mod tracking;
 mod player;
 mod video_options;
 mod player_assets;
@@ -19,6 +20,7 @@ mod updater;
 use nuvio_core::integrations::addons::{
     AddonClient, AddonManifest, AddonStream, AddonSubtitle, MetaPreview,
 };
+use nuvio_core::integrations::live_tv::{LiveChannel, LiveGuide};
 use nuvio_core::plugins::{
     CancelToken, PluginCallArgs, prefetch_tmdb_for_plugins,
     resolve_imdb_to_tmdb,
@@ -450,6 +452,10 @@ struct DesktopSettings {
     #[serde(default)]
     floppy: floppy::FloppySettings,
     #[serde(default)]
+    trakt: tracking::TraktSettings,
+    #[serde(default)]
+    simkl: tracking::SimklSettings,
+    #[serde(default)]
     connected: connected::Preferences,
     #[serde(default)]
     seekr: connected::Preview,
@@ -588,6 +594,11 @@ struct DesktopSettings {
     remember_audio_delay: bool,
     #[serde(default)]
     audio_delay_ms: i64,
+    /// Audio output picked in the player's Audio menu: empty follows the
+    /// Windows default device (`auto`), otherwise an mpv device name such as
+    /// `wasapi/{guid}`.
+    #[serde(default)]
+    audio_output: String,
     /// Kalender: include series the user is watching (Continue cards and
     /// in-progress playback).
     #[serde(default = "default_true_val")]
@@ -629,6 +640,8 @@ impl Default for DesktopSettings {
             mobile_backup: None,
             services: services::Services::default(),
             floppy: floppy::FloppySettings::default(),
+            trakt: tracking::TraktSettings::default(),
+            simkl: tracking::SimklSettings::default(),
             connected: Default::default(),
             seekr: Default::default(),
             playback: video_options::PlaybackOptions::default(),
@@ -687,6 +700,7 @@ impl Default for DesktopSettings {
             still_watching_threshold: 3,
             remember_audio_delay: true,
             audio_delay_ms: 0,
+            audio_output: String::new(),
             calendar_include_watching: true,
             calendar_include_library: false,
             tray_enabled: false,
@@ -790,7 +804,7 @@ struct ContinueWatchingCard {
     /// "done": recently finished/caught-up series (no next episode yet).
     #[serde(default = "default_cw_kind")]
     kind: String,
-    /// Air date of a Next Up episode (Unix ms), used for the "Udsendes ..."
+    /// Air date of a Next Up episode (Unix ms), used for the "Sendes ..."
     /// / "Airs ..." badge while the episode is still upcoming.
     #[serde(default)]
     released_ms: Option<i64>,
@@ -2941,6 +2955,279 @@ pub async fn start_calendar(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Live TV: saved catalog (M3U, Xtream, Stalker Portal) and XMLTV guide
+// ---------------------------------------------------------------------------
+
+/// Live TV source, channel catalog and guide for the active profile (storage
+/// namespace `live_tv`, key `catalog/<owner>`). Credentials and
+/// credential-bearing URLs stay in this local store and are never logged.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LiveCatalog {
+    /// `m3u`, `xtream` or `stalker`; empty when no source is saved.
+    #[serde(default)]
+    source_type: String,
+    #[serde(default)]
+    m3u_url: String,
+    #[serde(default)]
+    m3u_guide: String,
+    #[serde(default)]
+    m3u_local_name: String,
+    #[serde(default)]
+    m3u_local_text: String,
+    #[serde(default)]
+    xtream_url: String,
+    #[serde(default)]
+    xtream_user: String,
+    #[serde(default)]
+    xtream_pass: String,
+    #[serde(default)]
+    xtream_guide: String,
+    #[serde(default)]
+    stalker_url: String,
+    #[serde(default)]
+    stalker_mac: String,
+    #[serde(default)]
+    stalker_user: String,
+    #[serde(default)]
+    stalker_pass: String,
+    #[serde(default)]
+    stalker_token: String,
+    #[serde(default)]
+    channels: Vec<LiveChannel>,
+    #[serde(default)]
+    favorites: Vec<String>,
+    #[serde(default)]
+    recent: Vec<String>,
+    #[serde(default)]
+    guide_url: String,
+    #[serde(default)]
+    guide: LiveGuide,
+}
+
+fn live_catalog_key(kv: &KvStore) -> String {
+    format!("catalog/{}", profile_settings_key(kv))
+}
+
+fn load_live_catalog(kv: &KvStore) -> LiveCatalog {
+    kv.namespace("live_tv")
+        .get_string(&live_catalog_key(kv))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_live_catalog(kv: &KvStore, catalog: &LiveCatalog) -> Result<(), String> {
+    let json = serde_json::to_string(catalog).map_err(|e| e.to_string())?;
+    kv.namespace("live_tv")
+        .put_string(&live_catalog_key(kv), Some(&json))
+        .map_err(|e| e.to_string())
+}
+
+/// What the Live TV source form asks the backend to load.
+#[derive(Debug, Clone)]
+enum LiveSourceRequest {
+    M3u { url: String, guide: String },
+    M3uLocal { name: String, text: String, guide: String },
+    Xtream { url: String, user: String, pass: String, guide: String },
+    Stalker { url: String, mac: String, user: String, pass: String },
+}
+
+/// Result of loading or refreshing a source: the saved catalog plus whether
+/// the XMLTV guide fetch failed (channels are still usable without a guide).
+struct LiveLoadResult {
+    catalog: LiveCatalog,
+    guide_error: bool,
+}
+
+async fn fetch_live_guide(guide_url: &str) -> Result<LiveGuide, String> {
+    let (body, _) = nuvio_core::integrations::live_tv::fetch_live_document(
+        guide_url,
+        &HashMap::new(),
+    )
+    .await?;
+    nuvio_core::integrations::live_tv::parse_xmltv(&body, now_unix_ms())
+}
+
+/// Fetches and parses a Live TV source off the UI thread. The new catalog is
+/// saved only after it yields playable channels and (when a guide URL is
+/// known) the guide fetch was tried; a failed load leaves the saved catalog
+/// untouched and the caller keeps showing the old channel list.
+/// Favorites and recents for channels that still exist are kept. If the guide
+/// fetch fails, an existing guide for the same guide URL stays in place.
+async fn load_live_source(
+    kv: &KvStore,
+    request: LiveSourceRequest,
+) -> Result<LiveLoadResult, String> {
+    use nuvio_core::integrations::live_tv;
+    let previous = load_live_catalog(kv);
+    let mut fresh = LiveCatalog {
+        favorites: previous.favorites.clone(),
+        recent: previous.recent.clone(),
+        ..LiveCatalog::default()
+    };
+    match request {
+        LiveSourceRequest::M3u { url, guide } => {
+            let url = url.trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err("Enter an M3U URL that starts with http:// or https://.".into());
+            }
+            let (body, final_url) = live_tv::fetch_live_document(&url, &HashMap::new()).await?;
+            let parsed = live_tv::parse_playlist(&body, Some(&final_url))?;
+            let guide = guide.trim().to_string();
+            fresh.source_type = "m3u".into();
+            fresh.m3u_url = url;
+            fresh.m3u_guide = guide.clone();
+            fresh.channels = parsed.channels;
+            fresh.guide_url = if guide.is_empty() { parsed.guide } else { guide };
+        }
+        LiveSourceRequest::M3uLocal { name, text, guide } => {
+            let parsed = live_tv::parse_playlist(&text, None)?;
+            let guide = guide.trim().to_string();
+            fresh.source_type = "m3u".into();
+            fresh.m3u_local_name = name.trim().to_string();
+            fresh.m3u_local_text = text;
+            fresh.m3u_guide = guide.clone();
+            fresh.channels = parsed.channels;
+            fresh.guide_url = if guide.is_empty() { parsed.guide } else { guide };
+        }
+        LiveSourceRequest::Xtream { url, user, pass, guide } => {
+            let loaded = live_tv::load_xtream(&url, &user, &pass).await?;
+            let guide = guide.trim().to_string();
+            fresh.source_type = "xtream".into();
+            fresh.xtream_url = url.trim().to_string();
+            fresh.xtream_user = user.trim().to_string();
+            fresh.xtream_pass = pass.trim().to_string();
+            fresh.xtream_guide = guide.clone();
+            fresh.channels = loaded.channels;
+            fresh.guide_url = if guide.is_empty() { loaded.guide_url } else { guide };
+        }
+        LiveSourceRequest::Stalker { url, mac, user, pass } => {
+            let loaded = live_tv::load_stalker(&url, &mac, &user, &pass).await?;
+            fresh.source_type = "stalker".into();
+            fresh.stalker_url = url.trim().to_string();
+            fresh.stalker_mac = mac.trim().to_uppercase();
+            fresh.stalker_user = user.trim().to_string();
+            fresh.stalker_pass = pass.trim().to_string();
+            fresh.stalker_token = loaded.token;
+            fresh.channels = loaded.channels;
+        }
+    }
+    if fresh.channels.is_empty() {
+        return Err("No channels found in the source.".into());
+    }
+    let ids: HashSet<&str> = fresh.channels.iter().map(|c| c.id.as_str()).collect();
+    fresh.favorites.retain(|id| ids.contains(id.as_str()));
+    fresh.recent.retain(|id| ids.contains(id.as_str()));
+    let same_guide = !fresh.guide_url.trim().is_empty()
+        && previous.guide_url.trim() == fresh.guide_url.trim();
+    if same_guide {
+        fresh.guide = previous.guide.clone();
+    }
+    let mut guide_error = false;
+    if !fresh.guide_url.trim().is_empty() {
+        match fetch_live_guide(&fresh.guide_url).await {
+            Ok(guide) => fresh.guide = guide,
+            Err(_) => guide_error = true,
+        }
+    }
+    save_live_catalog(kv, &fresh)?;
+    Ok(LiveLoadResult {
+        catalog: fresh,
+        guide_error,
+    })
+}
+
+/// Refetches the saved source (the Refresh button). Uses the saved source
+/// fields; a failed refresh leaves the saved catalog untouched.
+async fn refresh_live_source(kv: &KvStore) -> Result<LiveLoadResult, String> {
+    let cat = load_live_catalog(kv);
+    let request = match cat.source_type.as_str() {
+        "xtream" => LiveSourceRequest::Xtream {
+            url: cat.xtream_url.clone(),
+            user: cat.xtream_user.clone(),
+            pass: cat.xtream_pass.clone(),
+            guide: cat.xtream_guide.clone(),
+        },
+        "stalker" => LiveSourceRequest::Stalker {
+            url: cat.stalker_url.clone(),
+            mac: cat.stalker_mac.clone(),
+            user: cat.stalker_user.clone(),
+            pass: cat.stalker_pass.clone(),
+        },
+        _ if cat.m3u_url.trim().is_empty() && !cat.m3u_local_text.is_empty() => {
+            LiveSourceRequest::M3uLocal {
+                name: cat.m3u_local_name.clone(),
+                text: cat.m3u_local_text.clone(),
+                guide: cat.m3u_guide.clone(),
+            }
+        }
+        _ => LiveSourceRequest::M3u {
+            url: cat.m3u_url.clone(),
+            guide: cat.m3u_guide.clone(),
+        },
+    };
+    load_live_source(kv, request).await
+}
+
+/// Fetches the XMLTV guide for the saved guide URL and saves it. On failure
+/// the saved guide (if any) stays and the error is returned to the UI.
+async fn load_live_guide(kv: &KvStore) -> Result<LiveCatalog, String> {
+    let guide_url = load_live_catalog(kv).guide_url.trim().to_string();
+    if guide_url.is_empty() {
+        return Err("No TV guide URL is set.".into());
+    }
+    let guide = fetch_live_guide(&guide_url).await?;
+    // Reload after the network wait so favorites/recents or a new source saved
+    // meanwhile are not overwritten by the pre-fetch snapshot.
+    let mut cat = load_live_catalog(kv);
+    if cat.guide_url.trim() != guide_url {
+        // The saved source changed while the guide was loading; its own load
+        // handles the guide.
+        return Ok(cat);
+    }
+    cat.guide = guide;
+    save_live_catalog(kv, &cat)?;
+    Ok(cat)
+}
+
+/// Playable URL and headers for a channel. Stalker channels ask the portal
+/// for a fresh link (`create_link`) and save the renewed token; other
+/// channels return the saved URL and headers unchanged.
+async fn live_play_link(
+    kv: &KvStore,
+    channel_id: &str,
+) -> Result<(String, HashMap<String, String>), String> {
+    let cat = load_live_catalog(kv);
+    let channel = cat
+        .channels
+        .iter()
+        .find(|c| c.id == channel_id)
+        .cloned()
+        .ok_or_else(|| "The channel is no longer in the list.".to_string())?;
+    if cat.source_type != "stalker" || channel.stalker_command.trim().is_empty() {
+        return Ok((channel.url, channel.headers));
+    }
+    let link = nuvio_core::integrations::live_tv::stalker_create_link(
+        &cat.stalker_url,
+        &cat.stalker_mac,
+        &cat.stalker_user,
+        &cat.stalker_pass,
+        &cat.stalker_token,
+        &channel.stalker_command,
+    )
+    .await?;
+    // Reload after the network wait so the token update does not save a stale
+    // snapshot over favorites/recents or a new source saved meanwhile.
+    let mut cat = load_live_catalog(kv);
+    if cat.source_type == "stalker" && link.token != cat.stalker_token {
+        cat.stalker_token = link.token;
+        let _ = save_live_catalog(kv, &cat);
+    }
+    Ok((link.url, link.headers))
+}
+
 /// Pulls `sync_pull_watch_progress` from Supabase and emits the Continue
 /// Watching list. The first snapshot uses local progress and cached metadata
 /// only, so a slow addon `/meta` lookup never holds the whole list back:
@@ -4888,7 +5175,10 @@ fn replace_local_progress_with_cloud(
     pending: &[ProgressPendingOp],
 ) -> bool {
     let floppy_pid = active_profile_idx(kv);
-    let floppy_progress = floppy::mirror_progress_entries(kv, floppy_pid);
+    let mut floppy_progress = floppy::mirror_progress_entries(kv, floppy_pid);
+    // Trakt/Simkl-sourced resume points are not part of the Nuvio cloud list
+    // either; keep them with the Floppy-sourced ones.
+    floppy_progress.extend(tracking::mirror_progress_entries(kv, floppy_pid));
     let old = load_local_progress_inner(kv);
     let mut next: HashMap<String, WatchProgressSyncEntry> = HashMap::new();
     for entry in cloud {
@@ -5267,8 +5557,8 @@ async fn flush_library_pending(
     remaining
 }
 
-/// Re-adds watched keys that came from Floppy and were still present locally
-/// before this cloud sync. Returns `(keys_changed, times_changed)`.
+/// Re-adds watched keys that came from Floppy, Trakt or Simkl and were still
+/// present locally before this cloud sync. Returns `(keys_changed, times_changed)`.
 fn preserve_floppy_watched(
     kv: &KvStore,
     pid: i32,
@@ -5276,7 +5566,15 @@ fn preserve_floppy_watched(
     times: &mut HashMap<String, i64>,
     pending: &[WatchedPendingOp],
 ) -> (bool, bool) {
-    let (mirror_keys, mirror_times) = floppy::mirror_watched_snapshot(kv, pid);
+    let (mut mirror_keys, mut mirror_times) = floppy::mirror_watched_snapshot(kv, pid);
+    let (tracking_keys, tracking_times) = tracking::mirror_watched_snapshot(kv, pid);
+    mirror_keys.extend(tracking_keys);
+    for (key, at) in tracking_times {
+        let slot = mirror_times.entry(key).or_insert(0);
+        if at > *slot {
+            *slot = at;
+        }
+    }
     if mirror_keys.is_empty() {
         return (false, false);
     }
@@ -5540,6 +5838,24 @@ async fn toggle_watched_item(
         }
     }
 
+    // Trakt/Simkl: queue the watched change for every connected provider that
+    // syncs watched history, and push right away.
+    if tracking::enqueue_watch_change(
+        &state.kv,
+        &content_id,
+        &content_type,
+        &title,
+        season,
+        episode,
+        !was_watched,
+        now_ms,
+    ) {
+        let kv = state.kv.clone();
+        tokio::spawn(async move {
+            tracking::flush_pending(kv).await;
+        });
+    }
+
     if let Some(session) = load_session_inner(&state.kv) {
         let pid = active_profile_idx(&state.kv);
         let uid = sync_account_id(&session);
@@ -5733,6 +6049,8 @@ fn player_play_native(
         w: video_w.max(16),
         h: video_h.max(16),
     };
+    let pinned_audio = settings.audio_output.trim().to_string();
+    let pinned_audio = (!pinned_audio.is_empty()).then_some(pinned_audio.as_str());
     let res = state.player.play(
         app_handle(),
         host_hwnd,
@@ -5742,6 +6060,7 @@ fn player_play_native(
         start_secs,
         &options,
         audio_url,
+        pinned_audio,
     );
     match res {
         Ok(_) => {
@@ -5785,6 +6104,21 @@ fn player_set_speed(state: State<'_, AppState>, speed: f64) -> Result<(), String
 
 fn player_set_audio(state: State<'_, AppState>, aid: String) -> Result<(), String> {
     state.player.set_audio_track(&aid)
+}
+
+fn player_set_audio_device(state: State<'_, AppState>, device: String) -> Result<(), String> {
+    state.player.set_audio_device(&device)
+}
+
+/// Audio outputs the running player can use, as `(name, label)`.
+fn player_audio_outputs() -> Vec<(String, String)> {
+    crate::bridge::state_ref().player.audio_outputs()
+}
+
+/// Audio output mpv uses now ("auto" or a device name; empty without a
+/// player session).
+fn player_audio_device() -> String {
+    crate::bridge::state_ref().player.audio_device()
 }
 
 fn player_set_subtitle(state: State<'_, AppState>, sid: String) -> Result<(), String> {
@@ -9081,7 +9415,7 @@ mod continue_tests {
         assert_eq!(res.card.seed_season, Some(1));
         assert_eq!(res.card.released_ms, Some(released_ms));
         assert_eq!(res.card.seed_at, seed_ms);
-        // A future air date keeps released_ms for the "Udsendes ..." badge.
+        // A future air date keeps released_ms for the "Sendes ..." badge.
         let future = serde_json::json!({
             "id": "tt1",
             "name": "Show",
@@ -9690,5 +10024,109 @@ mod playback_language_tests {
         assert_eq!(night_mode_filter("high"), Some("dynaudnorm=f=100:g=25"));
         assert_eq!(night_mode_filter(""), None);
         assert_eq!(night_mode_filter("off"), None);
+    }
+}
+
+#[cfg(test)]
+mod live_tv_tests {
+    use super::*;
+    use nuvio_core::integrations::live_tv::{LiveChannel, LiveProgramme};
+
+    fn sample_catalog() -> LiveCatalog {
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_string(), "VLC/3.0".to_string());
+        let mut guide = LiveGuide::new();
+        guide.insert(
+            "dr1.dk".to_string(),
+            vec![LiveProgramme {
+                start: 1_700_000_000_000,
+                stop: 1_700_003_600_000,
+                title: "Nyheder".into(),
+                subtitle: "18:30".into(),
+                desc: "Daglig nyhedsudsendelse".into(),
+                category: "News".into(),
+            }],
+        );
+        LiveCatalog {
+            source_type: "m3u".into(),
+            m3u_url: "https://example.test/playlist.m3u".into(),
+            m3u_guide: "https://example.test/guide.xml".into(),
+            channels: vec![
+                LiveChannel {
+                    id: "dr1".into(),
+                    name: "DR1".into(),
+                    url: "https://example.test/dr1.m3u8".into(),
+                    group: "Danmark".into(),
+                    logo: "https://example.test/dr1.png".into(),
+                    epg: "dr1.dk".into(),
+                    headers,
+                    stalker_command: String::new(),
+                },
+                LiveChannel {
+                    id: "tv2".into(),
+                    name: "TV 2".into(),
+                    url: "https://example.test/tv2.m3u8".into(),
+                    group: "Danmark".into(),
+                    logo: String::new(),
+                    epg: String::new(),
+                    headers: HashMap::new(),
+                    stalker_command: String::new(),
+                },
+            ],
+            favorites: vec!["tv2".into()],
+            recent: vec!["dr1".into(), "tv2".into()],
+            guide_url: "https://example.test/guide.xml".into(),
+            guide,
+            ..LiveCatalog::default()
+        }
+    }
+
+    #[test]
+    fn live_catalog_roundtrip_keeps_source_channels_and_guide() {
+        let kv = KvStore::open_in_memory().unwrap();
+        assert!(load_live_catalog(&kv).channels.is_empty());
+        let catalog = sample_catalog();
+        save_live_catalog(&kv, &catalog).unwrap();
+        let loaded = load_live_catalog(&kv);
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&catalog).unwrap()
+        );
+        assert_eq!(loaded.source_type, "m3u");
+        assert_eq!(loaded.channels.len(), 2);
+        assert_eq!(loaded.favorites, vec!["tv2".to_string()]);
+        assert_eq!(loaded.channels[0].headers["User-Agent"], "VLC/3.0");
+        assert_eq!(loaded.guide["dr1.dk"][0].title, "Nyheder");
+    }
+
+    #[test]
+    fn live_catalog_is_stored_per_profile() {
+        let kv = KvStore::open_in_memory().unwrap();
+        kv.namespace("profiles").put_int("active_index", 1).unwrap();
+        let catalog = sample_catalog();
+        save_live_catalog(&kv, &catalog).unwrap();
+        kv.namespace("profiles").put_int("active_index", 2).unwrap();
+        assert!(load_live_catalog(&kv).channels.is_empty());
+        // Another profile's catalog does not overwrite profile 1's.
+        let mut other = LiveCatalog {
+            source_type: "xtream".into(),
+            ..LiveCatalog::default()
+        };
+        other.channels.push(LiveChannel {
+            id: "x1".into(),
+            name: "X1".into(),
+            url: "https://example.test/x1.m3u8".into(),
+            group: String::new(),
+            logo: String::new(),
+            epg: String::new(),
+            headers: HashMap::new(),
+            stalker_command: String::new(),
+        });
+        save_live_catalog(&kv, &other).unwrap();
+        assert_eq!(load_live_catalog(&kv).channels[0].id, "x1");
+        kv.namespace("profiles").put_int("active_index", 1).unwrap();
+        let loaded = load_live_catalog(&kv);
+        assert_eq!(loaded.source_type, "m3u");
+        assert_eq!(loaded.channels.len(), 2);
     }
 }

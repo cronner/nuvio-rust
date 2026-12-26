@@ -1,6 +1,7 @@
 pub mod addons;
 pub mod debrid;
 pub mod floppy;
+pub mod live_tv;
 pub mod mdblist;
 pub mod simkl;
 pub mod tmdb;

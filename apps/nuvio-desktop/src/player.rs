@@ -295,6 +295,330 @@ impl MpvApi {
     }
 }
 
+/// Watches the Windows default playback device (the "Default Device" in
+/// Sound settings, eConsole role) so the player can move its sound when the
+/// user switches output (for example to a headset). libmpv opens the default
+/// device only when its audio output starts, and a reload that races the
+/// switch can drop the audio track; the player's event thread therefore polls
+/// the endpoint itself and reloads the audio output (or re-selects the audio
+/// track) after the switch has settled.
+#[cfg(target_os = "windows")]
+mod audio_output_watch {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+    const CLSID_MMDEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xBCDE_0395,
+        data2: 0xE52F,
+        data3: 0x467C,
+        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    // IID_IMMDeviceEnumerator {A95664D2-9614-4F35-A746-DE8DB63617E6}
+    const IID_IMMDEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xA956_64D2,
+        data2: 0x9614,
+        data3: 0x4F35,
+        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+
+    const CLSCTX_ALL: u32 = 23;
+    const E_RENDER: i32 = 0;
+    const E_CONSOLE: i32 = 0; // the "Default Device" role in Windows sound settings
+    const COINIT_MULTITHREADED: u32 = 0;
+
+    type QueryInterfaceFn =
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type GetDefaultAudioEndpointFn =
+        unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32;
+    type GetIdFn = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface: QueryInterfaceFn,
+        add_ref: *const c_void,
+        release: ReleaseFn,
+    }
+
+    // IUnknown, EnumAudioEndpoints, GetDefaultAudioEndpoint
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct MMDeviceEnumeratorVtbl {
+        base: IUnknownVtbl,
+        enum_audio_endpoints: *const c_void,
+        get_default_audio_endpoint: GetDefaultAudioEndpointFn,
+    }
+
+    // IUnknown, Activate, OpenPropertyStore, GetId
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct MMDeviceVtbl {
+        base: IUnknownVtbl,
+        activate: *const c_void,
+        open_property_store: *const c_void,
+        get_id: GetIdFn,
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            clsid: *const Guid,
+            outer: *mut c_void,
+            context: u32,
+            iid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    pub struct AudioOutputWatch {
+        enumerator: *mut c_void,
+        initialized_com: bool,
+        last_id: String,
+        last_poll: Option<std::time::Instant>,
+    }
+
+    impl AudioOutputWatch {
+        pub fn new() -> Self {
+            let initialized_com =
+                unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) >= 0 };
+            let mut enumerator = std::ptr::null_mut();
+            let hr = unsafe {
+                CoCreateInstance(
+                    &CLSID_MMDEVICE_ENUMERATOR,
+                    std::ptr::null_mut(),
+                    CLSCTX_ALL,
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    &mut enumerator,
+                )
+            };
+            if hr < 0 {
+                enumerator = std::ptr::null_mut();
+            }
+            let mut watch = Self {
+                enumerator,
+                initialized_com,
+                last_id: String::new(),
+                last_poll: None,
+            };
+            watch.last_id = watch.current_id();
+            watch
+        }
+
+        fn current_id(&self) -> String {
+            if self.enumerator.is_null() {
+                return String::new();
+            }
+            unsafe {
+                let vtbl = *(self.enumerator as *mut *const MMDeviceEnumeratorVtbl);
+                let mut device: *mut c_void = std::ptr::null_mut();
+                let hr = ((*vtbl).get_default_audio_endpoint)(
+                    self.enumerator,
+                    E_RENDER,
+                    E_CONSOLE,
+                    &mut device,
+                );
+                if hr < 0 || device.is_null() {
+                    return String::new();
+                }
+                let device_vtbl = *(device as *mut *const MMDeviceVtbl);
+                let mut wide: *mut u16 = std::ptr::null_mut();
+                let hr = ((*device_vtbl).get_id)(device, &mut wide);
+                let id = if hr >= 0 && !wide.is_null() {
+                    let mut len = 0usize;
+                    while *wide.add(len) != 0 {
+                        len += 1;
+                    }
+                    let id = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+                    CoTaskMemFree(wide.cast());
+                    id
+                } else {
+                    String::new()
+                };
+                ((*device_vtbl).base.release)(device);
+                id
+            }
+        }
+
+        /// Returns the new default device id once, when it changed. The
+        /// system is asked at most every 250 ms.
+        pub fn poll(&mut self) -> Option<String> {
+            let now = std::time::Instant::now();
+            if let Some(last) = self.last_poll
+                && now.duration_since(last) < std::time::Duration::from_millis(250)
+            {
+                return None;
+            }
+            self.last_poll = Some(now);
+            let id = self.current_id();
+            if id == self.last_id {
+                return None;
+            }
+            self.last_id = id.clone();
+            if id.is_empty() { None } else { Some(id) }
+        }
+
+        /// Current default device id; the unit test calls it to prove the
+        /// hand-written COM vtable calls work.
+        #[cfg(test)]
+        pub fn current_default_id(&self) -> String {
+            self.current_id()
+        }
+    }
+
+    impl Drop for AudioOutputWatch {
+        fn drop(&mut self) {
+            if !self.enumerator.is_null() {
+                unsafe {
+                    let vtbl = *(self.enumerator as *mut *const MMDeviceEnumeratorVtbl);
+                    ((*vtbl).base.release)(self.enumerator);
+                }
+                self.enumerator = std::ptr::null_mut();
+            }
+            if self.initialized_com {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+}
+
+/// Delay after Windows reports a new default playback device before the
+/// player reloads its audio output: the new device needs a moment to settle.
+#[cfg(target_os = "windows")]
+const AUDIO_FOLLOW_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long after a reload to check that the audio track survived it.
+#[cfg(target_os = "windows")]
+const AUDIO_FOLLOW_VERIFY: std::time::Duration = std::time::Duration::from_millis(1200);
+/// How often a missing audio track is selected again after a device switch.
+#[cfg(target_os = "windows")]
+const AUDIO_FOLLOW_RETRIES: u8 = 2;
+
+/// A selected audio track id as reported by mpv's `aid` property ("no" and
+/// "auto" mean no track and auto selection).
+#[cfg(target_os = "windows")]
+fn audio_track_selected(aid: &str) -> bool {
+    !aid.is_empty() && aid != "no" && aid != "auto"
+}
+
+/// What the event thread must send to mpv for one audio-follow tick.
+#[cfg(target_os = "windows")]
+#[derive(Debug, PartialEq)]
+enum AudioFollowAction {
+    None,
+    /// `ao-reload`: reopen the audio output on the new default device.
+    Reload,
+    /// `aid`: mpv dropped the track during the switch; select it again.
+    Select(String),
+    /// `aid`: the track is still missing after a reload or restore.
+    Retry(String),
+}
+
+/// Follows the Windows default playback device for the embedded player.
+/// The event thread calls `tick` on every wakeup with mpv's `aid` and
+/// `audio-device` values and whether `AudioOutputWatch` saw a new default
+/// device. After a switch has settled (`AUDIO_FOLLOW_SETTLE`) the audio
+/// output is reloaded (`ao-reload`), unless the user pinned a device in a
+/// custom mpv.conf (`auto_device` is false). When mpv dropped the audio track
+/// during the switch (`aid` is "no", but audio was on before the switch), the
+/// last selected track is selected again; `AUDIO_FOLLOW_VERIFY` later a still
+/// missing track is retried, up to `AUDIO_FOLLOW_RETRIES` times. Audio that
+/// the user turned off stays off.
+#[cfg(target_os = "windows")]
+struct AudioFollow {
+    aid: String,
+    off_since: Option<std::time::Instant>,
+    follow_at: Option<std::time::Instant>,
+    verify_at: Option<std::time::Instant>,
+    retries: u8,
+}
+
+#[cfg(target_os = "windows")]
+impl AudioFollow {
+    fn new() -> Self {
+        Self {
+            aid: String::new(),
+            off_since: None,
+            follow_at: None,
+            verify_at: None,
+            retries: 0,
+        }
+    }
+
+    fn tick(
+        &mut self,
+        now: std::time::Instant,
+        aid: &str,
+        auto_device: bool,
+        device_changed: bool,
+    ) -> AudioFollowAction {
+        let selected = audio_track_selected(aid);
+        if selected {
+            self.aid = aid.to_string();
+            self.off_since = None;
+        } else if aid == "no"
+            && self.off_since.is_none()
+            && self.follow_at.is_none()
+            && self.verify_at.is_none()
+        {
+            // The user (or a finished video) turned audio off. A drop right
+            // around a device switch is mpv's reload and is cleared below.
+            self.off_since = Some(now);
+        }
+        if device_changed {
+            if self
+                .off_since
+                .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_secs(2))
+            {
+                self.off_since = None;
+            }
+            self.follow_at = Some(now + AUDIO_FOLLOW_SETTLE);
+            self.verify_at = None;
+            self.retries = 0;
+        }
+        if let Some(due) = self.follow_at
+            && now >= due
+        {
+            self.follow_at = None;
+            if auto_device {
+                if selected {
+                    self.verify_at = Some(now + AUDIO_FOLLOW_VERIFY);
+                    return AudioFollowAction::Reload;
+                }
+                if self.off_since.is_none() && audio_track_selected(&self.aid) {
+                    self.verify_at = Some(now + AUDIO_FOLLOW_VERIFY);
+                    return AudioFollowAction::Select(self.aid.clone());
+                }
+            }
+        }
+        if let Some(due) = self.verify_at
+            && now >= due
+        {
+            self.verify_at = None;
+            if !selected
+                && self.off_since.is_none()
+                && audio_track_selected(&self.aid)
+                && self.retries < AUDIO_FOLLOW_RETRIES
+            {
+                self.retries += 1;
+                self.verify_at = Some(now + AUDIO_FOLLOW_VERIFY);
+                return AudioFollowAction::Retry(self.aid.clone());
+            }
+        }
+        AudioFollowAction::None
+    }
+}
+
 fn ensure_embedded_windows_libmpv(gz_bytes: &[u8]) -> Result<std::path::PathBuf, String> {
     let base_dir = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
@@ -798,6 +1122,7 @@ impl EmbeddedPlayer {
         start_secs: Option<f64>,
         options: &crate::video_options::VideoOptions,
         audio_url: Option<&str>,
+        audio_device: Option<&str>,
     ) -> Result<bool, String> {
         self.stop();
 
@@ -825,6 +1150,28 @@ impl EmbeddedPlayer {
         let api = MpvApi::load()?;
 
         let handle = create_and_init_mpv(&api, &wid, headers.as_ref(), start_secs, options)?;
+        // A pinned audio output from the player's Audio menu. Only device
+        // names mpv lists right now are applied; a removed device falls back
+        // to auto (follow the Windows default device).
+        if let Some(device) = audio_device
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != "auto")
+        {
+            if get_audio_device_list(&api, handle)
+                .iter()
+                .any(|(name, _)| name == device)
+            {
+                if let Err(error) = mpv_set_prop(&api, handle, "audio-device", device) {
+                    crate::crash_log::note(&format!(
+                        "player: audio-device={device} afvist: {error}"
+                    ));
+                }
+            } else {
+                crate::crash_log::note(&format!(
+                    "player: audio-device={device} findes ikke - bruger standard"
+                ));
+            }
+        }
         mpv_cmd(&api, handle, &["loadfile", url, "replace"])?;
         // Áudio de outra fonte (vídeo 4K de um provedor + áudio pt-BR de outro):
         // o mpv toca a trilha do segundo arquivo/stream junto do vídeo.
@@ -967,6 +1314,10 @@ impl EmbeddedPlayer {
                 .unwrap_or_else(std::time::Instant::now);
             let mut pending_continuous = false;
             let mut upscale_done = false;
+            #[cfg(target_os = "windows")]
+            let mut audio_watch = audio_output_watch::AudioOutputWatch::new();
+            #[cfg(target_os = "windows")]
+            let mut audio_follow = AudioFollow::new();
 
             while !stop_clone.load(Ordering::Relaxed) {
                 let h_ptr = handle_addr_evt as *mut c_void;
@@ -980,7 +1331,16 @@ impl EmbeddedPlayer {
                             .max(0.005)
                     }
                 } else {
-                    -1.0
+                    // A finite timeout lets the event thread check for a new
+                    // Windows default audio device while playback is idle.
+                    #[cfg(target_os = "windows")]
+                    {
+                        0.25
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        -1.0
+                    }
                 };
 
                 let mut dirty_discrete = false;
@@ -1068,6 +1428,42 @@ impl EmbeddedPlayer {
                 if chapters_dirty {
                     cached.refresh_chapters(&api_evt, h_ptr);
                     dirty_discrete = true;
+                }
+
+                #[cfg(target_os = "windows")]
+                {
+                    let now = std::time::Instant::now();
+                    let action = audio_follow.tick(
+                        now,
+                        &get_prop_string(&api_evt, h_ptr, "aid"),
+                        get_prop_string(&api_evt, h_ptr, "audio-device") == "auto",
+                        audio_watch.poll().is_some(),
+                    );
+                    match action {
+                        AudioFollowAction::None => {}
+                        AudioFollowAction::Reload => {
+                            crate::crash_log::note(
+                                "player: ny standard-lydenhed - genstarter lydudgangen",
+                            );
+                            if let Err(error) = mpv_cmd_async(&api_evt, h_ptr, &["ao-reload"]) {
+                                crate::crash_log::note(&format!(
+                                    "player: ao-reload afvist: {error}"
+                                ));
+                            }
+                        }
+                        AudioFollowAction::Select(aid) => {
+                            crate::crash_log::note(&format!(
+                                "player: lydspor {aid} valgt igen efter skift af standard-lydenhed"
+                            ));
+                            let _ = mpv_set_prop_async(&api_evt, h_ptr, "aid", &aid);
+                        }
+                        AudioFollowAction::Retry(aid) => {
+                            crate::crash_log::note(&format!(
+                                "player: lyden mangler efter enhedsskift - prøver lydspor {aid} igen"
+                            ));
+                            let _ = mpv_set_prop_async(&api_evt, h_ptr, "aid", &aid);
+                        }
+                    }
                 }
 
                 let should_emit = if dirty_discrete {
@@ -1217,6 +1613,35 @@ impl EmbeddedPlayer {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.as_ref().ok_or("No active player")?;
         mpv_set_prop_async(&sess.api, sess.handle, "aid", aid)
+    }
+
+    /// Audio output devices mpv can play to in this session, as `(name,
+    /// label)`; the first entry is "auto" (the Windows default device).
+    pub fn audio_outputs(&self) -> Vec<(String, String)> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = guard.as_ref() else {
+            return Vec::new();
+        };
+        get_audio_device_list(&sess.api, sess.handle)
+    }
+
+    /// The audio output mpv uses now: "auto" (follows the Windows default
+    /// device) or a device name from `audio_outputs` (empty without a
+    /// session).
+    pub fn audio_device(&self) -> String {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = guard.as_ref() else {
+            return String::new();
+        };
+        get_prop_string(&sess.api, sess.handle, "audio-device")
+    }
+
+    /// Switches the audio output; mpv reopens its audio output on the new
+    /// device. "auto" returns to following the Windows default device.
+    pub fn set_audio_device(&self, device: &str) -> Result<(), String> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let sess = guard.as_ref().ok_or("No active player")?;
+        mpv_set_prop(&sess.api, sess.handle, "audio-device", device)
     }
 
     pub fn set_subtitle_track(&self, sid: &str) -> Result<(), String> {
@@ -1545,7 +1970,7 @@ fn create_and_init_mpv(
         // Buffer-optionerne kommer fra VideoOptions (buffer_options), saa den
         // indlejrede og den eksterne afspiller altid faar de samme vaerdier:
         // frem-buffer og tilbage-buffer i hukommelsen (altid begraenset, saa RSS
-        // ikke vokser paa lange streams), samt forspring som baade
+        // ikke vokser paa lange streams), samt forudlaesning som baade
         // demuxer-readahead-secs (lokale filer) og cache-secs (netvaerk, hvor
         // cache-secs ellers overstyrer readahead-secs).
         // Netvaerks-optionerne giver desuden en doed forbindelse en fast frist,
@@ -1607,7 +2032,7 @@ fn create_and_init_mpv(
         let rc = unsafe { (api.initialize)(handle) };
         if rc >= 0 {
             crate::crash_log::note(&format!(
-                "player: mpv klar (vo={vo}, hwdec={hwdec}): buffer {}MiB frem/{}MiB tilbage, forspring {}s",
+                "player: mpv klar (vo={vo}, hwdec={hwdec}): buffer {}MiB frem/{}MiB tilbage, forudlæsning {}s",
                 options.cache_mb,
                 options.demuxer_max_back_mb(),
                 options.readahead_secs,
@@ -1887,6 +2312,41 @@ fn get_prop_string(api: &MpvApi, handle: *mut c_void, name: &str) -> String {
     } else {
         String::new()
     }
+}
+
+/// Parses mpv's `audio-device-list` (a node property, so mpv returns it as
+/// JSON in string form) into `(name, label)` pairs. The internal "auto"
+/// entry (Windows default) and real playback devices (`backend/device`, for
+/// example `wasapi/{guid}`) are kept; other entries such as `openal` are
+/// dropped.
+fn parse_audio_device_list(raw: &str) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() || (name != "auto" && !name.contains('/')) {
+            continue;
+        }
+        let desc = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let label = if desc.is_empty() { name } else { desc };
+        out.push((name.to_string(), label.to_string()));
+    }
+    out
+}
+
+fn get_audio_device_list(api: &MpvApi, handle: *mut c_void) -> Vec<(String, String)> {
+    parse_audio_device_list(&get_prop_string(api, handle, "audio-device-list"))
 }
 
 fn format_track_label(title: &str, lang: &str, codec: &str, ch: &str, idx: usize) -> String {
@@ -2364,7 +2824,7 @@ mod player_tests {
                 lib.get(b"mpv_terminate_destroy\0").unwrap();
             let handle = create();
             assert!(!handle.is_null());
-            // Stoerste buffer og forspring fra Indstillinger (4K-remux).
+            // Stoerste buffer og forudlaesning fra Indstillinger (4K-remux).
             let expected: [(&str, &str); 11] = [
                 ("demuxer-max-bytes", "768MiB"),
                 ("demuxer-max-back-bytes", "128MiB"),
@@ -2421,5 +2881,130 @@ mod player_tests {
         let buffering_payload = state.build_payload(true, false);
         assert!(buffering_payload.loading);
         assert!(buffering_payload.buffering);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn audio_track_selection_recognises_active_tracks() {
+        use crate::player::audio_track_selected;
+        assert!(audio_track_selected("1"));
+        assert!(audio_track_selected("2"));
+        assert!(!audio_track_selected("no"));
+        assert!(!audio_track_selected("auto"));
+        assert!(!audio_track_selected(""));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn audio_output_watch_queries_the_default_device() {
+        use crate::player::audio_output_watch::AudioOutputWatch;
+        let mut watch = AudioOutputWatch::new();
+        // The hand-written COM vtable calls must not crash, and a fresh
+        // watcher (rate-limited) reports no change on its first poll.
+        let _ = watch.current_default_id();
+        assert!(watch.poll().is_none());
+    }
+
+    #[test]
+    fn audio_device_list_keeps_auto_and_real_devices() {
+        use crate::player::parse_audio_device_list;
+        let raw = r#"[
+            {"name":"auto","description":"Autoselect device"},
+            {"name":"wasapi/{17e7a1ef-141d-4883-a07e-b51a40dfeae2}","description":"Højttalere (EDIFIER M60)"},
+            {"name":"wasapi/{fe2c12cc-9316-4282-9b5c-a75d40757dfe}","description":"Headset (PRO X 2 LIGHTSPEED)"},
+            {"name":"openal","description":"Default (openal)"},
+            {"name":"","description":"broken"}
+        ]"#;
+        assert_eq!(
+            parse_audio_device_list(raw),
+            vec![
+                ("auto".to_string(), "Autoselect device".to_string()),
+                (
+                    "wasapi/{17e7a1ef-141d-4883-a07e-b51a40dfeae2}".to_string(),
+                    "Højttalere (EDIFIER M60)".to_string()
+                ),
+                (
+                    "wasapi/{fe2c12cc-9316-4282-9b5c-a75d40757dfe}".to_string(),
+                    "Headset (PRO X 2 LIGHTSPEED)".to_string()
+                ),
+            ]
+        );
+        assert!(parse_audio_device_list("").is_empty());
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod audio_follow_tests {
+    use super::{AUDIO_FOLLOW_SETTLE, AUDIO_FOLLOW_VERIFY, AudioFollow, AudioFollowAction};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn device_switch_reloads_after_the_settle_delay() {
+        let t0 = Instant::now();
+        let mut follow = AudioFollow::new();
+        assert_eq!(follow.tick(t0, "1", true, false), AudioFollowAction::None);
+        let switch = t0 + Duration::from_millis(100);
+        assert_eq!(follow.tick(switch, "1", true, true), AudioFollowAction::None);
+        let due = switch + AUDIO_FOLLOW_SETTLE;
+        assert_eq!(follow.tick(due, "1", true, false), AudioFollowAction::Reload);
+        // The track stayed selected: verification has nothing to do.
+        assert_eq!(
+            follow.tick(due + AUDIO_FOLLOW_VERIFY, "1", true, false),
+            AudioFollowAction::None
+        );
+    }
+
+    #[test]
+    fn pinned_device_is_left_alone() {
+        let t0 = Instant::now();
+        let mut follow = AudioFollow::new();
+        let _ = follow.tick(t0, "1", false, true);
+        assert_eq!(
+            follow.tick(t0 + AUDIO_FOLLOW_SETTLE, "1", false, false),
+            AudioFollowAction::None
+        );
+    }
+
+    #[test]
+    fn dropped_track_is_selected_again_and_retried() {
+        let t0 = Instant::now();
+        let mut follow = AudioFollow::new();
+        let _ = follow.tick(t0, "2", true, false);
+        // mpv dropped the track during the switch.
+        let switch = t0 + Duration::from_millis(100);
+        let _ = follow.tick(switch, "no", true, true);
+        let due = switch + AUDIO_FOLLOW_SETTLE;
+        assert_eq!(
+            follow.tick(due, "no", true, false),
+            AudioFollowAction::Select("2".into())
+        );
+        assert_eq!(
+            follow.tick(due + AUDIO_FOLLOW_VERIFY, "no", true, false),
+            AudioFollowAction::Retry("2".into())
+        );
+        assert_eq!(
+            follow.tick(due + AUDIO_FOLLOW_VERIFY * 2, "no", true, false),
+            AudioFollowAction::Retry("2".into())
+        );
+        // At most two retries.
+        assert_eq!(
+            follow.tick(due + AUDIO_FOLLOW_VERIFY * 3, "no", true, false),
+            AudioFollowAction::None
+        );
+    }
+
+    #[test]
+    fn audio_turned_off_by_the_user_stays_off() {
+        let t0 = Instant::now();
+        let mut follow = AudioFollow::new();
+        let _ = follow.tick(t0, "1", true, false);
+        let off = t0 + Duration::from_secs(30);
+        let _ = follow.tick(off, "no", true, false);
+        let switch = off + Duration::from_secs(5);
+        let _ = follow.tick(switch, "no", true, true);
+        assert_eq!(
+            follow.tick(switch + AUDIO_FOLLOW_SETTLE, "no", true, false),
+            AudioFollowAction::None
+        );
     }
 }

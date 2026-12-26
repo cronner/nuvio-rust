@@ -8,7 +8,8 @@ Nuvio-rust is a native Windows desktop client for Nuvio (movies and series).
 It is a Rust workspace: a Slint UI in `apps/nuvio-desktop` talks to a backend
 in the same crate and in `crates/*`. Playback uses libmpv (`libmpv-2.dll`),
 which `build.rs` embeds into the exe as gzip. Catalog and stream data come from
-Stremio-style addons. Accounts use Supabase. The UI is bilingual: Danish
+Stremio-style addons. Live TV plays M3U playlists, Xtream Codes and Stalker
+portals, with an optional XMLTV guide. Accounts use Supabase. The UI is bilingual: Danish
 (default) and English. Do not add Portuguese or any other language.
 
 The project builds on [fenixflix1/Nuvio-Rust](https://github.com/fenixflix1/Nuvio-Rust)
@@ -26,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.1; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.2; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -60,11 +61,16 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 183 unit tests at 2026.12.1
+cargo test --release --workspace --lib     # 235 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
+cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
 cargo test --release -p nuvio-integrations floppy   # Floppy client
+cargo test --release -p nuvio-integrations live_tv  # Live TV parsers/clients
 cargo test --release -p nuvio-desktop floppy         # Floppy sync/queue
+cargo test --release -p nuvio-integrations trakt   # Trakt client
+cargo test --release -p nuvio-integrations simkl   # Simkl client
+cargo test --release -p nuvio-desktop tracking     # Trakt/Simkl auth, sync and merge
 ```
 
 - Test binaries live in `target/release/build/<crate>/<hash>/out/`.
@@ -85,7 +91,8 @@ cargo test --release -p nuvio-desktop floppy         # Floppy sync/queue
 | `Cargo.toml` / `Cargo.lock` | Workspace members, version, shared dependencies; lockfile is committed |
 | `rust-toolchain.toml` | Pinned MSVC toolchain |
 | `.github/workflows/ci.yml` | Release build on push/PR, fetches libmpv, uploads `nuvio-rust.exe` |
-| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, creates GitHub Release with CHANGELOG notes |
+| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, builds the Inno Setup installer, creates GitHub Release with CHANGELOG notes |
+| `installer/nuvio-rust.iss` | Inno Setup 6 script for the per-user Windows installer (`Nuvio-rust-<version>-windows-x64-setup.exe`) |
 | `apps/nuvio-desktop/Cargo.toml` | App package; `[[bin]] name = "nuvio-rust"`, `[lib] name = "nuvio_desktop_lib"` |
 | `apps/nuvio-desktop/build.rs` | Embeds libmpv (gzip), compiles `ui-native/app.slint`, embeds the Windows icon |
 | `apps/nuvio-desktop/src/main.rs` | Entry point (`nuvio_desktop_lib::run()`) |
@@ -93,6 +100,7 @@ cargo test --release -p nuvio-desktop floppy         # Floppy sync/queue
 | `apps/nuvio-desktop/src/ui_native.rs` | Native UI glue and real startup (`ui_native::run()`): state (`Ctl`), labels (`L`), views, adaptive tick timer (33 ms busy / 200 ms idle, woken by `UiSender` and `bridge.rs`), Slint callbacks, `guard(...)` |
 | `apps/nuvio-desktop/src/ui_native_win.rs` | Win32 FFI: hosts the mpv child window, hooks mouse/keys/wheel, geometry, system tray icon and menu, `local_date_at` (`SystemTimeToTzSpecificLocalTime`) |
 | `apps/nuvio-desktop/src/floppy.rs` | Floppy tracker sync: connection settings, pending scrobble queue, per-profile sync state and mirrors, snapshot/feed apply, local mirror helpers |
+| `apps/nuvio-desktop/src/tracking.rs` | Trakt and Simkl tracking: device/PIN sign-in, token refresh, scrobble, pending watched push queue, watched/progress pull with per-provider mirrors |
 | `apps/nuvio-desktop/src/player.rs` | libmpv loading, embedded DLL extraction, mpv options, session, commands, events (~2,500 lines) |
 | `apps/nuvio-desktop/src/video_options.rs` | `PlaybackOptions` / `VideoOptions`: mpv options, buffer presets, GPU adapter, upscaling, custom mpv.conf |
 | `apps/nuvio-desktop/src/bridge.rs` | Native replacement for the Tauri bits the backend used: `AppHandle`, `UiEvent` channel (`Json` for `emit`, typed `PlayerState` from `emit_player_state` so the 5 Hz mpv updates skip serde_json), `FromApp` state access |
@@ -147,7 +155,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 | `nuvio-core` | Re-exports the other crates as `storage`, `supabase`, `integrations`, `plugins`, `p2p` |
 | `nuvio-storage` | `AppPaths`, `KvStore` (SQLite `kv_store`), `CacheStore` (redb), crypto (AES-GCM, PBKDF2, HMAC, SHA-256), DNS-over-HTTPS resolver |
 | `nuvio-supabase` | Supabase client: auth/session, server discovery (`.well-known/nuvio`), profiles, addon/progress sync, realtime WebSocket, JWT expiry and PGRST303 handling |
-| `nuvio-integrations` | Stremio-style addons (manifest, catalog, meta, stream, subtitles), TMDB, Trakt, Simkl, MDBList, debrid, Floppy tracker client |
+| `nuvio-integrations` | Stremio-style addons (manifest, catalog, meta, stream, subtitles), TMDB, Trakt, Simkl, MDBList, debrid, Floppy tracker client, Live TV (`live_tv.rs`: M3U, Xtream, Stalker, XMLTV) |
 | `nuvio-plugins` | QuickJS plugin runtime (`rquickjs`), DOM bridge, plugin args/stream results, TMDB prefetch and IMDb→TMDB mapping |
 | `nuvio-p2p` | Loader for the optional native P2P engine library and tracker defaults |
 
@@ -165,6 +173,16 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 - Addons: `addons` / `installed_json` is a JSON array of
   `{manifest_url, manifest, enabled}`; manifests are cached in
   `addon_manifests_cache` keyed by manifest URL.
+- Live TV: `live_tv` / `catalog/<profile_settings_key>` stores one
+  `LiveCatalog` JSON per profile: source fields (`source_type`
+  `m3u`/`xtream`/`stalker`, M3U URL/guide URL or local file name and text,
+  Xtream server/user/password, Stalker portal/MAC/user/token), the parsed
+  `channels`, `favorites` and `recent` channel ids, `guide_url` and the parsed
+  XMLTV `guide` (keyed by channel id and display-name alias). Read and written
+  with `load_live_catalog` / `save_live_catalog` in `lib.rs`. The catalog is
+  local to the profile and is not synced to Nuvio cloud; sign-out and profile
+  switches reset the in-memory state (`reset_live_state`) and reload the
+  catalog for the new profile.
 - Watch progress, library, watched keys and search history are JSON values in
   their own namespaces. Addons are read and written with `load_addons_inner` /
   `save_addons_inner` in `lib.rs`; settings with `load_settings_inner` and the
@@ -229,6 +247,76 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   and `replace_local_progress_with_cloud`. Auto sync runs every 60 s while
   connected; Settings shows diagnostics from `GET /api/v1/sync/connections/`.
   Saved titles/library are not synced to Floppy.
+- Trakt and Simkl tracking (`crates/nuvio-integrations/src/trakt.rs`,
+  `simkl.rs` and `apps/nuvio-desktop/src/tracking.rs`): two cards under
+  Settings → Tjenester with the same layout as Floppy (status badge from
+  `trakt-badge-*` / `simkl-badge-*`, status line from
+  `render_tracking_status`, code panel while waiting for approval). The user
+  brings their own API app: Trakt Client ID + Client Secret (+ optional
+  Redirect URI, default `urn:ietf:wg:oauth:2.0:oob`) with the device-code
+  flow (`POST /oauth/device/code`, poll `POST /oauth/device/token`: 400
+  pending, 410 expired, 418 denied, 429 slow down) and browser page
+  `https://trakt.tv/activate`; Simkl Client ID with the PIN flow
+  (`GET /oauth/pin`, poll `GET /oauth/pin/{user_code}`: `result == "OK"` +
+  `access_token` approved, `KO` without `device_code` pending, non-blank
+  `device_code` expired, page `https://simkl.com/pin`). The browser opens
+  with `win::open_url` (ShellExecuteW in `ui_native_win.rs`, only http/https);
+  "Åbn browser" repeats it and "Annuller" bumps `tracking_cancel`
+  (`Arc<AtomicU64>`) so the poll loop stops; `tracking_gen` drops stale
+  replies. After sign-in the card hides the form and shows the account name,
+  "Synkroniser nu" and "Afbryd", plus three per-provider switches:
+  `scrobble`, `sync_watched` and `sync_progress` (`TraktSettings` /
+  `SimklSettings` in `DesktopSettings`, saved through `tracking::set_toggle`;
+  all default on). Tokens live per profile in `sync_state/trakt_auth_<pid>`
+  and `simkl_auth_<pid>`; `trakt_token` refreshes the Trakt token when it
+  expires within 6 hours (`POST /oauth/token`, `grant_type=refresh_token`)
+  and clears the auth on 400/401/403. Refreshes are serialized by
+  `TRAKT_REFRESH_LOCK` and re-read the stored auth first, because the
+  refresh token is single-use and a scrobble can race a sync. 401/403 from
+  an API call clears the auth and shows "…-forbindelsen er udløbet. Forbind
+  igen.". Disconnect
+  clears the token, pending ops and that provider's mirrors; Trakt tokens
+  are revoked best-effort (`POST /oauth/revoke`). Scrobbles: start/pause/stop
+  are sent directly from `Ctl::tracking_on_state` / `tracking_finish_playback`
+  through `tracking::scrobble` when `has_scrobble` is true (progress =
+  position/duration; a stop under 1 % that is not completed is sent as pause
+  like Floppy; a failed stop at ≥ 80 % queues a watched push as fallback).
+  Watched changes from `toggle_watched_item` (manual and auto-mark) are
+  queued per profile in `sync_state/tracking_pending_<pid>`
+  (  `enqueue_watch_change`, same item replaces the previous op, cap 300) and
+  flushed right away (`flush_pending` removes the sent op by value, so an op
+  queued while the request was in flight stays queued; Trakt `POST /sync/history` /
+  `/sync/history/remove`, Simkl `POST /sync/history` / `/sync/history/remove`;
+  body builders `trakt::history_body` and `simkl::simkl_history_body` send
+  `shows[].seasons[].episodes[]` for single episodes; permanent 4xx drops,
+  network/5xx keeps the op, 401/403 drops the provider's ops). Items map to
+  Trakt/Simkl ids by IMDb (`tt…`) or `tmdb:<id>`; other ids are skipped.
+  `sync_now` (every 60 s while connected, plus "Synkroniser nu") pulls Trakt
+  `GET /sync/watched/movies?extended=full`, `/sync/watched/shows?extended=progress`
+  and `/sync/playback?extended=full`, and Simkl `GET /sync/all-items`
+  (`get_all_items_typed`: only episodes with `watched_at` count; completed
+  movies and completed anime movies without seasons count) and
+  `GET /sync/playback`. Resume entries need a duration: an existing local
+  entry's duration is preferred, else the provider runtime in minutes
+  (`movie.runtime`, or `show.runtime` as the typical episode runtime for
+  series); rows without either, or at or above 90 %
+  (`CONTINUE_COMPLETE_FRACTION`), are skipped. Mirrors are per
+  provider in `sync_state/tracking_state_<pid>` (`trakt_watched`,
+  `trakt_progress`, `simkl_watched`, `simkl_progress`): remote rows add and
+  update local entries, a key the provider dropped is removed locally only
+  when the local timestamp still matches the mirror, the other provider does
+  not claim it, and no pending unwatch / `official_ignored_json` entry
+  (`w:<key>`, `p:<pkey>`) says otherwise; a local resume point saved while
+  the sync runs is kept. Cloud watched and progress sync preserve
+  tracker-mirrored entries via the same `preserve_floppy_watched` and
+  `replace_local_progress_with_cloud` hooks as Floppy. `on_tracking_synced`
+  reloads progress, watched keys, Fortsæt and an open detail page when local
+  data changed; the active profile switch in `on_auth` and sign-out clear
+  the per-profile card state. Errors from `tracking.rs` are codes
+  (`trakt_auth_expired`, `trakt_expired`, `trakt_denied`,
+  `trakt_missing_credentials`, `simkl_*`, `not_configured`,
+  `trakt_request_failed: …`) mapped to Danish/English in
+  `tracking_error_text`.
 - System tray (Windows only; `tray_enabled`, `close_to_tray` in `DesktopSettings`): Settings
   → Systembakke toggles a `Shell_NotifyIconW` icon registered on the main
   window (`ui_native_win.rs`, embedded icon resource id 1, callback
@@ -281,7 +369,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    An option the libmpv build rejects is logged to `crash.log`
    (`player: option key=value afvist: …`). On success the log has
    `player: mpv klar (vo=…, hwdec=…): buffer {n}MiB frem/{m}MiB tilbage,
-   forspring {s}s`.
+   forudlæsning {s}s`.
 6. `launch_mpv_external` (in `lib.rs`) starts an external `mpv`/`mpv.exe`
    (`mpv_path` setting) with the user's extra options, the same
    `buffer_options()` flags and `--d3d11-adapter` when set. Network timeout and
@@ -427,6 +515,56 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    WS_MINIMIZEBOX` (with `SWP_FRAMECHANGED`), otherwise Windows draws a
    white "Nuvio" caption strip over the top of the card at small sizes.
 
+10. Windows default audio device: the embedded player follows a change of
+    the Windows default playback device (for example speakers to a headset).
+    `audio_output_watch::AudioOutputWatch` in `player.rs` (hand-written Core
+    Audio COM FFI: `IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender,
+    eConsole)` and `IMMDevice::GetId`, polled at most every 250 ms) runs in
+    the mpv event thread; on Windows its idle `mpv_wait_event` timeout is
+    0.25 s so the poll keeps running while playback is idle. The decision
+    logic is the `AudioFollow` state machine (`tick` takes mpv's `aid` and
+    `audio-device`, and whether a new default was seen, and returns an
+    `AudioFollowAction`: `Reload`, `Select`, `Retry` or `None`; tested in
+    `audio_follow_tests`). About 400 ms after a new default device id appears
+    (`AUDIO_FOLLOW_SETTLE`) it does nothing when `audio-device` is not `auto`
+    (a device pinned in a custom mpv.conf wins), otherwise the event thread
+    sends `ao-reload` so mpv reopens its audio output on the new default
+    device. When mpv dropped the audio track during the switch (`aid` is
+    `no`, unless the user had turned audio off before the switch) the last
+    selected track id is selected again with `aid`, which reopens the audio
+    output; 1.2 s later (`AUDIO_FOLLOW_VERIFY`) a missing track is retried up
+    to two times (`AUDIO_FOLLOW_RETRIES`). Each step writes a `player: …` note
+    to `crash.log`. The external mpv launch path is not affected.
+    Audio output can also be pinned in the Audio menu: `EmbeddedPlayer::audio_outputs`
+    parses mpv's `audio-device-list` (a node property, so `get_prop_string`
+    returns JSON; `parse_audio_device_list` keeps `auto` and names with `/`,
+    i.e. `wasapi/{guid}` devices, and drops entries such as `openal`) and
+    `audio_device` reads the `audio-device` property. The player bar's
+    `audio-outputs` model (built by `build_audio_output_model`, `TrackItem`
+    rows where `auto` is shown as "Standard (Windows)"/"Default (Windows)")
+    is filled by `refresh_audio_outputs` when the Audio menu opens; while menu
+    1 is open, `sync_bar_models` compares a snapshot signature
+    (`audio_output_snapshot_sig`, devices + current device) with
+    `audio_output_sig` and updates the chips when it changes, so a device
+    plugged in or removed shows up without reopening the menu.
+    `BarAct::AudioOutputPicked` re-reads the snapshot, ignores a pick that
+    equals the current device, and checks any other pick against a fresh
+    device list: a vanished device is not applied or saved (a
+    `player: audio-device=… findes ikke` note in `crash.log`; the chips are
+    refreshed and the current output kept). A valid pick calls
+    `player_set_audio_device` (`set_audio_device`: `mpv_set_prop` on
+    `audio-device`, mpv reopens the audio output on the new device; an error
+    is noted in `crash.log` and the current output kept), stores the pick in
+    `DesktopSettings.audio_output` (empty = `auto`) and rebuilds the chips
+    via `apply_audio_outputs`. `player_play_native` passes the saved device
+    to `play()`, which sets
+    `audio-device` before `loadfile` only when the device is in the current
+    list; otherwise it writes a `player: audio-device=…` note to `crash.log`
+    and keeps `auto`. A pinned device makes the follow logic above skip the
+    device (as with a custom mpv.conf); picking "Standard (Windows)" stores
+    empty and sets `auto` again. The external mpv launch path does not use
+    the saved audio output.
+
 ### Buffer presets
 
 - Defined once in `video_options.rs`: `CACHE_MB_PRESETS = [36, 96, 192, 384, 768]`,
@@ -513,15 +651,22 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   "Log ud". The shared `StatusBadge` takes the label and a tone
   (`ok`/`error`/`warn`/`muted`); labels are `L.account-connected` and
   `L.account-not-connected`.
+- Scroll gutters: the Fluent `ScrollView` scrollbar (14 px) floats over the
+  right edge of the viewport. Lists whose rows carry a play button, count or
+  check mark give the inner `VerticalLayout` of the `ScrollView`
+  `padding-right: 14px` (or `max(14px, 14px * root.bar-k)` in `PlayerBar`), so
+  the scrollbar never covers the rows.
 - Hover polish: cards, buttons and rows animate `background`, `border-color`
   or `transform-scale` with `animate ... { duration: 120–260ms; easing: ease-out; }`.
   Avoid animating layout widths/heights of text; Slint's layout pass keeps
   fixed geometry stable.
 - Player bar geometry: `PlayerBar` is 148 px tall at `bar-k` 1.0 (144 px of
   rows + padding is tight; the extra 4 px absorbs JetBrains Sans line height),
-  600 px when a menu is open, and 720 px when the subtitle menu shows the
-  Auto Sync cue list (`sync_list` in `layout_bar`, so all five rows and the
-  track list stay visible). The bar is an owned, non-topmost window of
+  600 px when a menu is open (660 px for the Sources menu), and as tall as
+  the client area when the subtitle menu (`menu == 2`) is open, so the
+  subtitle box reaches the top edge like the official Nuvio subtitle modal
+  (the height is `ch` in `layout_bar` while the menu is open). The bar is
+  an owned, non-topmost window of
   the main window; it always spans the client width (`w = cw.max(200)`) and
   sits on its bottom edge. While the user drags or resizes the window,
   `sync_player` in `ui_native_win.rs` keeps it glued there with the client
@@ -541,12 +686,16 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   video while dragging or Slint loses the pointer grab); `SeekTo` seeks and
   refreshes the bar; the seek buttons call `push_bar_state` right away for
   instant feedback. `start_play` resets `sub_delay_ms` and the bar's delay
-  text. Player menu lists (`audio-tracks`, `subtitle-tracks`,
-  `speed-options`) are assigned through `sync_bar_models()` with content
+  text. Player menu lists (`audio-tracks`, `subtitle-langs`,
+  `subtitle-options`, `speed-options`) are assigned through
+  `sync_bar_models()` with content
   signatures (`audio_model_sig`, `subs_model_sig`, `speed_model_sig`, `fnv1a`
   + `fnv_tracks`): `push_bar_state` runs on every player state update (5 Hz),
   and a fresh `VecModel` each time re-lays out the open menu (and can reset
-  its scroll position). `push_bar_state` guards only the `format!`-backed
+  its scroll position). `audio-outputs` (Audio menu chips) is the
+  exception: it is set when the Audio menu opens and re-synced by
+  `sync_bar_models` only while menu 1 is open (snapshot signature). `push_bar_state`
+  guards only the `format!`-backed
   strings (`status_text`, `vol_text`, `speed_text`), updates the pos/dur
   labels once per whole second (`last_pos_secs`, `last_dur_secs`), and plain
   setters (`paused`, `buffered`, `position`, `duration`) rely on Slint
@@ -572,10 +721,32 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   unique addon+provider+name+detail match) and shows the "Spiller"/"Playing"
   chip; `SourceRow` reuses `active_source` matching on reload. Row text is
   collapsed with `source_row_text` (the multi-line description would overflow
-  the compact row). The current row is exposed via `sources-scroll-row` and
-  `request_sources_scroll` bumps `sources-scroll-tick`; the `PlayerBar` timer
-  scrolls the `sources_scroll` ScrollView to that row after layout (official
-  scroll-to-current). The menu panel (`menu_panel`) stays in the element tree
+  the compact row). `sources` and `source-filters` are persistent models
+  (`sources_model`, `source_filters_model`, created in `run()` and set once on
+  the bar); `rebuild_sources_model` syncs them in place with `sync_model`
+  (prefix/suffix diff → `set_row_data`/`insert`/`remove`), so addon replies
+  patch the existing rows instead of resetting the repeater and the list.
+  The current row is exposed via `sources-scroll-row`; the derived
+  `sources-scroll-y` is the offset that puts it one row below the top
+  (`(row - 1) * 68px * bar-k`; 68 px = SourceRow 62 px + 6 px gap). The
+  Sources rows stay in the tree while the menu is closed (`if (root.menu ==
+  4 || root.menu == 0)`), so `changed menu` can place `sources_scroll` in
+  the same frame the menu opens using that laid-out height (official
+  scroll-to-current); closing to menu 0 keeps the position, and opening
+  another menu resets the shared ScrollView to the top. Streaming results
+  and `streams:done` never bump `sources-scroll-tick`, so the list stays
+  still while it fills in place and manual scrolling is kept. Only
+  `request_sources_scroll` in `open_sources_menu` (loaded list, no search
+  running: fallback after layout, e.g. a list that changed while the bar
+  was hidden) and on a filter pick (`BarAct::SourcesFilterPicked`) bumps
+  the tick; the one-shot `PlayerBar` timer (`sources_scroll_timer`, 40 ms)
+  stops itself after the jump and when the menu closes and sets
+  `sources-scroll-y`. `sources_scroll_row` is `-1` while the playing
+  source is not in the list; the timer then leaves the scroll position
+  alone. While rows are visible, the loading hint ("Henter kilder…") sits
+  in the menu title row, not in the scrolling list, so the rows do not
+  move when loading ends.
+  The menu panel (`menu_panel`) stays in the element tree
   with `visible: root.menu != 0` so the timer can reach the ScrollView by id.
   The panel shows `source_context_label` ("S1E2 • title" or movie title), a
   "Genindlæs" button and loading/error/empty states. Selecting
@@ -592,27 +763,72 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   the stream's `behaviorHints` or computed with
   `compute_opensubtitles_hash_with_headers` (HEAD, with a Range 0-0 probe
   fallback, then first/last 64 KiB). The hash probe is bounded to 5 s.
-  `start_play` bumps `subs_gen` and `Msg::AddonSubs` drops stale results.
+  `start_play` bumps `subs_gen`, sets `addon_subs_loading`, and
+  `Msg::AddonSubs` drops stale results and clears the flag (also on error).
   When no installed addon returns subtitles, it falls back to
   `https://opensubtitles-v3.strem.io` via `fetch_opensubtitles` (no API
   key). `AddonSubtitle.label` carries
-  `movieReleaseName`/`subtitleFileName`; `build_sub_model` shows readable
-  language names (`subtitle_language_label`) and the release. Do not add a
-  duplicate built-in result when an installed addon already returned tracks.
+  `movieReleaseName`/`subtitleFileName`. Do not add a duplicate built-in
+  result when an installed addon already returned tracks.
+- Subtitle menu grouped by language (legacy player's language-first modal):
+  `build_subtitle_menu` turns the embedded tracks (non-external
+  `player_subs`, with `TrackDto.codec`/`forced` from `MediaTrack`) and the
+  addon subtitles into options grouped by `subtitle_group_key` (English
+  language name in lowercase, so `dan`/`da`/`dansk`/`da-DK` share `danish`;
+  `__unknown__` for empty/`und`). `subtitle_language_label` strips region
+  subtags (`en-US`, `es-MX`, `es-419`) except the region-specific labels
+  (`pt-br`, `es-la`, `zh-cn`/`zh-tw`/`zh-hk`) and resolves full English or
+  Danish language names (`Spanish`, `Spansk`) through `PLAYBACK_LANGUAGES`. `subtitle_group_rank` orders the rows:
+  Danish, English, the rest alphabetically by shown label, unknown last.
+  `subtitle-langs` (`SubtitleLangItem { key, label, count, selected }`) is
+  the Off row (`key = "__off__"`) plus one row per language with its option
+  count (shown as the `TrackRow.count` badge); `subtitle-options`
+  (`SubtitleOptionItem { id, source, title, meta, selected }`) holds the
+  options of the active language, and `subtitle-options-empty` carries the
+  empty-state text ("Subtitles are off." / "Loading subtitles…" /
+  "No subtitles found."). Option rows (`SubtitleOptionRow`) show the source
+  chip ("Indbygget"/"Embedded" or the addon name), the title (track title
+  or release label, falling back to the language/addon name) and meta
+  ("Tvunget"/"Forced" and the codec for embedded tracks). `Ctl.sub_lang_key`
+  is the picked language row (empty follows the selected subtitle's
+  language); `pick_subtitle_lang` only changes the shown language, while
+  the Off row calls `pick_subtitle("-1")`. `pick_subtitle` stores the
+  picked option's language in `sub_lang_key`; playback start and
+  `close_player_inner` clear it. `subs_model_sig` hashes `sub_lang_key`,
+  `addon_subs_loading` and the codec/forced track fields.
 - Auto Sync (subtitle menu): `sub_sync_capture` stores `sync_captured_ms` and
   `sub_sync_load` downloads cues via `player_load_subtitle_cues` using
   `active_play_headers` (the stream headers from `start_play`);
   `fetch_subtitle_text_with_headers` trims headers and drops empty values and
   `Range` before the request. Manual delay buttons call `clear_sync_pick`, so
   a picked row and its applied delay never contradict a manual edit.
-  `push_sync_state` shows the five nearest cues by start-time distance
-  (`SUB_SYNC_NEAREST_MAX = 5`) as two-line `CueRow`s (max 250 px, `cues-h`),
-  plus a status line for captured time or applied delay. Picking a cue in
-  `sub_sync_apply_cue` sets delay = captured - cue start - 300 ms, marks the
-  row (`sync_selected_cue`, `sync_applied_ms`), and keeps the list open for
+  `push_sync_state` lists the cues within ±300 s of the captured time
+  (`SUB_SYNC_WINDOW_MS`) in playback order, up to 200 (`SUB_SYNC_CUE_MAX`):
+  when the window holds more, the closest lines are kept; with no line in
+  the window the closest lines are offered (`nearby_cue_indices`). They are
+  two-line `CueRow`s in a scrollable list (`cues-h`: two rows = 96 px
+  minimum, 320 px maximum, leaving room for the rails below), plus a
+  status line for captured time or applied delay. The rows live in a
+  persistent `sync_cues_model` (`VecModel<CueItem>`), written by
+  `update_cue_model`: when id, time and text are unchanged only a changed
+  selection flag is written in place (keeping the list's scroll position
+  and avoiding a rebuild of up to 200 rows); a different row set calls
+  `set_vec`, bumps `sync-cues-reset-tick`, and the `CueList` ScrollView then
+  jumps back to the top (`content-y = 0px`), so a new capture or reload
+  starts at the top while a pick keeps the position. `update_cue_model`
+  returns whether it replaced the rows and is tested in
+  `auto_sync_tests`. Picking a cue in `sub_sync_apply_cue` sets delay =
+  captured time − cue start
+  (`auto_sync_delay_ms`, clamped to ±300 s `SUB_DELAY_LIMIT_MS`; no fixed
+  compensation, the same rule as the legacy player), marks the row
+  (`sync_selected_cue`, `sync_applied_ms`), and keeps the list open for
   another pick; the status line then shows both captured time and delay.
-  `nearest_cue_indices` and `auto_sync_delay_ms` hold the sorting and delay
-  rules (tested in `auto_sync_tests`). `player_assets.rs` parses SRT, WebVTT,
+  `start_play_at` and `begin_live_play` reset `sub_delay_ms` and the bar
+  text and also call `player_set_subtitle_delay(state, 0)` to keep mpv's
+  `sub-delay` in sync (each play creates a fresh mpv, so this is defensive).
+  `nearby_cue_indices` and `auto_sync_delay_ms` are tested in
+  `auto_sync_tests`; `subtitle_group_key`/`subtitle_group_rank` in
+  `subtitle_label_tests`. `player_assets.rs` parses SRT, WebVTT,
   ASS (honouring the `Format:` line) and TTML/DFXP into `SubtitleCueItem`;
   parser tests live in that file. The OpenSubtitles v3 helper lives in
   `crates/nuvio-integrations/src/addons.rs`: `OPEN_SUBTITLES_V3_BASE`,
@@ -633,7 +849,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   row with `header` + `count-text`, then the cards of that category) and
   `streams_cats_model` (filter chips "Alle" + each non-empty category; the
   `StreamCat.count` number is shown in parentheses in a muted colour, e.g.
-  "4K (5)", so it cannot be read as part of the quality). `pick_stream_quality`
+  "4K (5)", so it cannot be read as part of the quality). Both models are
+  synced in place with `sync_model` (prefix/suffix diff → `set_row_data`,
+  `insert`, `remove`), so addon replies that arrive while the page loads
+  patch the existing cards instead of resetting the repeater and the
+  list; `sync_model` is tested in `player_sources_tests`. `pick_stream_quality`
   sets `streams_filter` (key "" = all, reset in `open_streams`); cards keep
   their index in `streams`, so `pick_stream`
   still works under a filter. `split_stream_detail` splits the raw lines:
@@ -676,8 +896,9 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   a changed count and calls `rebuild_home`, which slices each section with
   `home_section_show_count` so extra previews fill the last row and no empty
   slots appear at the right on wide windows. `home_cols_for_window` mirrors
-  the layout (sidebar 232, padding 64, scrollbar 14, card 176/160/140, gap
-  16) until the first report. `CardItem.watched` shows the `WatchedBadge`
+  the layout (sidebar rail 68, padding 64, card 176/160/140, gap 16; the
+  scrollbar overlays the content and is not subtracted) until the first
+  report. `CardItem.watched` shows the `WatchedBadge`
   (white check circle, also used on watched episode thumbnails) in the
   top-right corner of watched posters (Home, Search, Library; key is the
   content id via `card_watched`). `refresh_watched_cards` updates the flag in
@@ -694,7 +915,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   on the blue `#1D4ED8` badge when the next episode aired after the seed was
   finished and within 60 days (`CW_RELEASE_ALERT_WINDOW_MS`; `Ny sæson`/`New
   Season` on amber `#B45309` when the next `season` differs from
-  `seed_season`), `Udsendes 21. jan. 2027` / `Airs 21 Jan 2027`
+  `seed_season`), `Sendes 21. jan. 2027` / `Airs 21 Jan 2027`
   (today/tomorrow/in N days within a week; `released_ms`, converted with
   `utc_day_of` because date-only air dates are midnight UTC) while the air
   date is upcoming, else `Næste`/`Next Up`; finished cards show
@@ -804,6 +1025,87 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   came from this tmdb fallback, `apply_cw_meta` also drops an episode still
   that does not load (`image_url_ok`; metahub stills for some series 404)
   and falls back to `background` → `poster`.
+- Live TV page: sidebar item "Live TV" (`L.nav-live`, `Ico.live-tv`) opens
+  `PAGE_LIVE = 10` (`LiveView`). Sources: M3U URL, a local M3U file chosen
+  with `win::pick_playlist_file` (`LiveSourceRequest::M3uLocal`), Xtream Codes
+  (`player_api.php`) or a Stalker/MAG portal (handshake, profile, channel
+  list). Parsers and clients live in `crates/nuvio-integrations/src/live_tv.rs`
+  (`parse_playlist`, `parse_xmltv`, `load_xtream`, `load_stalker`,
+  `stalker_create_link`, `fetch_live_document` with 30 s timeout and the final
+  URL as base for relative playlist URLs; `channel_id(url)` gives stable ids).
+  `load_xtream` turns an HTTP 401/403 from `player_api.php` into "The server
+  refused the login. Check the username and password." (`xtream_login_error`;
+  Danish "Serveren afviste login. Tjek brugernavn og adgangskode."); other
+  statuses keep "The server returned HTTP ….".
+  `lib.rs` wraps them in `load_live_source`, `refresh_live_source`,
+  `load_live_guide` and `live_play_link`, run off the UI thread via
+  `Msg::LiveLoaded`, `Msg::LiveGuide` and `Msg::LiveLink`. The catalog is
+  saved only when the source yields channels; a failed guide fetch keeps the
+  channel list (`LiveLoadResult.guide_error`) and reuses an existing guide
+  for the same `guide_url`. Favorites and recents survive a refresh when the
+  channel still exists. `Ctl` fields: `live_catalog`, `live_loading`,
+  `live_guide_loading`, `live_show_guide`, `live_editing`, `live_filter`
+  (`""`, `fav:`, `rec:`, `grp:<group>`), `live_query`, `live_visible_ids` and
+  the models `live_model` (`LiveChannelItem`), `live_filters_model`
+  (`LiveFilterItem`), `live_guide_model` (`LiveGuideRow`). The channel list is
+  a `ListView` (virtualized: playlists can hold thousands of channels).
+  `rebuild_live_channels` builds the group sidebar rows (All, Favorites,
+  Recent, groups), filters by name/group (`live_visible_channels`, shared
+  with the guide), puts the 1-based channel number, the programme on now
+  with time range and progress bar (`live_progress`), the next programme
+  (`live_now_next`) and "no programme information" in the TiviMate-style
+  channel row, marks the playing channel and requests 96 px logos only for
+  the first `LIVE_LOGO_LIMIT = 250` rows and favorites; `on_image` patches
+  ready channel logos in place with `set_row_data` in both models. Recents
+  keep the newest 100 ids. The guide toggle shows a TiviMate-style TV guide
+  grid for the channels in the active filter/search (not only favorites):
+  the time axis runs from the local midnight of the current day
+  (`live_local_midnight`) to the end of the guide data, at least 24 hours
+  ahead, at `GUIDE_PX_PER_MIN = 3.0` px per minute (30 min = 90 px), with
+  half-hour ticks on `live_ruler_model` (`LiveRulerTick`); one row per
+  channel with a pinned channel cell (number, logo, name) and programme
+  blocks (`LiveGuideBlock`) at their pixel offset (`live_guide_block_span`,
+  clipped to the span, at least 4 px; subtitle or description shown when
+  wider than 150 px; live blocks have an accent outline and progress bar,
+  past blocks are dimmed). `rebuild_live_guide(reset)` fills
+  `live-guide-total-w/now-x/now-label/jump/shift` and bumps `live-guide-rev`;
+  the Slint side keeps `guide-scroll-x`, jumps so "now" sits 60 px from the
+  left edge on reset, shifts by the origin delta when the day rolls over,
+  and pans by dragging the ruler (`TouchArea.pointer-event` + `mouse-x`),
+  the wheel over the ruler, the horizontal wheel over the rows, or the
+  toolbar arrows and "Nu" (`L.live-now`). Guide entries match by tvg-id/EPG
+  id first, then by channel name alias; rows without EPG show
+  `L.live-no-info` and a guide without data shows `live-guide-empty`.
+  `tick()` rebuilds the visible live view when the minute changes (progress
+  bars, now pill and line). All text is in `L` (`live-*` labels, Danish and
+  English).
+  Live playback (`begin_live_play`, `play_live_channel`, `zap_live_channel`):
+  channels start in the embedded player through `player_play_native(url,
+  headers, None, ...)`; `Ctl::live_play: Option<LivePlayInfo>` marks live mode
+  while `Ctl::play` stays `None`. Stalker channels fetch a fresh link first
+  (`live_play_link` -> `stalker_create_link`, renewed token saved). Starting a
+  movie or series clears `live_play` (`start_play_at`); switching live
+  channels keeps the player bar open and clears episode state. Live mode
+  never saves progress, never loads subtitles, IntroDB/skip segments or next
+  episode, and keeps hold-to-speed off (`win::set_hold_to_speed(false)`;
+  `sync_playback_prefs` and `toggle_hold_to_speed` respect live mode).
+  `PlayerBar.live` hides the seek bar (shows a LIVE badge), the ±10 s buttons
+  (replaced by previous/next channel: `BarAct::PrevChannel`/`NextChannel` ->
+  `zap_live_channel`, wrapping in `live_visible_ids`; keyboard Page Up/Page
+  Down map to `VideoAction::PrevChannel`/`NextChannel` in
+  `ui_native_win.rs::player_key_action`) and the speed and Sources pills;
+  `on_bar` ignores seek/chapter/skip/next actions and `on_video_action` ignores
+  `SeekRelative`, `NextEpisode` and `HoldSpeedStart` while `live_play` is set.
+  Every `play_live_channel` and `start_play_at` bumps `live_link_gen`, so a
+  slow Stalker link reply never hijacks a newer channel or a VOD playback.
+  Guide fetches and Stalker token renewals reload the saved catalog after the
+  network wait before saving (they never write back a stale snapshot), and
+  `on_live_loaded` merges favorites/recents toggled while a load ran;
+  `on_live_guide` replaces only the guide. Closing the player returns to `PAGE_LIVE`
+  (`streams_from_page == PAGE_LIVE`). With the external player enabled the
+  channel opens there and `live_status` reports it. Esc cancels source
+  editing, then closes the guide, then goes back. Tests: `live_tv_tests` in
+  `lib.rs` and `live_tv::tests` in `crates/nuvio-integrations/src/live_tv.rs`.
 - Kalender page: sidebar item "Kalender" (`L.nav-calendar`, `Ico.calendar`)
   opens `PAGE_CALENDAR = 9` (`CalendarView`). Two saved settings in
   `DesktopSettings` pick the sources: `calendar_include_watching` (default
@@ -924,11 +1226,63 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `external-player-enabled` is on and saves through
   `settings-save-playback(path)` -> `save_mpv_path` (Gem button). The Gem
   path no longer writes any language fields.
-  The same card edits `subtitle_style` (preset `font_size_sp`
+  The Undertekststil card on the Undertekster sub-page edits
+  `subtitle_style` (preset `font_size_sp`
   16/20/24/28 via `pick_subtitle_size`/`normalize_subtitle_size`, `bold`,
   `outline_enabled`, `shadow_enabled`); those handlers also push the style to
-  the running player with `state.player.apply_subtitle_style`. The card shows
-  its status in `settings-playback-status`.
+  the running player with `state.player.apply_subtitle_style`. Save feedback
+  and errors (also for the mpv path, theme and subtitle style) are shown in
+  `settings-playback-status`, which sits next to the "Indstillinger" heading.
+- Settings sub-pages (`SettingsView` in `app.slint`): the page is split into
+  seven sub-pages picked from a 190 px rail on the left (`SettingsNavRow`,
+  40 px rows; the active one is filled with `Theme.accent` with dark bold
+  text, hover uses `Theme.surface-alt`): Udseende (theme, UI language,
+  description language), Afspilning (Sprog og spor, Afspiller, Video, GPU,
+  Buffer), Undertekster (Undertekstvalg, Undertekststil), Afsnit og spring
+  (Næste afsnit, Spring over), Hjem og kalender, Tjenester (TMDB og MDBList,
+  Floppy, Trakt, Simkl, Addons) and System (Systembakke, Server, Konto, Om). The picked key
+  (`look`, `playback`, `subtitles`, `episodes`, `home`, `services`, `system`)
+  is `SettingsView.section`, bound two-way to `AppWindow.settings-section`
+  (default `"look"`) so it survives leaving the page; `changed section`
+  closes an open language picker (`open-pref = ""`), clears `status-text`
+  (bound two-way to `AppWindow.settings-status`, so a status from the old
+  sub-page does not show on the new one) and scrolls the content back to the
+  top (`settings_scroll.content-y = 0px`). Only the active
+  sub-page's cards are instantiated (`if (root.section == "...") :
+  VerticalLayout`); `root.status-text` stays at the bottom of the scrolled
+  content. Card titles and rail labels come from `L.*` labels set in
+  `apply_labels`: `settings-theme-title`, `settings-lang-tracks`,
+  `settings-player`, `settings-sub-options`, `settings-next-card`,
+  `settings-skip-card`, `settings-api-keys` and the rail labels
+  `settings-appearance`, `settings-playback`, `settings-sec-subtitles`,
+  `settings-sec-episodes`, `settings-sec-home`, `settings-services`,
+  `settings-sec-system`. Every sub-page starts with a short comment in the
+  `app.slint` source (Danish/English name and what it holds). The next-episode
+  switch is `L.next-episode-label` ("Foreslå næste afsnit"/"Suggest next
+  episode") inside the "Næste afsnit" card.
+- Sidebar (`AppSidebar` in `app.slint`): always the 68 px icon rail
+  (`Theme.sidebar-rail`), like the official Nuvio desktop sidebar
+  (`refs/nuvio-desktop-ref` `DesktopHoverSidebar`: the content always starts
+  after the collapsed width and hover opens the sidebar over the page).
+  `AppSidebar.open` is `ta.has-hover || nav-*.hovered || account-ta.has-hover`:
+  Slint reports `has-hover` only on the topmost `TouchArea`, so every
+  `NavButton` exposes `out property <bool> hovered` (its own `TouchArea`) and
+  `ta` covers the rest of the rail (logo, spacer, gaps). While open the hover
+  area is the expanded sidebar (0..192 px), so it stays open until the pointer
+  leaves it. The width animates 180 ms between `Theme.sidebar-rail` (68 px)
+  and `Theme.sidebar-expanded` (192 px) with `clip: true`. `NavButton` has one
+  layout for both states: a fixed 28 px icon slot at the same x (icon centre
+  34 px from the edge, `active` accent bar kept) and a label shown with
+  `show-label: root.open`, so the click and hover targets never move while the
+  sidebar animates (the earlier compact/expanded layouts moved the rows and
+  made the hover flicker). The logo row has a fixed 40 px height, shows only
+  the logo when collapsed and reveals the 22 px wordmark with `overflow:
+  clip` (no elide) as the sidebar opens; the account card keeps the logo
+  circle in place and shows the label and action icon when open. In `AppWindow` the
+  page content is drawn first (`x: Theme.sidebar-rail`, width
+  `parent.width - self.x`) and `AppSidebar` on top, so the hover expansion
+  overlays the page instead of moving it. `home_cols_for_window` uses the
+  68 px rail.
 - Library: `LibraryView` has a search field (`library-query`), a count line
   (`library-summary`: "24 titler" / "Viser 3 af 24") and sort chips
   (`library-sort`: `added` default order, `title` A-Å/A-Z, `year` newest
@@ -954,10 +1308,13 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `detail_extras_tests`, `playback_library_tests`, `playback_lang_tests`; in
   `lib.rs`
   `insights_tests`, `tray_settings_tests`, `descriptions_tests`, `sync_tests`,
-  `continue_tests`, `home_layout_tests`, `calendar_tests`,
+  `continue_tests`, `home_layout_tests`, `calendar_tests`, `live_tv_tests`,
   `subtitle_source_tests`, `playback_language_tests`; plus `mod tests` in
-  `player_assets.rs`, `services.rs`, `floppy.rs`, `video_options.rs`,
-  `updater.rs` and `crates/nuvio-integrations/src/addons.rs`.
+  `player_assets.rs`, `services.rs`, `floppy.rs`, `tracking.rs`,
+  `video_options.rs`, `updater.rs`, `crates/nuvio-integrations/src/addons.rs`,
+  `crates/nuvio-integrations/src/trakt.rs`,
+  `crates/nuvio-integrations/src/simkl.rs` and
+  `crates/nuvio-integrations/src/live_tv.rs`.
 - Context menus: `PosterCard`, `EpisodesList` rows and `ContinueCard` wrap
   their content in Slint's `ContextMenuArea { Menu { MenuItem/MenuSeparator } }`
   (native Windows popup through `muda`, shown synchronously on the Slint
@@ -1131,8 +1488,12 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `libmpv-2.dll`, builds with `NUVIO_EMBED_LIBMPV_PATH`, creates
   `dist/Nuvio-rust-<ver>-windows-x64.zip` (contains `nuvio-rust.exe`,
   `README.md`, `LICENSE`), copies the exe to
-  `dist/Nuvio-rust-<ver>-windows-x64.exe`, and on a tag creates the GitHub
-  Release with both files. On tags it first checks that the `Cargo.toml`
+  `dist/Nuvio-rust-<ver>-windows-x64.exe`, builds the installer
+  `dist/Nuvio-rust-<ver>-windows-x64-setup.exe` from `installer/nuvio-rust.iss`
+  with `/DMyAppVersion=<ver>` (Inno Setup 6 is preinstalled on the GitHub
+  `windows-latest` runner; the step falls back to `choco install innosetup`),
+  and on a tag creates the GitHub Release with all three files. On tags it
+  first checks that the `Cargo.toml`
   version is `YYYY.M.PATCH` and that `v<tag>` matches `[workspace.package]
   version` (a mismatch would make the updater offer the same version again),
   and it builds the release body from the matching `## [<version>]` section
@@ -1163,6 +1524,22 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   public for unauthenticated checks. The `.github/workflows/release.yml`
   assets (`Nuvio-rust-<ver>-windows-x64.exe` and `.zip`) are selected
   automatically; only the exe is needed because libmpv is embedded.
+  `select_windows_asset` skips `-setup.exe`/installer assets and prefers the
+  portable `Nuvio-rust-<ver>-windows-x64.exe`, so the installer attached to
+  the same release is never downloaded for a self-update.
+- Installer (`installer/nuvio-rust.iss`, Inno Setup 6): installs per user
+  (`PrivilegesRequired=lowest`, `DefaultDirName={autopf}\Nuvio-rust`, i.e.
+  `%LOCALAPPDATA%\Programs\Nuvio-rust`) with no admin prompt, so the
+  self-updater can replace `nuvio-rust.exe` in place. It installs
+  `nuvio-rust.exe` and `LICENSE`, adds a Start Menu shortcut and an optional
+  desktop shortcut (task `desktopicon`), launches the app after a normal
+  install (`postinstall`), and shows the wizard in Danish or English
+  (`compiler:Languages\Danish.isl`, `compiler:Default.isl`). User data
+  (`%APPDATA%\NuvioRust`, cache and unpacked libmpv) is left in place on
+  uninstall. The `AppId` GUID identifies the app for upgrades and uninstall
+  and must not change. Compile locally:
+  `ISCC.exe /DMyAppVersion=<version> installer\nuvio-rust.iss` (output goes
+  to `dist/`).
 
 ## Common tasks
 

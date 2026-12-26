@@ -53,6 +53,77 @@ struct MinMaxInfo {
 const MIN_MAIN_W: i32 = 960;
 const MIN_MAIN_H: i32 = 620;
 
+// OPENFILENAMEW for the native file picker (comdlg32 GetOpenFileNameW).
+// Fields are only written from Rust and read by Windows, hence dead_code.
+#[allow(dead_code)]
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: Hwnd,
+    h_instance: isize,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: isize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut core::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_EXPLORER: u32 = 0x0008_0000;
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: Hwnd,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
+}
+
+/// Opens an http(s) URL in the user's default browser.
+pub fn open_url(url: &str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false;
+    }
+    let wide = |text: &str| -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let op = wide("open");
+    let file = wide(url);
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    result > 32
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
@@ -157,6 +228,11 @@ unsafe extern "system" {
 #[link(name = "uxtheme")]
 unsafe extern "system" {
     fn SetWindowTheme(hwnd: Hwnd, sub_app_name: *const u16, sub_id_list: *const u16) -> i32;
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
 }
 
 const GWLP_WNDPROC: i32 = -4;
@@ -431,6 +507,90 @@ pub fn local_date_at(epoch_ms: i64) -> Option<(i32, i32, i32)> {
         return Some((year, month, day));
     }
     Some((local.year as i32, local.month as i32, local.day as i32))
+}
+
+/// Local wall-clock time (hour, minute) for a UTC Unix timestamp in
+/// milliseconds, using the Windows time-zone rules (including daylight
+/// saving) for that moment. Used for the programme times in the TV guide.
+pub fn local_clock_at(epoch_ms: i64) -> Option<(u32, u32)> {
+    let secs = epoch_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = super::civil_from_days(days);
+    let utc = WinSystemTime {
+        year: year as u16,
+        month: month as u16,
+        day_of_week: 0,
+        day: day as u16,
+        hour: (rem / 3600) as u16,
+        minute: ((rem % 3600) / 60) as u16,
+        second: (rem % 60) as u16,
+        milliseconds: 0,
+    };
+    let mut local = WinSystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    if ok == 0 {
+        return None;
+    }
+    Some((local.hour as u32, local.minute as u32))
+}
+
+/// Native open-file dialog for a local M3U/M3U8 playlist. Returns the chosen
+/// path, or None when the user cancels. `all_files` is the localized label of
+/// the "all files" filter entry (for example "Alle filer" / "All files").
+pub fn pick_playlist_file(title: &str, all_files: &str) -> Option<String> {
+    let mut buf = vec![0u16; 4096];
+    let filter_text = format!(
+        "M3U (*.m3u;*.m3u8)\0*.m3u;*.m3u8\0{all_files} (*.*)\0*.*\0\0"
+    );
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let ext_w: Vec<u16> = "m3u".encode_utf16().chain(std::iter::once(0)).collect();
+    let owner = unsafe { GetForegroundWindow() };
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner,
+        h_instance: 0,
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title_w.as_ptr(),
+        flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: ext_w.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 /// Marks new user activity (click, wheel, key, resize, move, or real mouse
@@ -809,7 +969,8 @@ fn sync_player(hwnd: Hwnd) {
     unsafe {
         let bar = BAR_HWND.load(Ordering::SeqCst);
         // Same rules as layout_bar: the bar spans the client area and never
-        // grows taller than the window (a 600 px open menu on a short window).
+        // grows taller than the window (a full-height subtitle menu on a
+        // short window).
         let bh = (BAR_H.load(Ordering::SeqCst) as i32).min(ch.max(80) as i32);
         if bar != 0 && bh > 0 && IsWindow(bar) != 0 && IsWindowVisible(bar) != 0 {
             let bw = (cw as i32).max(200);
@@ -1034,6 +1195,9 @@ fn player_key_action(vk: u32) -> Option<VideoAction> {
         0x1B => Some(VideoAction::Close),
         0x4D => Some(VideoAction::Mute),
         0x4E => Some(VideoAction::NextEpisode),
+        // Live TV channel up/down (ignored during normal playback).
+        0x21 => Some(VideoAction::PrevChannel),
+        0x22 => Some(VideoAction::NextChannel),
         _ => None,
     }
 }

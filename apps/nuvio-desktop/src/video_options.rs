@@ -13,7 +13,7 @@ pub fn snap_cache_mb(value: u32) -> u32 {
     snap_to_preset(value, &CACHE_MB_PRESETS)
 }
 
-/// Lægger en gemt værdi på det nærmeste gyldige forspring i sekunder.
+/// Lægger en gemt værdi på det nærmeste gyldige forudlæsning i sekunder.
 pub fn snap_readahead_secs(value: u32) -> u32 {
     snap_to_preset(value, &READAHEAD_SECS_PRESETS)
 }
@@ -233,7 +233,7 @@ impl VideoOptions {
     }
 
     /// Fælles buffer-optioner til både den indlejrede og den eksterne mpv:
-    /// frem-buffer, tilbage-buffer, forspring for lokale filer og forspring for
+    /// frem-buffer, tilbage-buffer, forudlæsning for lokale filer og forudlæsning for
     /// netværksstreams (`cache-secs` overstyrer `demuxer-readahead-secs`, når
     /// cachen er aktiv).
     pub fn buffer_options(&self) -> [(&'static str, String); 4] {

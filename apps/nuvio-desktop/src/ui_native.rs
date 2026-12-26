@@ -23,6 +23,7 @@ use crate::bridge;
 use nuvio_core::integrations::floppy::{
     FloppyAction, FloppyConnectionSummary, FloppyTarget,
 };
+use nuvio_core::integrations::live_tv::{LiveChannel, LiveGuide, LiveProgramme};
 
 #[cfg(target_os = "windows")]
 #[path = "ui_native_win.rs"]
@@ -45,6 +46,9 @@ mod win {
         0
     }
     pub fn enable_dark_menus() {}
+    pub fn open_url(_url: &str) -> bool {
+        false
+    }
     pub fn install_subclass(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn install_shell_hook(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn hook_bar_window(_hwnd: Hwnd, _tx: super::UiSender) {}
@@ -88,6 +92,12 @@ mod win {
             ms.div_euclid(super::CALENDAR_DAY_MS),
         ))
     }
+    pub fn local_clock_at(_ms: i64) -> Option<(u32, u32)> {
+        None
+    }
+    pub fn pick_playlist_file(_title: &str, _all_files: &str) -> Option<String> {
+        None
+    }
     pub fn focus(_hwnd: Hwnd) {}
     pub fn focus_raw(_hwnd: Hwnd) {}
 }
@@ -102,6 +112,23 @@ const PAGE_SETTINGS: i32 = 6;
 const PAGE_ADDONS: i32 = 7;
 const PAGE_CONTINUE: i32 = 8;
 const PAGE_CALENDAR: i32 = 9;
+const PAGE_LIVE: i32 = 10;
+
+/// Live TV: channel logos are fetched only for this many rows at the top of
+/// the visible list per rebuild (favorites always get one), so a playlist
+/// with thousands of channels does not queue thousands of image downloads.
+/// The channel list and the TV guide are virtualized with a Slint `ListView`.
+const LIVE_LOGO_LIMIT: usize = 250;
+/// TV guide grid: pixels per minute on the time axis (30 min = 90 px, one
+/// hour = 180 px), like TiviMate's half-hour columns.
+const GUIDE_PX_PER_MIN: f32 = 3.0;
+/// TV guide grid: the time axis starts at the local midnight of the current
+/// day (so a programme that started before midnight is cut at the day
+/// start) and runs to the end of the guide data, but at least 24 hours
+/// ahead; rows beyond the data stay empty like in TiviMate.
+const GUIDE_MIN_FUTURE_MS: i64 = 24 * 3600 * 1000;
+const GUIDE_TICK_MS: i64 = 30 * 60 * 1000;
+const LIVE_RECENT_MAX: usize = 100;
 
 /// Kalender page: days shown on each side of today, and the refresh interval
 /// before entering the page asks the addons again (the meta cache keeps the
@@ -119,11 +146,12 @@ const HISTORY_COLS: usize = HISTORY_MAX;
 /// Titles a Home catalog section shows before the last row is completed.
 const HOME_SECTION_BASE_ITEMS: usize = 20;
 /// HomeView layout constants mirrored for the column estimate before
-/// SectionView reports the exact width: sidebar 232 px, HomeView padding
-/// 32 px on each side, 14 px vertical scrollbar and 16 px card spacing.
-const HOME_SIDEBAR_W: f32 = 232.0;
+/// SectionView reports the exact width: the sidebar is always the 68 px
+/// icon rail (it only opens as a hover overlay, which does not move the
+/// page), HomeView padding 32 px on each side and 16 px card spacing. The
+/// vertical scrollbar overlays the content and is not subtracted.
+const HOME_SIDEBAR_W: f32 = 68.0;
 const HOME_PADDING_W: f32 = 64.0;
-const HOME_SCROLLBAR_W: f32 = 14.0;
 const HOME_GRID_GAP: f32 = 16.0;
 
 /// Cards to show in one Home section: at least the first
@@ -157,7 +185,7 @@ fn home_card_w(view_w: f32) -> f32 {
 fn home_cols_for_window(window_w: f32) -> usize {
     let view_w = (window_w - HOME_SIDEBAR_W).max(0.0);
     let card_w = home_card_w(view_w);
-    let content_w = (view_w - HOME_PADDING_W - HOME_SCROLLBAR_W).max(card_w);
+    let content_w = (view_w - HOME_PADDING_W).max(card_w);
     let cols = ((content_w + HOME_GRID_GAP) / (card_w + HOME_GRID_GAP)).floor();
     (cols as usize).max(1)
 }
@@ -171,11 +199,15 @@ fn home_show_counts_change(lengths: impl Iterator<Item = usize>, from: usize, to
         .any(|len| home_section_show_count(len, from) != home_section_show_count(len, to))
 }
 
-/// Auto Sync: the viewer reacts a little after the line starts, so the chosen
-/// subtitle line is aligned 300 ms before the captured time (same as the
-/// official Nuvio player).
-const SUB_AUTO_SYNC_COMPENSATION_MS: i64 = 300;
-const SUB_SYNC_NEAREST_MAX: usize = 5;
+/// Auto Sync lists the subtitle lines within this distance of the captured
+/// time (±5 min, 10 min in total), in playback order. The official desktop
+/// only lists its five nearest lines, which is often too few when the
+/// subtitle is far out of sync.
+const SUB_SYNC_WINDOW_MS: i64 = 300_000;
+/// Upper bound of the Auto Sync cue list.
+const SUB_SYNC_CUE_MAX: usize = 200;
+/// Delay range accepted from Auto Sync and the subtitle delay buttons (ms).
+const SUB_DELAY_LIMIT_MS: i64 = 300_000;
 
 // Next-episode card: logical size at bar scale 1.0 (292 px wide, 62 px tall,
 // 77 px with a status line — the official desktop card's width and content).
@@ -211,6 +243,9 @@ pub(crate) enum VideoAction {
     HoldSpeedStart,
     HoldSpeedEnd,
     DismissNext,
+    /// Live TV: previous/next channel (Page Up / Page Down).
+    PrevChannel,
+    NextChannel,
     Close,
 }
 
@@ -240,7 +275,9 @@ enum BarAct {
     Volume(f64),
     ToggleMenu(i32),
     AudioPicked(String),
+    AudioOutputPicked(String),
     SubtitlePicked(String),
+    SubtitleLangPicked(String),
     SpeedPicked(String),
     SourcesPicked(i32),
     SourcesFilterPicked(String),
@@ -259,6 +296,8 @@ enum BarAct {
     ToggleFullscreen,
     ToggleMaximize,
     NextEpisode,
+    PrevChannel,
+    NextChannel,
     Close,
 }
 
@@ -270,6 +309,19 @@ enum Msg {
     Calendar {
         run_id: u64,
         result: Result<crate::CalendarPayload, String>,
+    },
+    LiveLoaded {
+        run_id: u64,
+        result: Result<crate::LiveLoadResult, String>,
+    },
+    LiveGuide {
+        run_id: u64,
+        result: Result<crate::LiveCatalog, String>,
+    },
+    LiveLink {
+        run_id: u64,
+        channel_id: String,
+        result: Result<(String, HashMap<String, String>), String>,
     },
     SearchAck { seq: u64, result: Result<usize, String> },
     Detail(String, String, Result<Value, String>),
@@ -292,6 +344,11 @@ enum Msg {
     FloppyConnected(Result<FloppyConnectionSummary, String>),
     FloppySynced(Result<crate::floppy::FloppySyncSummary, String>),
     FloppyDiag(u64, Result<FloppyConnectionSummary, String>),
+    TraktAuthStarted(u64, Result<crate::tracking::TraktDeviceStart, String>),
+    TraktAuthDone(u64, Result<String, String>),
+    SimklAuthStarted(u64, Result<crate::tracking::SimklPinStart, String>),
+    SimklAuthDone(u64, Result<String, String>),
+    TrackingSynced(Result<crate::tracking::TrackingSyncSummary, String>),
     LibraryPulled(Result<Vec<Value>, String>),
     LibraryToggled(String, Result<bool, String>),
     ContinueAction(Result<(), String>),
@@ -403,7 +460,7 @@ struct CwCardDto {
     /// "progress" (default), "next" (Next Up) or "done" (finished/caught up).
     #[serde(default)]
     kind: String,
-    /// Air date of a Next Up episode (Unix ms) for the "Udsendes ..." badge.
+    /// Air date of a Next Up episode (Unix ms) for the "Sendes ..." badge.
     #[serde(default)]
     released_ms: Option<i64>,
     /// Unix ms when the finished seed episode was watched (Next Up cards);
@@ -520,6 +577,10 @@ struct TrackDto {
     #[serde(default)]
     selected: bool,
     #[serde(default)]
+    codec: String,
+    #[serde(default)]
+    forced: bool,
+    #[serde(default)]
     external: bool,
 }
 
@@ -563,9 +624,41 @@ struct PlayInfo {
     progress_key: String,
 }
 
+/// Live TV channel being played. While this is set the player is in live
+/// mode: no seek bar, no saved progress, no next episode and no IntroDB.
+/// `Ctl::play` stays `None` during live playback.
+#[derive(Clone)]
+struct LivePlayInfo {
+    channel_id: String,
+}
+
 #[derive(Clone)]
 struct FloppyPlaySession {
     target: FloppyTarget,
+    started: bool,
+    paused: bool,
+}
+
+/// State of one provider card (Trakt or Simkl) in the settings UI.
+#[derive(Clone)]
+enum ProviderStatus {
+    Waiting { code: String, url: String },
+    Connected,
+    Syncing,
+    Synced { watched: usize, resume: usize },
+    Disconnected,
+    Error(String),
+}
+
+/// Active movie/episode playback reported to Trakt and Simkl (start, pause,
+/// resume and stop scrobbles).
+#[derive(Clone)]
+struct TrackPlaySession {
+    content_id: String,
+    content_type: String,
+    title: String,
+    season: Option<i32>,
+    episode: Option<i32>,
     started: bool,
     paused: bool,
 }
@@ -1323,6 +1416,40 @@ fn translate_error_da(msg: &str) -> String {
         "Floppy rejected the request." => Some("Floppy afviste forespørgslen."),
         "Floppy is not configured." => Some("Floppy er ikke forbundet."),
         "Missing Floppy server URL or token." => Some("Skriv Floppy-server og token."),
+        "Enter an M3U URL that starts with http:// or https://." => {
+            Some("Skriv en M3U-URL, der starter med http:// eller https://.")
+        }
+        "Enter an HTTP or HTTPS URL for the server." => {
+            Some("Skriv en HTTP- eller HTTPS-URL til serveren.")
+        }
+        "Invalid Xtream response. Check the credentials." => {
+            Some("Ugyldigt svar fra Xtream. Tjek brugernavn og adgangskode.")
+        }
+        "The server refused the login. Check the username and password." => {
+            Some("Serveren afviste login. Tjek brugernavn og adgangskode.")
+        }
+        "Invalid portal URL." => Some("Ugyldig portal-URL."),
+        "Invalid portal response." => Some("Ugyldigt svar fra portalen."),
+        "Stalker Portal token unavailable." => {
+            Some("Stalker-portalen gav ingen adgangskode (token).")
+        }
+        "Enter an HTTP/HTTPS portal URL and the MAC address." => {
+            Some("Skriv portalens URL og MAC-adressen.")
+        }
+        "Invalid XMLTV guide." => Some("Ugyldig XMLTV-guide."),
+        "Invalid URL." => Some("Ugyldig URL."),
+        "HTTP client unavailable." => Some("HTTP-klienten er ikke tilgængelig."),
+        "Could not fetch the document." => Some("Kunne ikke hente dokumentet."),
+        "The server did not respond in time." => Some("Serveren svarede ikke i tide."),
+        "Could not read the response." => Some("Kunne ikke læse svaret."),
+        "No channels found in the source." => Some("Ingen kanaler fundet i kilden."),
+        "No TV guide URL is set." => Some("Der er ingen TV-guide-URL."),
+        "The channel is no longer in the list." => {
+            Some("Kanalen findes ikke længere på listen.")
+        }
+        "For this HLS manifest, enter the stream URL." => {
+            Some("Dette er en HLS-manifest. Skriv stream-URL'en i stedet.")
+        }
         _ => None,
     };
     if let Some(da) = exact {
@@ -1330,6 +1457,9 @@ fn translate_error_da(msg: &str) -> String {
     }
     if m.to_lowercase().starts_with("password is known to be weak") {
         return "Adgangskoden er for svag. Vælg en stærkere adgangskode.".to_string();
+    }
+    if let Some(rest) = m.strip_prefix("The server returned HTTP ") {
+        return format!("Serveren svarede med HTTP {}", rest.trim_end_matches('.'));
     }
     if let Some(rest) = m.strip_prefix("Failed to open '")
         && let Some((bin, err)) = rest.split_once("': ")
@@ -1644,6 +1774,7 @@ fn load_icons(ico: Ico) {
     ico.set_library(svg(include_bytes!("../ui-native/icons/library.svg")));
     ico.set_continue_watching(svg(include_bytes!("../ui-native/icons/continue.svg")));
     ico.set_calendar(svg(include_bytes!("../ui-native/icons/calendar.svg")));
+    ico.set_live_tv(svg(include_bytes!("../ui-native/icons/live-tv.svg")));
     ico.set_chevron_left(svg(include_bytes!("../ui-native/icons/chevron-left.svg")));
     ico.set_chevron_right(svg(include_bytes!("../ui-native/icons/chevron-right.svg")));
     ico.set_settings(svg(include_bytes!("../ui-native/icons/settings.svg")));
@@ -1713,19 +1844,128 @@ fn format_sub_delay(ms: i64) -> String {
     }
 }
 
-fn nearest_cue_indices(
+/// Auto Sync cue list: the lines within `window_ms` of the captured time,
+/// ordered by playback time so the list reads like the subtitles do. When the
+/// window holds more than `max` lines, the ones closest to the captured time
+/// are kept (still in playback order). With no line inside the window the
+/// closest `max` lines are offered, so the list is never empty.
+fn nearby_cue_indices(
     cues: &[crate::player_assets::SubtitleCueItem],
     captured_ms: i64,
+    window_ms: i64,
     max: usize,
 ) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..cues.len()).collect();
-    order.sort_by_key(|&i| (cues[i].time_ms - captured_ms).abs());
-    order.truncate(max);
+    let mut order: Vec<usize> = (0..cues.len())
+        .filter(|&i| (cues[i].time_ms - captured_ms).abs() <= window_ms)
+        .collect();
+    if order.is_empty() {
+        order = (0..cues.len()).collect();
+    }
+    if order.len() > max {
+        order.sort_by_key(|&i| ((cues[i].time_ms - captured_ms).abs(), cues[i].time_ms));
+        order.truncate(max);
+    }
+    order.sort_by_key(|&i| (cues[i].time_ms, i));
     order
 }
 
+/// Writes the Auto Sync cue rows into the persistent Slint model and returns
+/// `true` when the row set was replaced. When the rows keep the same id,
+/// time and text, only a changed selection flag is written, so picking a
+/// line keeps the list's scroll position and does not re-lay out up to 200
+/// rows; the caller then scrolls the list to the top on a replacement.
+fn update_cue_model(model: &VecModel<CueItem>, items: Vec<CueItem>) -> bool {
+    let same_rows = model.row_count() == items.len()
+        && items.iter().enumerate().all(|(i, it)| {
+            model.row_data(i).is_some_and(|old| {
+                old.id == it.id && old.time == it.time && old.text == it.text
+            })
+        });
+    if !same_rows {
+        model.set_vec(items);
+        return true;
+    }
+    for (i, it) in items.into_iter().enumerate() {
+        if model
+            .row_data(i)
+            .is_some_and(|old| old.selected != it.selected)
+        {
+            model.set_row_data(i, it);
+        }
+    }
+    false
+}
+
+/// Syncs a persistent Slint model with `items` without replacing it: equal
+/// rows at the start and end stay untouched and only the differing middle is
+/// written (`set_row_data`, `insert`, `remove`). Lists that grow while the
+/// user watches (Sources rows, stream cards) therefore keep the existing row
+/// items and the scroll position instead of resetting the whole repeater.
+fn sync_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Vec<T>) {
+    let old_len = model.row_count();
+    let new_len = items.len();
+    let mut pre = 0;
+    while pre < old_len && pre < new_len && model.row_data(pre).as_ref() == Some(&items[pre]) {
+        pre += 1;
+    }
+    if pre == old_len && pre == new_len {
+        return;
+    }
+    let mut suf = 0;
+    while suf < old_len - pre
+        && suf < new_len - pre
+        && model.row_data(old_len - 1 - suf).as_ref() == Some(&items[new_len - 1 - suf])
+    {
+        suf += 1;
+    }
+    let old_mid = old_len - pre - suf;
+    let new_mid = new_len - pre - suf;
+    let common = old_mid.min(new_mid);
+    for idx in pre..pre + common {
+        if model.row_data(idx).as_ref() != Some(&items[idx]) {
+            model.set_row_data(idx, items[idx].clone());
+        }
+    }
+    if new_mid > old_mid {
+        for idx in (pre + common)..(new_len - suf) {
+            model.insert(idx, items[idx].clone());
+        }
+    } else if old_mid > new_mid {
+        for _ in (pre + new_mid)..(old_len - suf) {
+            model.remove(pre + new_mid);
+        }
+    }
+}
+
+/// Delay that moves the picked subtitle line to the captured video time: a
+/// line that starts at `cue_start_ms` must appear later by the difference
+/// (positive delay = later subtitles, matching mpv's `sub-delay`).
 fn auto_sync_delay_ms(captured_ms: i64, cue_start_ms: i64) -> i64 {
-    (captured_ms - cue_start_ms - SUB_AUTO_SYNC_COMPENSATION_MS).clamp(-60_000, 60_000)
+    (captured_ms - cue_start_ms).clamp(-SUB_DELAY_LIMIT_MS, SUB_DELAY_LIMIT_MS)
+}
+
+/// Language a subtitle is grouped under in the subtitle menu: the English
+/// language name in lowercase (`dan`, `da` and `dansk` all become `danish`),
+/// or `__unknown__` when the track has no usable language tag.
+fn subtitle_group_key(raw: &str) -> String {
+    let label = subtitle_language_label(raw, true);
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "unknown" {
+        "__unknown__".to_string()
+    } else {
+        lower
+    }
+}
+
+/// Sort order of the language rows: Danish first and English second (the app
+/// targets Danish users), the rest alphabetically, unknown languages last.
+fn subtitle_group_rank(key: &str, label: &str) -> (u8, String) {
+    match key {
+        "danish" => (0, String::new()),
+        "english" => (1, String::new()),
+        "__unknown__" => (3, String::new()),
+        _ => (2, label.to_lowercase()),
+    }
 }
 
 /// All playback language choices as `(canonical code, English name, Danish
@@ -1964,10 +2204,34 @@ fn subtitle_language_label(raw: &str, en: bool) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let key = trimmed.to_ascii_lowercase().replace('_', "-");
+    let mut key = trimmed.to_ascii_lowercase().replace('_', "-");
+    // Region subtags (en-US, da-DK, es-MX, es-419) name the same language as
+    // their base code. Regional variants with their own label (Portuguese
+    // (BR), Spanish (Latin America), Chinese Simplified/Traditional) and
+    // script subtags such as zh-Hant keep their key.
+    let region_specific = matches!(
+        key.as_str(),
+        "pt-br"
+            | "es-419"
+            | "es-la"
+            | "es-lat"
+            | "zh-cn"
+            | "zh-tw"
+            | "zh-hk"
+            | "chi-cn"
+            | "chi-tw"
+    );
+    if !region_specific
+        && let Some((base, region)) = key.split_once('-')
+        && !base.is_empty()
+        && ((region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit())))
+    {
+        key = base.to_string();
+    }
     let name = match key.as_str() {
-        "da" | "dan" | "dansk" => pick(en, "Danish", "Dansk"),
-        "en" | "eng" | "english" => pick(en, "English", "Engelsk"),
+        "da" | "dan" | "dansk" | "danish" => pick(en, "Danish", "Dansk"),
+        "en" | "eng" | "english" | "engelsk" => pick(en, "English", "Engelsk"),
         "nb" | "nob" | "nor" | "no" | "norsk" => pick(en, "Norwegian", "Norsk"),
         "sv" | "swe" | "svensk" => pick(en, "Swedish", "Svensk"),
         "fi" | "fin" => pick(en, "Finnish", "Finsk"),
@@ -2024,10 +2288,10 @@ fn subtitle_language_label(raw: &str, en: bool) -> String {
         "vi" | "vie" => pick(en, "Vietnamese", "Vietnamesisk"),
         "ja" | "jpn" => pick(en, "Japanese", "Japansk"),
         "ko" | "kor" => pick(en, "Korean", "Koreansk"),
-        "zh" | "zho" | "chi" | "zh-cn" | "zhs" | "chi-cn" => {
+        "zh" | "zho" | "chi" | "zh-cn" | "zhs" | "chi-cn" | "zh-hans" => {
             pick(en, "Chinese (Simplified)", "Kinesisk (forenklet)")
         }
-        "zh-tw" | "zh-hk" | "zht" | "chi-tw" => {
+        "zh-tw" | "zh-hk" | "zht" | "chi-tw" | "zh-hant" => {
             pick(en, "Chinese (Traditional)", "Kinesisk (traditionelt)")
         }
         "zhc" | "yue" => pick(en, "Chinese (Cantonese)", "Kinesisk (kantonesisk)"),
@@ -2052,7 +2316,15 @@ fn subtitle_language_label(raw: &str, en: bool) -> String {
         "ne" | "nep" => pick(en, "Nepali", "Nepalesisk"),
         "si" | "sin" => pick(en, "Sinhala", "Singalesisk"),
         "und" | "unknown" => pick(en, "Unknown", "Ukendt"),
-        _ => return trimmed.to_uppercase(),
+        _ => {
+            // Full language names from addon metadata ("Spanish", "Spansk").
+            if let Some(&(_, english, danish)) = PLAYBACK_LANGUAGES.iter().find(|(_, en_name, da_name)| {
+                key.eq_ignore_ascii_case(en_name) || key.eq_ignore_ascii_case(da_name)
+            }) {
+                return pick(en, english, danish).to_string();
+            }
+            return trimmed.to_uppercase();
+        }
     };
     name.to_string()
 }
@@ -2069,13 +2341,28 @@ fn fnv1a(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+/// Content signature of the Audio menu's output chips: the device list and
+/// the device mpv uses now.
+fn audio_output_snapshot_sig(outputs: &[(String, String)], device: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (name, label) in outputs {
+        fnv1a(&mut h, name.as_bytes());
+        fnv1a(&mut h, &[0]);
+        fnv1a(&mut h, label.as_bytes());
+        fnv1a(&mut h, &[0]);
+    }
+    fnv1a(&mut h, device.as_bytes());
+    h
+}
+
 /// Hashes the track fields that the player menu shows.
 fn fnv_tracks(h: &mut u64, tracks: &[TrackDto]) {
     for t in tracks {
         fnv1a(h, &t.id.to_le_bytes());
         fnv1a(h, t.title.as_bytes());
         fnv1a(h, t.lang.as_bytes());
-        fnv1a(h, &[t.selected as u8, t.external as u8]);
+        fnv1a(h, t.codec.as_bytes());
+        fnv1a(h, &[t.selected as u8, t.external as u8, t.forced as u8]);
     }
 }
 
@@ -3100,7 +3387,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_gpu_auto(t("Automatisk", "Automatic"));
     l.set_settings_buffer(t("Buffer", "Buffer"));
     l.set_buffer_size(t("Størrelse", "Size"));
-    l.set_buffer_readahead(t("Forspring", "Read-ahead"));
+    l.set_buffer_readahead(t("Forudlæsning", "Read-ahead"));
     l.set_buffer_note(t(
         "Hvor meget video afspilleren henter på forhånd. En større buffer giver mere ro på ustabilt netværk, men bruger mere hukommelse. Til 4K med høj datatakt (remux) anbefales 384 MB eller 768 MB. Gælder næste afspilning.",
         "How much video the player fetches ahead. A larger buffer is steadier on unstable networks but uses more memory. For high-bitrate 4K (remux), 384 MB or 768 MB is recommended. Applies to the next playback.",
@@ -3136,8 +3423,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_services_mdblist_key_placeholder(t("MDBList API-nøgle", "MDBList API key"));
     l.set_settings_playback(t("Afspilning", "Playback"));
     l.set_playback_note(t(
-        "Sprog og adfærd i afspilleren. Vælg sprog i listerne; de gemmes straks. Alt gælder næste afspilning.",
-        "Language and behaviour in the player. Choose languages in the lists; they save at once. Everything applies to the next playback.",
+        "Vælg sprog til lyd og undertekster. De gemmes straks og gælder næste afspilning.",
+        "Choose languages for audio and subtitles. They save at once and apply to the next playback.",
     ));
     l.set_pref_audio_label(t("Lydsprog (første valg)", "Audio language (first choice)"));
     l.set_pref_sub_label(t("Undertekstsprog (første valg)", "Subtitle language (first choice)"));
@@ -3179,6 +3466,18 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_sub_font_arial(t("Arial", "Arial"));
     l.set_sub_font_verdana(t("Verdana", "Verdana"));
     l.set_settings_appearance(t("Udseende", "Appearance"));
+    // Settings sub-pages: card titles and rail labels.
+    l.set_settings_theme_title(t("Tema", "Theme"));
+    l.set_settings_lang_tracks(t("Sprog og spor", "Languages & tracks"));
+    l.set_settings_player(t("Afspiller", "Player"));
+    l.set_settings_sub_options(t("Undertekstvalg", "Subtitle options"));
+    l.set_settings_next_card(t("Næste afsnit", "Next episode"));
+    l.set_settings_skip_card(t("Spring over", "Skip"));
+    l.set_settings_api_keys(t("TMDB og MDBList", "TMDB and MDBList"));
+    l.set_settings_sec_subtitles(t("Undertekster", "Subtitles"));
+    l.set_settings_sec_episodes(t("Afsnit og spring", "Episodes & skip"));
+    l.set_settings_sec_home(t("Hjem og kalender", "Home & calendar"));
+    l.set_settings_sec_system(t("System", "System"));
     l.set_settings_theme_note(t(
         "Tema til baggrund og accentfarve. AMOLED gør baggrunden helt sort.",
         "Theme for background and accent color. AMOLED makes the background pure black.",
@@ -3199,7 +3498,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_video_output_label(t("Videoudgang", "Video output"));
     l.set_video_output_gpu_next(t("gpu-next", "gpu-next"));
     l.set_video_output_gpu(t("gpu", "gpu"));
-    l.set_video_downmix_label(t("Mix til stereo", "Downmix to stereo"));
+    l.set_video_downmix_label(t("Nedmix til stereo", "Downmix to stereo"));
     l.set_video_downmix_note(t(
         "Mixer alle lydspor ned til to kanaler (stereo).",
         "Mixes all audio tracks down to two channels (stereo).",
@@ -3229,7 +3528,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Fjerner fx [lydeffekter] og (musik) fra undertekster.",
         "Removes e.g. [sound effects] and (music) from subtitles.",
     ));
-    l.set_next_episode_label(t("Næste afsnit", "Next episode"));
+    l.set_next_episode_label(t("Foreslå næste afsnit", "Suggest next episode"));
     l.set_next_episode_note(t(
         "Vis kort og knap til næste afsnit sidst i et afsnit.",
         "Show the next-episode card and button at the end of an episode.",
@@ -3243,7 +3542,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_threshold_min1(t("1 min før slut", "1 min before end"));
     l.set_threshold_min2(t("2 min før slut", "2 min before end"));
     l.set_threshold_min3(t("3 min før slut", "3 min before end"));
-    l.set_still_watching_label(t("Husker du stadig ser du?", "Still watching?"));
+    l.set_still_watching_label(t("Ser du stadig?", "Still watching?"));
     l.set_still_watching_note(t(
         "Spørg efter flere automatisk afspillede afsnit og stop, hvis du ikke svarer.",
         "Ask after several auto-played episodes and stop if you do not answer.",
@@ -3333,8 +3632,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_addons_configurable(t("Kan konfigureres", "Configurable"));
     l.set_settings_floppy(t("Floppy", "Floppy"));
     l.set_settings_floppy_note(t(
-        "Synkroniser set-status og fortsæt-positioner med din Floppy-server. Brug et app-token fra Floppy under Indstillinger → Integrationer.",
-        "Sync watched state and resume positions with your Floppy server. Use an app token from Floppy under Settings → Integrations.",
+        "Synkroniser set-status og positioner i Fortsæt med din Floppy-server. Brug et app-token fra Floppy under Indstillinger → Tjenester.",
+        "Sync watched state and resume positions with your Floppy server. Use an app token from Floppy under Settings → Services.",
     ));
     l.set_floppy_url_placeholder(t("https://floppy.eksempel.dk", "https://floppy.example.com"));
     l.set_floppy_token_placeholder(t("App-token (flp_…)", "App token (flp_…)"));
@@ -3350,6 +3649,95 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Token er gemt og skjult",
         "Token is saved and hidden",
     ));
+    // Trakt and Simkl
+    l.set_settings_trakt(t("Trakt", "Trakt"));
+    l.set_settings_trakt_note(t(
+        "Synkroniser set-status, positioner i Fortsæt og scrobble til Trakt. Opret en API-app på trakt.tv/oauth/applications og indsæt Client ID og Client Secret her. Client Secret vises ikke igen efter forbindelsen.",
+        "Sync watched state, resume positions and scrobbles with Trakt. Create an API app on trakt.tv/oauth/applications and paste the Client ID and Client Secret here. The Client Secret is not shown again after connecting.",
+    ));
+    l.set_settings_simkl(t("Simkl", "Simkl"));
+    l.set_settings_simkl_note(t(
+        "Synkroniser set-status, positioner i Fortsæt og scrobble til Simkl. Opret en app på simkl.com og indsæt Client ID her.",
+        "Sync watched state, resume positions and scrobbles with Simkl. Create an app on simkl.com and paste the Client ID here.",
+    ));
+    l.set_trakt_client_id_placeholder(t("Client ID", "Client ID"));
+    l.set_trakt_client_secret_placeholder(t("Client Secret", "Client Secret"));
+    l.set_trakt_redirect_placeholder(t("Redirect URI (valgfri)", "Redirect URI (optional)"));
+    l.set_simkl_client_id_placeholder(t("Client ID", "Client ID"));
+    l.set_trakt_connect(t("Forbind", "Connect"));
+    l.set_simkl_connect(t("Forbind", "Connect"));
+    l.set_tracking_sync(t("Synkroniser nu", "Sync now"));
+    l.set_tracking_disconnect(t("Afbryd", "Disconnect"));
+    l.set_tracking_connected(t("Forbundet", "Connected"));
+    l.set_tracking_not_connected(t("Ikke forbundet", "Not connected"));
+    l.set_tracking_connecting(t("Forbinder…", "Connecting…"));
+    l.set_tracking_connection_error(t("Forbindelsesfejl", "Connection error"));
+    l.set_tracking_code_label(t(
+        "Indtast denne kode i browseren for at forbinde:",
+        "Enter this code in the browser to connect:",
+    ));
+    l.set_tracking_open_browser(t("Åbn browser", "Open browser"));
+    l.set_tracking_cancel(t("Annuller", "Cancel"));
+    l.set_tracking_account_label(t("Konto", "Account"));
+    l.set_tracking_scrobble_label(t("Scrobble under afspilning", "Scrobble while playing"));
+    l.set_tracking_scrobble_note(t(
+        "Sender start, pause og stop til tjenesten, så det du ser, bliver registreret.",
+        "Sends start, pause and stop to the service so what you watch is recorded.",
+    ));
+    l.set_tracking_watched_label(t("Synkroniser set-historik", "Sync watched history"));
+    l.set_tracking_watched_note(t(
+        "Henter set-status fra tjenesten og sender dine markeringer og automatiske markeringer tilbage.",
+        "Pulls watched state from the service and pushes your marks and automatic marks back.",
+    ));
+    l.set_tracking_progress_label(t("Synkroniser positioner i Fortsæt", "Sync resume positions"));
+    l.set_tracking_progress_note(t(
+        "Henter afspilningspositioner fra tjenesten ind i Fortsæt.",
+        "Pulls playback positions from the service into Continue watching.",
+    ));
+    // Live TV
+    l.set_nav_live(t("Live TV", "Live TV"));
+    l.set_live_source_m3u(t("M3U", "M3U"));
+    l.set_live_source_xtream(t("Xtream", "Xtream"));
+    l.set_live_source_stalker(t("Stalker Portal", "Stalker Portal"));
+    l.set_live_m3u_title(t("M3U-playliste", "M3U playlist"));
+    l.set_live_m3u_desc(t(
+        "Indtast en M3U-URL for at hente dine live-kanaler. Du kan også vælge en lokal M3U-fil.",
+        "Enter an M3U URL to load your live channels. You can also choose a local M3U file.",
+    ));
+    l.set_live_m3u_hint(t(
+        "https://eksempel.dk/playliste.m3u",
+        "https://example.com/playlist.m3u",
+    ));
+    l.set_live_guide_hint(t("XMLTV-guide-URL (valgfri)", "XMLTV guide URL (optional)"));
+    l.set_live_xtream_url_label(t("Server-URL", "Server URL"));
+    l.set_live_xtream_url_hint(t("http://server.dk:8080", "http://server.example:8080"));
+    l.set_live_xtream_user_label(t("Brugernavn", "Username"));
+    l.set_live_xtream_pass_label(t("Adgangskode", "Password"));
+    l.set_live_stalker_url_label(t("Portal-URL", "Portal URL"));
+    l.set_live_stalker_url_hint(t("http://portal.dk:8080/c/", "http://portal.example:8080/c/"));
+    l.set_live_stalker_mac_label(t("MAC-adresse", "MAC address"));
+    l.set_live_stalker_mac_hint(t("00:1A:79:00:00:00", "00:1A:79:00:00:00"));
+    l.set_live_stalker_user_label(t("Brugernavn (valgfrit)", "Username (optional)"));
+    l.set_live_stalker_pass_label(t("Adgangskode (valgfrit)", "Password (optional)"));
+    l.set_live_load(t("Indlæs kanaler", "Load channels"));
+    l.set_live_choose_file(t("Vælg M3U-fil…", "Choose M3U file…"));
+    l.set_live_loading(t("Indlæser kanaler…", "Loading channels…"));
+    l.set_live_loading_guide(t("Indlæser TV-guide…", "Loading TV guide…"));
+    l.set_live_edit_source(t("Skift kilde", "Change source"));
+    l.set_live_cancel_edit(t("Annuller", "Cancel"));
+    l.set_live_disconnect(t("Afbryd", "Disconnect"));
+    l.set_live_guide(t("TV-guide", "TV guide"));
+    l.set_live_channels(t("Kanaler", "Channels"));
+    l.set_live_search_placeholder(t("Søg kanal…", "Search channels…"));
+    l.set_live_no_guide(t(
+        "Ingen programdata. Tilføj en XMLTV-guide-URL under kilden.",
+        "No programme data. Add an XMLTV guide URL in the source settings.",
+    ));
+    l.set_live_no_info(t("Ingen programinformation", "No programme information"));
+    l.set_live_now(t("Nu", "Now"));
+    l.set_live_next(t("Derefter", "Next"));
+    l.set_live_playing(t("Spiller", "Playing"));
+    l.set_live_play(t("Afspil", "Play"));
 }
 
 /// Window title of the player bar (shown in Alt+Tab and the taskbar).
@@ -3369,7 +3757,9 @@ fn player_labels(en: bool) -> PlayerLabels {
         audio: t("Lyd", "Audio"),
         subtitles: t("Tekst", "Subs"),
         audio_title: t("Lydspor", "Audio tracks"),
+        audio_output_title: t("Lydudgang", "Audio output"),
         subtitles_title: t("Undertekster", "Subtitles"),
+        subtitle_languages: t("Sprog", "Languages"),
         speed_title: t("Afspilningshastighed", "Playback speed"),
         sources: t("Kilder", "Sources"),
         sources_title: t("Kilder", "Sources"),
@@ -3389,10 +3779,11 @@ fn player_labels(en: bool) -> PlayerLabels {
         capture: t("Fang linje", "Capture"),
         chapters: t("Kapitler", "Chapters"),
         chapters_title: t("Kapitler", "Chapters"),
-        still_watching_title: t("Husker du stadig ser du?", "Are you still watching?"),
+        still_watching_title: t("Ser du stadig?", "Are you still watching?"),
         still_watching_text: t("Afspilningen stopper om", "Playback stops in"),
         still_watching_continue: t("Fortsæt", "Continue"),
         still_watching_exit: t("Afslut", "Exit"),
+        live: t("LIVE", "LIVE"),
     }
 }
 
@@ -3522,6 +3913,14 @@ struct Ctl {
     floppy_status_src: Option<FloppyStatus>,
     floppy_conn_diag: Option<FloppyConnectionSummary>,
     floppy_diag_gen: u64,
+    trakt_status_src: Option<ProviderStatus>,
+    simkl_status_src: Option<ProviderStatus>,
+    tracking_syncing: bool,
+    tracking_last_auto_ms: u64,
+    tracking_gen: u64,
+    tracking_cancel: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    tracking_tasks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    track_play: Option<TrackPlaySession>,
     // app update (GitHub releases)
     update_info: Option<crate::updater::AppUpdateInfo>,
     update_checking: bool,
@@ -3563,6 +3962,43 @@ struct Ctl {
     sources_status: String,
     sources_scroll_row: i32,
     sources_scroll_tick: i32,
+    /// Persistent Slint models for the Sources menu rows and provider chips,
+    /// synced in place so addon replies do not reset the repeater and scroll.
+    sources_model: Rc<VecModel<SourceItem>>,
+    source_filters_model: Rc<VecModel<StreamCat>>,
+    // live tv
+    live_catalog: crate::LiveCatalog,
+    live_loaded: bool,
+    live_loading: bool,
+    live_guide_loading: bool,
+    live_show_guide: bool,
+    live_editing: bool,
+    live_status: String,
+    live_status_error: bool,
+    /// Active filter key: "" = all, "fav:", "rec:" or "grp:<group>".
+    live_filter: String,
+    live_query: String,
+    live_gen: u64,
+    live_link_gen: u64,
+    live_model: Rc<VecModel<LiveChannelItem>>,
+    live_urls: Vec<Option<String>>,
+    live_filters_model: Rc<VecModel<LiveFilterItem>>,
+    live_guide_model: Rc<VecModel<LiveGuideRow>>,
+    live_guide_urls: Vec<Option<String>>,
+    live_ruler_model: Rc<VecModel<LiveRulerTick>>,
+    /// Local midnight (unix ms) that the current guide grid starts from;
+    /// 0 before the first build.
+    live_guide_origin: i64,
+    /// Bumped after every guide rebuild so the Slint grid applies the scroll
+    /// jump or origin shift once.
+    live_guide_rev: i32,
+    /// Minute (unix ms / 60000) of the last minute-based Live TV rebuild;
+    /// 0 before the first one.
+    live_minute: i64,
+    /// Channel ids of the rows currently shown (filter + search order);
+    /// channel up/down in the player zaps through this list.
+    live_visible_ids: Vec<String>,
+    live_play: Option<LivePlayInfo>,
     // player
     play: Option<PlayInfo>,
     player_active: bool,
@@ -3577,8 +4013,19 @@ struct Ctl {
     player_speed: f64,
     player_audio: Vec<TrackDto>,
     player_subs: Vec<TrackDto>,
+    /// Audio output chips of the Audio menu: `(mpv device name, label)`
+    /// from the running player and the device mpv uses now (`auto` or a
+    /// name). Refreshed when the Audio menu opens and after a pick.
+    audio_outputs: Vec<(String, String)>,
+    audio_output_device: String,
+    audio_output_sig: u64,
     external_sub_selected: Option<usize>,
     addon_subs: Vec<AddonSubDto>,
+    /// True while the addon subtitle lookup for the current playback runs.
+    addon_subs_loading: bool,
+    /// Language row picked in the subtitle menu; empty follows the selected
+    /// subtitle's language, `__off__` is the "Off" row.
+    sub_lang_key: String,
     active_play_headers: Option<HashMap<String, String>>,
     subs_gen: u64,
     player_menu: i32,
@@ -3627,6 +4074,12 @@ struct Ctl {
     sync_applied_ms: Option<i64>,
     sync_selected_cue: Option<usize>,
     sync_cues: Vec<crate::player_assets::SubtitleCueItem>,
+    /// Persistent Slint model for the Auto Sync cue rows: updated in place so
+    /// picking a line keeps the list's scroll position.
+    sync_cues_model: Rc<VecModel<CueItem>>,
+    /// Bumped when the cue row set is replaced (not on a pick); the Slint
+    /// cue list watches it and jumps back to the top.
+    sync_cues_reset_tick: i32,
     bar_visible: bool,
     /// The bar was revealed by hovering the player while another app is active.
     inactive_bar: bool,
@@ -3831,19 +4284,19 @@ fn format_short_date(en: bool, day: i64, today: i64) -> String {
     }
 }
 
-/// "Udsendes 21. jan. 2027" ("Airs 21 Jan 2027") style label for an upcoming
+/// "Sendes 21. jan. 2027" ("Airs 21 Jan 2027") style label for an upcoming
 /// episode; None when the air date is already past.
 fn cw_airs_label(en: bool, release_day: i64, today: i64) -> Option<String> {
     let days = release_day - today;
     let text = match days {
         ..0 => return None,
-        0 => pick(en, "Airs today", "Udsendes i dag").to_string(),
-        1 => pick(en, "Airs tomorrow", "Udsendes i morgen").to_string(),
+        0 => pick(en, "Airs today", "Sendes i dag").to_string(),
+        1 => pick(en, "Airs tomorrow", "Sendes i morgen").to_string(),
         2..=7 => {
             if en {
                 format!("Airs in {days} days")
             } else {
-                format!("Udsendes om {days} dage")
+                format!("Sendes om {days} dage")
             }
         }
         _ => {
@@ -3851,7 +4304,7 @@ fn cw_airs_label(en: bool, release_day: i64, today: i64) -> Option<String> {
             if en {
                 format!("Airs {date}")
             } else {
-                format!("Udsendes {date}")
+                format!("Sendes {date}")
             }
         }
     };
@@ -3861,7 +4314,7 @@ fn cw_airs_label(en: bool, release_day: i64, today: i64) -> Option<String> {
 /// Top-right badge for a Continue card: text and tone. Progress cards show
 /// the time left (no badge when the duration is unknown, never a watched
 /// percentage), Next Up cards show "Nyt afsnit"/"Ny sæson" for a release
-/// alert, "Udsendes ..." for an upcoming air date or "Næste"/"Next Up", and
+/// alert, "Sendes ..." for an upcoming air date or "Næste"/"Next Up", and
 /// finished cards show "Set"/"Watched". `release_day` is the next episode's
 /// UTC calendar day (see `utc_day_of`).
 fn cw_badge(
@@ -4007,6 +4460,12 @@ impl Ctl {
                 self.t("Tilføj en addon for at få kataloger.", "Add an addon to get catalogs.")
             };
             self.app.global::<L>().set_home_empty_body(shared(&body));
+        }
+        if !self.live_catalog.channels.is_empty() {
+            self.rebuild_live_channels();
+            if self.live_show_guide {
+                self.rebuild_live_guide(false);
+            }
         }
         self.render_floppy_status();
         self.refresh_update_ui();
@@ -4156,6 +4615,29 @@ impl Ctl {
                 // addon logos: rebuild the row once the logo image is ready
                 if self.addon_logos.iter().any(|u| u.as_deref() == Some(url)) {
                     self.rebuild_addons();
+                }
+                // live tv channel logos: patch the rows in place in both the
+                // channel list and the guide (keeps the ListView scroll
+                // positions and the visible programme blocks).
+                for (i, u) in self.live_urls.iter().enumerate() {
+                    if u.as_deref() == Some(url)
+                        && let Some(mut item) = self.live_model.row_data(i)
+                        && !item.has_image
+                    {
+                        item.image = image.clone();
+                        item.has_image = true;
+                        self.live_model.set_row_data(i, item);
+                    }
+                }
+                for (i, u) in self.live_guide_urls.iter().enumerate() {
+                    if u.as_deref() == Some(url)
+                        && let Some(mut item) = self.live_guide_model.row_data(i)
+                        && !item.has_image
+                    {
+                        item.image = image.clone();
+                        item.has_image = true;
+                        self.live_guide_model.set_row_data(i, item);
+                    }
                 }
                 // evict least recently used images when the cache gets big
                 if self.images.len() > 360 {
@@ -5069,7 +5551,7 @@ impl Ctl {
             String::new()
         } else if self.calendar_series.is_empty() && self.calendar_unresolved > 0 {
             self.t(
-                "Kunne ikke hente udsendelsesdatoer for dine serier. Tjek internetforbindelsen og dine addons, og prøv igen.",
+                "Kunne ikke hente datoer for kommende afsnit. Tjek internetforbindelsen og dine addons, og prøv igen.",
                 "Could not load air dates for your series. Check your internet connection and addons, then try again.",
             )
         } else {
@@ -5213,6 +5695,1283 @@ impl Ctl {
         self.calendar_include_library = settings.calendar_include_library;
         self.app.set_calendar_include_watching(self.calendar_include_watching);
         self.app.set_calendar_include_library(self.calendar_include_library);
+    }
+
+    // ----- live tv -----
+
+    /// Called when the Live TV page opens. Loads the saved catalog for the
+    /// active profile once per session/profile and shows the channel list or
+    /// the source form (when no source is saved yet).
+    fn enter_live_page(&mut self) {
+        if !self.live_loaded {
+            self.load_live_from_store();
+        } else {
+            self.update_live_page();
+        }
+    }
+
+    /// Loads the saved Live TV catalog and fills the source form from it.
+    /// Does not start any network work.
+    fn load_live_from_store(&mut self) {
+        let state = crate::bridge::state_ref();
+        self.live_catalog = crate::load_live_catalog(&state.kv);
+        self.live_loaded = true;
+        self.live_filter.clear();
+        self.live_query.clear();
+        self.live_show_guide = false;
+        self.live_editing = false;
+        self.live_loading = false;
+        self.live_guide_loading = false;
+        self.live_status.clear();
+        self.live_status_error = false;
+        self.fill_live_form();
+        self.update_live_page();
+    }
+
+    /// Clears the per-profile Live TV state (sign-out / profile switch).
+    fn reset_live_state(&mut self) {
+        self.live_gen = self.live_gen.wrapping_add(1);
+        self.live_link_gen = self.live_link_gen.wrapping_add(1);
+        self.live_catalog = crate::LiveCatalog::default();
+        self.live_loaded = false;
+        self.live_loading = false;
+        self.live_guide_loading = false;
+        self.live_show_guide = false;
+        self.live_editing = false;
+        self.live_filter.clear();
+        self.live_query.clear();
+        self.live_status.clear();
+        self.live_status_error = false;
+        if !self.player_active {
+            self.live_play = None;
+        }
+        self.live_urls.clear();
+        self.live_visible_ids.clear();
+        self.live_guide_urls.clear();
+        self.live_model.set_vec(Vec::new());
+        self.live_filters_model.set_vec(Vec::new());
+        self.live_guide_model.set_vec(Vec::new());
+        self.live_ruler_model.set_vec(Vec::new());
+        self.live_guide_origin = 0;
+        self.live_minute = 0;
+        self.app.set_live_guide_total_w(0.0);
+        self.app.set_live_guide_now_x(0.0);
+        self.app.set_live_guide_now_label(shared(""));
+        self.app.set_live_guide_jump(-1.0);
+        self.app.set_live_guide_shift(0.0);
+        self.app.set_live_has_source(false);
+        self.app.set_live_show_form(false);
+        self.app.set_live_loading(false);
+        self.app.set_live_guide_loading(false);
+        self.app.set_live_show_guide(false);
+        self.app.set_live_status(shared(""));
+        self.app.set_live_status_error(false);
+        self.app.set_live_count_text(shared(""));
+        self.app.set_live_source_badge(shared(""));
+        self.app.set_live_file_name(shared(""));
+        self.app.set_live_empty_text(shared(""));
+        self.app.set_live_guide_empty(shared(""));
+    }
+
+    /// Mirrors the saved source fields into the source form properties.
+    fn fill_live_form(&mut self) {
+        let provider = match self.live_catalog.source_type.as_str() {
+            "xtream" => "xtream",
+            "stalker" => "stalker",
+            _ => "m3u",
+        };
+        let file_name = if self.live_catalog.source_type == "m3u"
+            && !self.live_catalog.m3u_local_name.is_empty()
+            && self.live_catalog.m3u_url.is_empty()
+        {
+            format!(
+                "{} {}",
+                self.t("Fil:", "File:"),
+                self.live_catalog.m3u_local_name
+            )
+        } else {
+            String::new()
+        };
+        let cat = &self.live_catalog;
+        self.app.set_live_url(shared(&cat.m3u_url));
+        self.app.set_live_guide_url(shared(&cat.m3u_guide));
+        self.app.set_live_xtream_url(shared(&cat.xtream_url));
+        self.app.set_live_xtream_user(shared(&cat.xtream_user));
+        self.app.set_live_xtream_pass(shared(&cat.xtream_pass));
+        self.app.set_live_stalker_url(shared(&cat.stalker_url));
+        self.app.set_live_stalker_mac(shared(&cat.stalker_mac));
+        self.app.set_live_stalker_user(shared(&cat.stalker_user));
+        self.app.set_live_stalker_pass(shared(&cat.stalker_pass));
+        self.app.set_live_provider(shared(provider));
+        self.app.set_live_file_name(shared(&file_name));
+    }
+
+    /// Pushes the catalog-derived state (source badge, form/list/guide switch,
+    /// loading and status) to Slint and rebuilds the visible channel list.
+    fn update_live_page(&mut self) {
+        let has_source = !self.live_catalog.channels.is_empty();
+        let badge = match self.live_catalog.source_type.as_str() {
+            "m3u" => "M3U",
+            "xtream" => "Xtream",
+            "stalker" => "Stalker",
+            _ => "",
+        };
+        self.app.set_live_has_source(has_source);
+        self.app.set_live_source_badge(shared(badge));
+        self.app.set_live_show_form(self.live_editing && has_source);
+        self.app.set_live_loading(self.live_loading);
+        self.app.set_live_guide_loading(self.live_guide_loading);
+        self.app.set_live_show_guide(self.live_show_guide && has_source);
+        self.app.set_live_status(shared(&self.live_status));
+        self.app.set_live_status_error(self.live_status_error);
+        self.app.set_live_search(shared(&self.live_query));
+        self.rebuild_live_channels();
+        if self.live_show_guide && has_source {
+            self.rebuild_live_guide(true);
+        }
+    }
+
+    fn set_live_status(&mut self, text: String, error: bool) {
+        self.live_status = text;
+        self.live_status_error = error;
+        self.app.set_live_status(shared(&self.live_status));
+        self.app.set_live_status_error(error);
+    }
+
+    fn save_live(&mut self) {
+        let state = crate::bridge::state_ref();
+        if let Err(e) = crate::save_live_catalog(&state.kv, &self.live_catalog) {
+            self.set_live_status(self.err(&e), true);
+        }
+    }
+
+    fn live_count_label(&self, shown: usize, total: usize) -> String {
+        if shown == total {
+            if total == 1 {
+                self.t("1 kanal", "1 channel")
+            } else {
+                self.t(&format!("{total} kanaler"), &format!("{total} channels"))
+            }
+        } else {
+            self.t(
+                &format!("{shown} af {total} kanaler"),
+                &format!("{shown} of {total} channels"),
+            )
+        }
+    }
+
+    /// "HH:MM" in local time for a unix ms timestamp (UTC fallback).
+    fn live_local_hhmm(ms: i64) -> String {
+        let (h, m) = win::local_clock_at(ms).unwrap_or_else(|| {
+            let secs = ms.div_euclid(1000);
+            let rem = secs.rem_euclid(86_400);
+            ((rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+        });
+        format!("{h:02}:{m:02}")
+    }
+
+    /// Guide programmes for a channel: matched by tvg-id/EPG id first, then
+    /// by the channel name alias that XMLTV `display-name` entries provide.
+    fn live_programmes_for<'a>(guide: &'a LiveGuide, ch: &LiveChannel) -> &'a [LiveProgramme] {
+        let epg = ch.epg.trim();
+        guide
+            .get(epg)
+            .filter(|l| !l.is_empty())
+            .or_else(|| guide.get(ch.name.trim()).filter(|l| !l.is_empty()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Channels shown for the active filter and search text, in playlist
+    /// order (newest first for the recents filter). Shared by the channel
+    /// list and the TV guide grid.
+    fn live_visible_channels<'a>(
+        catalog: &'a crate::LiveCatalog,
+        fav_set: &HashSet<&str>,
+        recent_set: &HashSet<&str>,
+        filter: &str,
+        query: &str,
+    ) -> Vec<&'a LiveChannel> {
+        let matches = |c: &LiveChannel| -> bool {
+            if filter == "fav:" && !fav_set.contains(c.id.as_str()) {
+                return false;
+            }
+            if filter == "rec:" && !recent_set.contains(c.id.as_str()) {
+                return false;
+            }
+            if let Some(g) = filter.strip_prefix("grp:")
+                && c.group.trim() != g
+            {
+                return false;
+            }
+            if !query.is_empty() {
+                let name = c.name.to_lowercase();
+                let group = c.group.to_lowercase();
+                if !name.contains(query) && !group.contains(query) {
+                    return false;
+                }
+            }
+            true
+        };
+        if filter == "rec:" {
+            let mut out: Vec<&LiveChannel> = Vec::new();
+            for id in &catalog.recent {
+                if let Some(c) = catalog.channels.iter().find(|c| &c.id == id)
+                    && matches(c)
+                {
+                    out.push(c);
+                }
+            }
+            out
+        } else {
+            catalog.channels.iter().filter(|c| matches(c)).collect()
+        }
+    }
+
+    /// Elapsed fraction (0..1) of a programme at `now_ms`.
+    fn live_progress(p: &LiveProgramme, now_ms: i64) -> f32 {
+        let span = (p.stop - p.start).max(1) as f32;
+        ((now_ms - p.start) as f32 / span).clamp(0.0, 1.0)
+    }
+
+    /// The programme on now (with a title) and the next upcoming programme
+    /// with a title for a channel.
+    fn live_now_next<'a>(
+        guide: &'a LiveGuide,
+        ch: &LiveChannel,
+        now_ms: i64,
+    ) -> (Option<&'a LiveProgramme>, Option<&'a LiveProgramme>) {
+        let entries = Self::live_programmes_for(guide, ch);
+        let now = entries
+            .iter()
+            .find(|p| p.start <= now_ms && now_ms < p.stop)
+            .filter(|p| !p.title.trim().is_empty());
+        let next = entries
+            .iter()
+            .find(|p| p.start > now_ms && !p.title.trim().is_empty());
+        (now, next)
+    }
+
+    /// Local midnight (unix ms) of the local day that contains `ms`.
+    fn live_local_midnight(ms: i64) -> i64 {
+        let (h, m) = win::local_clock_at(ms).unwrap_or((0, 0));
+        let mut midnight =
+            ms - ((h as i64) * 3600 + (m as i64) * 60) * 1000 - ms.rem_euclid(60_000);
+        // A DST change between the instant and midnight moves the local clock
+        // away from 00:00; correct it once or twice.
+        for _ in 0..2 {
+            let (h, m) = win::local_clock_at(midnight).unwrap_or((0, 0));
+            let off = ((h as i64) * 3600 + (m as i64) * 60) * 1000;
+            if off == 0 {
+                break;
+            }
+            midnight -= off;
+        }
+        midnight
+    }
+
+    /// Pixel position of `ms` on the guide time axis that starts at `origin`.
+    fn live_guide_px(ms: i64, origin: i64) -> f32 {
+        ((ms - origin) as f64 / 60_000.0 * GUIDE_PX_PER_MIN as f64) as f32
+    }
+
+    /// Block left position and width in pixels for a programme clipped to the
+    /// guide span `[origin, end)`; None when it does not overlap the span or
+    /// would be thinner than 4 px.
+    fn live_guide_block_span(
+        start: i64,
+        stop: i64,
+        origin: i64,
+        end: i64,
+    ) -> Option<(f32, f32)> {
+        if stop <= start || stop <= origin || start >= end {
+            return None;
+        }
+        let x = Self::live_guide_px(start.max(origin), origin);
+        let w = Self::live_guide_px(stop.min(end), origin) - x;
+        (w >= 4.0).then_some((x, w))
+    }
+
+    /// Queues a channel logo (96 px) and returns the image plus whether it is
+    /// already loaded from the image cache.
+    fn live_logo(&mut self, logo: &str) -> (Image, bool) {
+        if logo.is_empty() {
+            return (Image::default(), false);
+        }
+        let image = self.image_for(Some(logo), 96);
+        let ready = self.images.get(logo).is_some_and(|e| e.state == 2);
+        (image, ready)
+    }
+
+    /// Rebuilds the filter chips and the visible channel rows from the saved
+    /// catalog plus the active filter and search text. Rows keep the playlist
+    /// order (recents filter: newest first). Logos are fetched only for the
+    /// first `LIVE_LOGO_LIMIT` rows and for favorites.
+    fn rebuild_live_channels(&mut self) {
+        let catalog = std::mem::take(&mut self.live_catalog);
+        let has_source = !catalog.channels.is_empty();
+        if !has_source {
+            self.live_urls.clear();
+            self.live_visible_ids.clear();
+            self.live_model.set_vec(Vec::new());
+            self.live_filters_model.set_vec(Vec::new());
+            self.app.set_live_count_text(shared(""));
+            self.app.set_live_empty_text(shared(""));
+            self.live_catalog = catalog;
+            return;
+        }
+        let now_ms = win::epoch_ms() as i64;
+        let fav_set: HashSet<&str> = catalog.favorites.iter().map(String::as_str).collect();
+        let recent_set: HashSet<&str> = catalog.recent.iter().map(String::as_str).collect();
+        let query = self.live_query.trim().to_lowercase();
+        let mut filter = self.live_filter.clone();
+
+        // Filter chips: All, Favorites, Recent, then every group in the list.
+        let mut filters: Vec<LiveFilterItem> = Vec::new();
+        let all_label = self.t("Alle", "All");
+        filters.push(LiveFilterItem {
+            key: shared(""),
+            label: shared(&all_label),
+            active: filter.is_empty(),
+        });
+        if !catalog.favorites.is_empty() {
+            let label = format!(
+                "{} ({})",
+                self.t("Favoritter", "Favorites"),
+                catalog.favorites.len()
+            );
+            filters.push(LiveFilterItem {
+                key: shared("fav:"),
+                label: shared(&label),
+                active: filter == "fav:",
+            });
+        }
+        if !catalog.recent.is_empty() {
+            let label = self.t("Seneste", "Recent");
+            filters.push(LiveFilterItem {
+                key: shared("rec:"),
+                label: shared(&label),
+                active: filter == "rec:",
+            });
+        }
+        let group_set: HashSet<&str> = catalog
+            .channels
+            .iter()
+            .map(|c| c.group.trim())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let mut groups: Vec<&str> = group_set.into_iter().collect();
+        groups.sort_by_key(|g| g.to_lowercase());
+        for g in groups {
+            let key = format!("grp:{g}");
+            filters.push(LiveFilterItem {
+                key: shared(&key),
+                label: shared(g),
+                active: filter == key,
+            });
+        }
+        // A filter whose chip no longer exists falls back to All.
+        if !filters.iter().any(|f| f.active) {
+            self.live_filter.clear();
+            filter.clear();
+            if let Some(first) = filters.first_mut() {
+                first.active = true;
+            }
+        }
+        self.live_filters_model.set_vec(filters);
+
+        // Visible channels: filter, then search (name or group).
+        let visible = Self::live_visible_channels(&catalog, &fav_set, &recent_set, &filter, &query);
+        let numbers: HashMap<&str, usize> = catalog
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i + 1))
+            .collect();
+
+        let total = catalog.channels.len();
+        let shown = visible.len();
+        let current_id = self
+            .live_play
+            .as_ref()
+            .filter(|_| self.player_active)
+            .map(|p| p.channel_id.clone());
+        let mut items: Vec<LiveChannelItem> = Vec::with_capacity(shown);
+        let mut urls: Vec<Option<String>> = Vec::with_capacity(shown);
+        let mut ids: Vec<String> = Vec::with_capacity(shown);
+        for (i, ch) in visible.iter().enumerate() {
+            let (now, next) = Self::live_now_next(&catalog.guide, ch, now_ms);
+            let now_title = now.map(|p| p.title.trim()).unwrap_or("");
+            let now_time = now
+                .map(|p| {
+                    format!(
+                        "{} – {}",
+                        Self::live_local_hhmm(p.start),
+                        Self::live_local_hhmm(p.stop)
+                    )
+                })
+                .unwrap_or_default();
+            let progress = now.map(|p| Self::live_progress(p, now_ms)).unwrap_or(-1.0);
+            let next_text = next
+                .map(|p| {
+                    format!(
+                        "{} {}",
+                        Self::live_local_hhmm(p.start),
+                        p.title.trim()
+                    )
+                })
+                .unwrap_or_default();
+            let favorite = fav_set.contains(ch.id.as_str());
+            let logo = ch.logo.trim();
+            let want_logo = !logo.is_empty() && (favorite || i < LIVE_LOGO_LIMIT);
+            let (image, has_image) = if want_logo {
+                self.live_logo(logo)
+            } else {
+                (Image::default(), false)
+            };
+            let number = numbers.get(ch.id.as_str()).copied().unwrap_or(i + 1);
+            items.push(LiveChannelItem {
+                id: shared(&ch.id),
+                name: shared(ch.name.trim()),
+                number: shared(&number.to_string()),
+                now_title: shared(now_title),
+                now_time: shared(&now_time),
+                progress,
+                next: shared(&next_text),
+                image,
+                has_image,
+                favorite,
+                playing: current_id.as_deref() == Some(ch.id.as_str()),
+            });
+            urls.push(if want_logo {
+                Some(logo.to_string())
+            } else {
+                None
+            });
+            ids.push(ch.id.clone());
+        }
+        self.live_urls = urls;
+        self.live_visible_ids = ids;
+        self.live_model.set_vec(items);
+        let count = self.live_count_label(shown, total);
+        self.app.set_live_count_text(shared(&count));
+        let empty = self.t(
+            "Ingen kanaler matcher.",
+            "No channels match.",
+        );
+        self.app.set_live_empty_text(shared(&empty));
+        self.live_minute = now_ms / 60_000;
+        self.live_catalog = catalog;
+    }
+
+    /// Rebuilds the TiviMate-style TV guide grid for the channels shown by the
+    /// active filter and search: a time axis from the local midnight of the
+    /// current day to the end of the guide data (at least 24 hours ahead),
+    /// one row per channel with a block per programme in that span.
+    /// `reset` jumps the grid back to "now" (guide opened, source or guide
+    /// reloaded); otherwise the visible time window stays where it is.
+    fn rebuild_live_guide(&mut self, reset: bool) {
+        let catalog = std::mem::take(&mut self.live_catalog);
+        let now_ms = win::epoch_ms() as i64;
+        let fav_set: HashSet<&str> = catalog.favorites.iter().map(String::as_str).collect();
+        let recent_set: HashSet<&str> = catalog.recent.iter().map(String::as_str).collect();
+        let query = self.live_query.trim().to_lowercase();
+        let filter = self.live_filter.clone();
+        let visible = Self::live_visible_channels(&catalog, &fav_set, &recent_set, &filter, &query);
+        let numbers: HashMap<&str, usize> = catalog
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i + 1))
+            .collect();
+
+        // Time axis: local midnight of the current day to the end of the
+        // guide data, and at least 24 hours ahead.
+        let origin = Self::live_local_midnight(now_ms);
+        let guide_end = catalog
+            .guide
+            .values()
+            .flat_map(|programmes| programmes.iter())
+            .map(|p| p.stop)
+            .max()
+            .unwrap_or(0);
+        let span_end = guide_end.max(now_ms + GUIDE_MIN_FUTURE_MS);
+        let span = (span_end - origin).max(GUIDE_TICK_MS);
+        let end = origin + (span + GUIDE_TICK_MS - 1) / GUIDE_TICK_MS * GUIDE_TICK_MS;
+        let total_w = Self::live_guide_px(end, origin);
+        let now_x = Self::live_guide_px(now_ms, origin);
+
+        // Half-hour ticks on the time ruler; full hours are emphasized.
+        let mut ticks: Vec<LiveRulerTick> = Vec::new();
+        let mut tick = origin;
+        while tick <= end {
+            let hour = win::local_clock_at(tick).is_some_and(|(_, m)| m == 0);
+            ticks.push(LiveRulerTick {
+                x: Self::live_guide_px(tick, origin),
+                label: shared(&Self::live_local_hhmm(tick)),
+                hour,
+            });
+            tick += GUIDE_TICK_MS;
+        }
+        self.live_ruler_model.set_vec(ticks);
+
+        let current_id = self
+            .live_play
+            .as_ref()
+            .filter(|_| self.player_active)
+            .map(|p| p.channel_id.clone());
+        let mut rows: Vec<LiveGuideRow> = Vec::with_capacity(visible.len());
+        let mut urls: Vec<Option<String>> = Vec::with_capacity(visible.len());
+        for (i, ch) in visible.iter().enumerate() {
+            let mut blocks: Vec<LiveGuideBlock> = Vec::new();
+            for p in Self::live_programmes_for(&catalog.guide, ch) {
+                let title = p.title.trim();
+                let Some((x, w)) = Self::live_guide_block_span(p.start, p.stop, origin, end) else {
+                    continue;
+                };
+                if title.is_empty() {
+                    continue;
+                }
+                let live = p.start <= now_ms && now_ms < p.stop;
+                let desc = if !p.subtitle.trim().is_empty() {
+                    p.subtitle.trim()
+                } else {
+                    p.desc.trim()
+                };
+                blocks.push(LiveGuideBlock {
+                    x,
+                    w,
+                    title: shared(title),
+                    desc: shared(desc),
+                    live,
+                    past: p.stop <= now_ms,
+                    progress: if live {
+                        Self::live_progress(p, now_ms)
+                    } else {
+                        -1.0
+                    },
+                });
+            }
+            let favorite = fav_set.contains(ch.id.as_str());
+            let logo = ch.logo.trim();
+            let want_logo = !logo.is_empty() && (favorite || i < LIVE_LOGO_LIMIT);
+            let (image, has_image) = if want_logo {
+                self.live_logo(logo)
+            } else {
+                (Image::default(), false)
+            };
+            let number = numbers.get(ch.id.as_str()).copied().unwrap_or(i + 1);
+            rows.push(LiveGuideRow {
+                key: shared(&ch.id),
+                number: shared(&number.to_string()),
+                channel: shared(ch.name.trim()),
+                image,
+                has_image,
+                favorite,
+                playing: current_id.as_deref() == Some(ch.id.as_str()),
+                blocks: model_rc(blocks),
+            });
+            urls.push(if want_logo {
+                Some(logo.to_string())
+            } else {
+                None
+            });
+        }
+        self.live_guide_urls = urls;
+        self.live_guide_model.set_vec(rows);
+
+        let empty = if catalog.guide.is_empty() {
+            self.app.global::<L>().get_live_no_guide()
+        } else {
+            SharedString::new()
+        };
+        self.app.set_live_guide_empty(empty);
+
+        // Scroll: "Nu" and the first open put the current time near the left
+        // edge; otherwise keep the visible time window when the origin moved
+        // to the next day (every block moved by the same number of pixels).
+        let jump = if reset { (now_x - 60.0).max(0.0) } else { -1.0 };
+        let shift = if !reset && self.live_guide_origin != 0 && self.live_guide_origin != origin
+        {
+            Self::live_guide_px(self.live_guide_origin, origin)
+        } else {
+            0.0
+        };
+        self.live_guide_origin = origin;
+        self.live_minute = now_ms / 60_000;
+        self.app.set_live_guide_total_w(total_w);
+        self.app.set_live_guide_now_x(now_x);
+        self.app.set_live_guide_now_label(shared(&Self::live_local_hhmm(now_ms)));
+        self.app.set_live_guide_jump(jump);
+        self.app.set_live_guide_shift(shift);
+        self.live_guide_rev = self.live_guide_rev.wrapping_add(1);
+        self.app.set_live_guide_rev(self.live_guide_rev);
+        self.live_catalog = catalog;
+    }
+
+    fn on_live_provider_picked(&mut self, provider: &str) {
+        let provider = match provider {
+            "xtream" => "xtream",
+            "stalker" => "stalker",
+            _ => "m3u",
+        };
+        self.app.set_live_provider(shared(provider));
+        self.set_live_status(String::new(), false);
+    }
+
+    fn on_live_load_m3u(&mut self) {
+        if self.live_loading {
+            return;
+        }
+        let url = self.app.get_live_url().to_string();
+        let guide = self.app.get_live_guide_url().to_string();
+        if url.trim().is_empty() {
+            self.set_live_status(
+                self.t(
+                    "Skriv en M3U-URL, eller vælg en M3U-fil.",
+                    "Enter an M3U URL, or choose an M3U file.",
+                ),
+                true,
+            );
+            return;
+        }
+        self.spawn_live_load(crate::LiveSourceRequest::M3u { url, guide });
+    }
+
+    fn on_live_pick_file(&mut self) {
+        if self.live_loading {
+            return;
+        }
+        let title = self.t("Vælg M3U-fil", "Choose M3U file");
+        let all = self.t("Alle filer", "All files");
+        let Some(path) = win::pick_playlist_file(&title, &all) else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                self.set_live_status(
+                    self.t("Kunne ikke læse filen.", "Could not read the file."),
+                    true,
+                );
+                return;
+            }
+        };
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("playlist.m3u")
+            .to_string();
+        let guide = self.app.get_live_guide_url().to_string();
+        self.app.set_live_file_name(shared(&format!(
+            "{} {name}",
+            self.t("Fil:", "File:")
+        )));
+        self.spawn_live_load(crate::LiveSourceRequest::M3uLocal {
+            name,
+            text,
+            guide,
+        });
+    }
+
+    fn on_live_load_xtream(&mut self) {
+        if self.live_loading {
+            return;
+        }
+        let url = self.app.get_live_xtream_url().to_string();
+        let user = self.app.get_live_xtream_user().to_string();
+        let pass = self.app.get_live_xtream_pass().to_string();
+        if url.trim().is_empty() || user.trim().is_empty() || pass.trim().is_empty() {
+            self.set_live_status(
+                self.t(
+                    "Skriv server-URL, brugernavn og adgangskode.",
+                    "Enter server URL, username and password.",
+                ),
+                true,
+            );
+            return;
+        }
+        let guide = if self.live_catalog.source_type == "xtream" {
+            self.live_catalog.xtream_guide.clone()
+        } else {
+            String::new()
+        };
+        self.spawn_live_load(crate::LiveSourceRequest::Xtream {
+            url,
+            user,
+            pass,
+            guide,
+        });
+    }
+
+    fn on_live_load_stalker(&mut self) {
+        if self.live_loading {
+            return;
+        }
+        let url = self.app.get_live_stalker_url().to_string();
+        let mac = self.app.get_live_stalker_mac().to_string();
+        let user = self.app.get_live_stalker_user().to_string();
+        let pass = self.app.get_live_stalker_pass().to_string();
+        if url.trim().is_empty() || mac.trim().is_empty() {
+            self.set_live_status(
+                self.t(
+                    "Skriv portalens URL og MAC-adressen.",
+                    "Enter the portal URL and the MAC address.",
+                ),
+                true,
+            );
+            return;
+        }
+        self.spawn_live_load(crate::LiveSourceRequest::Stalker {
+            url,
+            mac,
+            user,
+            pass,
+        });
+    }
+
+    fn spawn_live_load(&mut self, request: crate::LiveSourceRequest) {
+        self.live_gen = self.live_gen.wrapping_add(1);
+        let run_id = self.live_gen;
+        self.live_loading = true;
+        self.live_guide_loading = false;
+        self.set_live_status(String::new(), false);
+        self.app.set_live_loading(true);
+        self.app.set_live_guide_loading(false);
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = crate::load_live_source(&state.kv, request).await;
+            let _ = tx.send(Msg::LiveLoaded { run_id, result });
+        });
+    }
+
+    fn on_live_loaded(&mut self, run_id: u64, result: Result<crate::LiveLoadResult, String>) {
+        if run_id != self.live_gen {
+            return;
+        }
+        self.live_loading = false;
+        self.live_guide_loading = false;
+        self.app.set_live_loading(false);
+        self.app.set_live_guide_loading(false);
+        match result {
+            Ok(res) => {
+                let guide_error = res.guide_error;
+                let mut catalog = res.catalog;
+                if self.live_loaded {
+                    // Favorites/recents may have been toggled while the
+                    // source was loading (the old list stayed usable); the UI
+                    // copy wins, limited to channels that still exist.
+                    let ids: HashSet<&str> =
+                        catalog.channels.iter().map(|c| c.id.as_str()).collect();
+                    catalog.favorites = self
+                        .live_catalog
+                        .favorites
+                        .iter()
+                        .filter(|id| ids.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    catalog.recent = self
+                        .live_catalog
+                        .recent
+                        .iter()
+                        .filter(|id| ids.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                }
+                self.live_catalog = catalog;
+                self.live_loaded = true;
+                self.live_editing = false;
+                self.save_live();
+                self.fill_live_form();
+                let n = self.live_catalog.channels.len();
+                let count = if n == 1 {
+                    self.t("1 kanal indlæst.", "1 channel loaded.")
+                } else {
+                    self.t(
+                        &format!("{n} kanaler indlæst."),
+                        &format!("{n} channels loaded."),
+                    )
+                };
+                let msg = if guide_error {
+                    format!(
+                        "{} {}",
+                        count,
+                        self.t(
+                            "TV-guiden kunne ikke hentes.",
+                            "The TV guide could not be fetched."
+                        )
+                    )
+                } else {
+                    count
+                };
+                self.set_live_status(msg, false);
+                self.update_live_page();
+            }
+            Err(e) => {
+                // Keep the previous channel list on screen.
+                let msg = self.err(&e);
+                self.set_live_status(msg, true);
+                self.update_live_page();
+            }
+        }
+    }
+
+    fn on_live_refresh(&mut self) {
+        if self.live_loading || self.live_catalog.channels.is_empty() {
+            return;
+        }
+        self.live_gen = self.live_gen.wrapping_add(1);
+        let run_id = self.live_gen;
+        self.live_loading = true;
+        self.live_guide_loading = self.live_show_guide;
+        self.set_live_status(String::new(), false);
+        self.app.set_live_loading(true);
+        self.app.set_live_guide_loading(self.live_show_guide);
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = crate::refresh_live_source(&state.kv).await;
+            let _ = tx.send(Msg::LiveLoaded { run_id, result });
+        });
+    }
+
+    fn on_live_edit_source(&mut self) {
+        if self.live_catalog.channels.is_empty() {
+            return;
+        }
+        self.live_editing = true;
+        self.set_live_status(String::new(), false);
+        self.fill_live_form();
+        self.app.set_live_show_form(true);
+    }
+
+    fn on_live_cancel_edit(&mut self) {
+        self.live_editing = false;
+        self.set_live_status(String::new(), false);
+        self.fill_live_form();
+        self.app.set_live_show_form(false);
+    }
+
+    fn on_live_disconnect(&mut self) {
+        if self.live_play.is_some() && self.player_active {
+            self.close_player();
+        }
+        self.live_gen = self.live_gen.wrapping_add(1);
+        self.live_link_gen = self.live_link_gen.wrapping_add(1);
+        self.live_catalog = crate::LiveCatalog::default();
+        self.live_loaded = true;
+        self.live_loading = false;
+        self.live_guide_loading = false;
+        self.live_show_guide = false;
+        self.live_editing = false;
+        self.live_filter.clear();
+        self.live_query.clear();
+        self.set_live_status(String::new(), false);
+        self.fill_live_form();
+        self.save_live();
+        self.update_live_page();
+    }
+
+    fn on_live_search_changed(&mut self, text: &str) {
+        self.live_query = text.to_string();
+        self.rebuild_live_channels();
+        if self.live_show_guide {
+            self.rebuild_live_guide(false);
+        }
+    }
+
+    fn on_live_filter_picked(&mut self, key: &str) {
+        self.live_filter = key.to_string();
+        self.rebuild_live_channels();
+        if self.live_show_guide {
+            self.rebuild_live_guide(false);
+        }
+    }
+
+    fn on_live_favorite_toggle(&mut self, id: &str) {
+        if !self.live_catalog.channels.iter().any(|c| c.id == id) {
+            return;
+        }
+        if let Some(pos) = self.live_catalog.favorites.iter().position(|f| f == id) {
+            self.live_catalog.favorites.remove(pos);
+        } else {
+            self.live_catalog.favorites.push(id.to_string());
+        }
+        self.save_live();
+        self.rebuild_live_channels();
+        if self.live_show_guide {
+            self.rebuild_live_guide(false);
+            self.spawn_live_guide_if_needed();
+        }
+    }
+
+    fn on_live_guide_toggle(&mut self) {
+        if self.live_catalog.channels.is_empty() {
+            return;
+        }
+        self.live_show_guide = !self.live_show_guide;
+        self.app.set_live_show_guide(self.live_show_guide);
+        self.set_live_status(String::new(), false);
+        if self.live_show_guide {
+            self.rebuild_live_guide(true);
+            self.spawn_live_guide_if_needed();
+        } else {
+            self.rebuild_live_channels();
+        }
+    }
+
+    /// Fetches the guide when a guide URL is known and no guide data is
+    /// cached yet. A manual Refresh refetches source and guide together.
+    fn spawn_live_guide_if_needed(&mut self) {
+        if self.live_guide_loading || self.live_loading {
+            return;
+        }
+        if self.live_catalog.guide_url.trim().is_empty() || !self.live_catalog.guide.is_empty() {
+            return;
+        }
+        self.live_gen = self.live_gen.wrapping_add(1);
+        let run_id = self.live_gen;
+        self.live_guide_loading = true;
+        self.app.set_live_guide_loading(true);
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = crate::load_live_guide(&state.kv).await;
+            let _ = tx.send(Msg::LiveGuide { run_id, result });
+        });
+    }
+
+    fn on_live_guide(&mut self, run_id: u64, result: Result<crate::LiveCatalog, String>) {
+        if run_id != self.live_gen {
+            return;
+        }
+        self.live_guide_loading = false;
+        self.app.set_live_guide_loading(false);
+        match result {
+            Ok(catalog) => {
+                // Only the guide changed; favorites/recents/recent playback in
+                // the UI stay untouched.
+                self.live_catalog.guide = catalog.guide;
+                self.live_catalog.guide_url = catalog.guide_url;
+                self.set_live_status(String::new(), false);
+            }
+            Err(e) => {
+                let msg = self.err(&e);
+                self.set_live_status(msg, true);
+            }
+        }
+        self.rebuild_live_channels();
+        if self.live_show_guide {
+            self.rebuild_live_guide(true);
+        }
+    }
+
+    /// Plays a Live TV channel by id. Stalker channels ask the portal for a
+    /// fresh link (`create_link`) in the background first; other channels
+    /// start at once with their saved URL and headers.
+    fn play_live_channel(&mut self, id: &str) {
+        let Some(ch) = self
+            .live_catalog
+            .channels
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        // Every play click invalidates a pending Stalker link reply, so a
+        // slow reply for an earlier channel cannot hijack playback.
+        self.live_link_gen = self.live_link_gen.wrapping_add(1);
+        let run_id = self.live_link_gen;
+        let is_stalker =
+            self.live_catalog.source_type == "stalker" && !ch.stalker_command.trim().is_empty();
+        if is_stalker {
+            let channel_id = ch.id.clone();
+            let state = crate::bridge::app_state();
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                let result = crate::live_play_link(&state.kv, &channel_id).await;
+                let _ = tx.send(Msg::LiveLink {
+                    run_id,
+                    channel_id,
+                    result,
+                });
+            });
+            return;
+        }
+        let headers = ch.headers.clone();
+        let url = ch.url.clone();
+        self.begin_live_play(ch, url, headers);
+    }
+
+    fn on_live_link(
+        &mut self,
+        run_id: u64,
+        channel_id: String,
+        result: Result<(String, HashMap<String, String>), String>,
+    ) {
+        if run_id != self.live_link_gen {
+            return;
+        }
+        let Some(ch) = self
+            .live_catalog
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .cloned()
+        else {
+            return;
+        };
+        match result {
+            Ok((url, headers)) => self.begin_live_play(ch, url, headers),
+            Err(e) => {
+                let msg = self.err(&e);
+                self.set_live_status(msg, true);
+            }
+        }
+    }
+
+    /// Starts live playback in the embedded player. Closes a movie/series
+    /// playback first; switching between live channels keeps the bar open.
+    /// Live playback never saves progress, looks up subtitles or IntroDB and
+    /// never shows the next-episode card. `Ctl::play` stays `None`.
+    fn begin_live_play(
+        &mut self,
+        channel: LiveChannel,
+        url: String,
+        headers: HashMap<String, String>,
+    ) {
+        if url.trim().is_empty() {
+            self.set_live_status(
+                self.t(
+                    "Kanalen har ingen stream-URL.",
+                    "The channel has no stream URL.",
+                ),
+                true,
+            );
+            return;
+        }
+        if self.player_active && self.live_play.is_none() {
+            self.close_player();
+        }
+        let switching_live = self.player_active;
+        if switching_live {
+            self.floppy_finish_playback();
+            self.tracking_finish_playback();
+            self.player_menu = 0;
+            self.bar.set_menu(0);
+            win::set_bar_menu_open(false);
+            win::release_subclass();
+        }
+        if self.main_hwnd == 0 {
+            self.main_hwnd = win::hwnd_from_window(self.app.window());
+            if self.main_hwnd != 0 {
+                MAIN_HWND.store(self.main_hwnd, std::sync::atomic::Ordering::SeqCst);
+                win::install_shell_hook(self.main_hwnd, self.tx.clone());
+            }
+        }
+        let (video_w, video_h) = win::client_geometry(self.main_hwnd)
+            .map(|(_, _, w, h)| (w.max(16), h.max(16)))
+            .unwrap_or_else(|| {
+                let s = self.app.window().size();
+                (s.width.max(16), s.height.max(16))
+            });
+        self.last_main_size = (video_w, video_h);
+        let headers_opt = if headers.is_empty() {
+            None
+        } else {
+            Some(headers)
+        };
+        let res = crate::player_play_native(
+            url,
+            headers_opt.clone(),
+            None,
+            false,
+            None,
+            self.main_hwnd,
+            video_w,
+            video_h,
+        );
+        match res {
+            Ok(mode) if mode.starts_with("embedded") => {
+                let delay_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
+                // No episode/series state during live playback.
+                self.play = None;
+                self.play_target = None;
+                self.active_source = None;
+                self.next_ep = None;
+                self.next_thumb_url = None;
+                self.next_released = None;
+                self.next_aired = true;
+                self.next_dismissed = false;
+                self.current_binge_group = None;
+                self.cancel_next_flow(true);
+                self.hide_banner();
+                self.clear_still_watching();
+                self.bar.set_has_next(false);
+                self.reset_sources_state();
+                self.floppy_play = None;
+                self.track_play = None;
+                self.streams_from_page = PAGE_LIVE;
+                self.streams_from_detail = false;
+                self.live_play = Some(LivePlayInfo {
+                    channel_id: channel.id.clone(),
+                });
+                self.player_active = true;
+                self.player_paused = false;
+                self.player_buffering = false;
+                self.player_loading = true;
+                self.player_ended = false;
+                self.player_pos = 0.0;
+                self.player_dur = 0.0;
+                self.player_buffered = 0.0;
+                self.player_volume = 100.0;
+                self.player_speed = 1.0;
+                self.player_audio.clear();
+                self.player_subs.clear();
+                self.addon_subs.clear();
+                self.addon_subs_loading = false;
+                self.external_sub_selected = None;
+                self.sub_lang_key.clear();
+                self.active_play_headers = headers_opt;
+                self.subs_gen = self.subs_gen.wrapping_add(1);
+                self.sub_delay_ms = 0;
+                let _ = crate::player_set_subtitle_delay(crate::bridge::app_state(), 0);
+                self.bar.set_sub_delay_text(shared("0.0 s"));
+                self.reset_sub_sync();
+                // Audio delay follows the same "remember" setting as VOD.
+                self.audio_delay_ms = if delay_settings.remember_audio_delay {
+                    delay_settings.audio_delay_ms.clamp(-60_000, 60_000)
+                } else {
+                    0
+                };
+                let _ = crate::player_set_audio_delay(
+                    crate::bridge::app_state(),
+                    self.audio_delay_ms,
+                );
+                self.bar
+                    .set_audio_delay_text(shared(&format_sub_delay(self.audio_delay_ms)));
+                self.skip_segments.clear();
+                self.skip_auto_done.clear();
+                self.skip_gen = self.skip_gen.wrapping_add(1);
+                self.skip_text.clear();
+                self.bar.set_skip_text(shared(""));
+                self.player_chapters.clear();
+                self.bar.set_chapters(model_rc(Vec::<ChapterItem>::new()));
+                self.next_auto_triggered = false;
+                self.next_auto_pending = false;
+                self.player_menu = 0;
+                self.bar_visible = false;
+                self.inactive_bar = false;
+                self.last_bar_geom = (0, 0, 0, 0);
+                self.last_progress_sync = Instant::now();
+                let title = channel.name.trim().to_string();
+                let group = channel.group.trim().to_string();
+                let line2 = if group.is_empty() {
+                    self.t("Live TV", "Live TV")
+                } else {
+                    group
+                };
+                crate::media_set_metadata(
+                    crate::bridge::app_state(),
+                    title.clone(),
+                    line2.clone(),
+                );
+                self.bar.set_live(true);
+                self.bar.set_title_text(shared(&title));
+                self.bar.set_line2_text(shared(&line2));
+                self.bar
+                    .set_status_text(shared(&self.t("Indlæser…", "Loading…")));
+                self.bar.set_paused(false);
+                self.bar.set_position(0.0);
+                self.bar.set_duration(0.0);
+                self.bar.set_pos_text(shared(""));
+                self.bar.set_dur_text(shared(""));
+                self.bar.set_volume(1.0);
+                self.bar.set_vol_text(shared("100%"));
+                self.bar.set_speed_text(shared("1x"));
+                self.sync_bar_models();
+                self.bar.set_menu(0);
+                self.bar.set_dragging(false);
+                self.bar.set_drag_fraction(0.0);
+                self.last_pos_secs = 0;
+                self.last_dur_secs = 0;
+                // Hold-to-speed is a VOD gesture: in live mode a click on the
+                // video is a plain pause toggle.
+                win::set_hold_to_speed(false);
+                if let Some(child) = crate::player_child_hwnd() {
+                    self.video_host_hwnd = child;
+                    self.last_child_scan_ms = 0;
+                    win::install_subclass(child, self.tx.clone());
+                }
+                let _ = self.bar.window().show();
+                self.bar_visible = true;
+                let bar_h = win::hwnd_from_window(self.bar.window());
+                win::hook_bar_window(bar_h, self.tx.clone());
+                win::set_player_active(true);
+                self.layout_bar(true, None);
+                crate::player_focus_video();
+                win::touch();
+                self.last_activity_seen = win::last_activity_ms();
+                // Remember this channel under Recents (newest first).
+                let id = channel.id.clone();
+                self.live_catalog.recent.retain(|r| r != &id);
+                self.live_catalog.recent.insert(0, id);
+                self.live_catalog.recent.truncate(LIVE_RECENT_MAX);
+                self.save_live();
+                if self.page == PAGE_LIVE {
+                    self.rebuild_live_channels();
+                    if self.live_show_guide {
+                        self.rebuild_live_guide(false);
+                    }
+                }
+                self.set_live_status(String::new(), false);
+            }
+            Ok(_) => {
+                let msg = self.t(
+                    "Åbnet i ekstern afspiller.",
+                    "Opened in external player.",
+                );
+                self.set_live_status(msg, false);
+            }
+            Err(e) => {
+                if switching_live {
+                    // The channel switch failed: close the dead live session.
+                    self.close_player();
+                }
+                let msg = self.err(&e);
+                self.set_live_status(msg, true);
+            }
+        }
+    }
+
+    /// Channel up/down in the live player: zaps through the currently visible
+    /// channel list (filter + search order), wrapping at the ends.
+    fn zap_live_channel(&mut self, delta: i32) {
+        let Some(cur) = self
+            .live_play
+            .as_ref()
+            .map(|p| p.channel_id.clone())
+        else {
+            return;
+        };
+        let list: Vec<String> = if self.live_visible_ids.contains(&cur) {
+            self.live_visible_ids.clone()
+        } else {
+            self.live_catalog.channels.iter().map(|c| c.id.clone()).collect()
+        };
+        if list.len() < 2 {
+            return;
+        }
+        let Some(pos) = list.iter().position(|id| id == &cur) else {
+            return;
+        };
+        let n = list.len() as i32;
+        let next = list[((pos as i32 + delta).rem_euclid(n)) as usize].clone();
+        if next != cur {
+            self.play_live_channel(&next);
+        }
     }
 
     // ----- app update (GitHub releases) -----
@@ -5418,6 +7177,7 @@ impl Ctl {
         self.home_grid.clear();
         self.clear_cw();
         self.clear_calendar();
+        self.reset_live_state();
         let cal_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
         self.apply_calendar_settings(&cal_settings);
         self.search_grid.clear();
@@ -5459,6 +7219,16 @@ impl Ctl {
         self.app.set_account_label(shared(""));
         self.app.set_account_text(shared(""));
         self.floppy_play = None;
+        self.track_play = None;
+        self.tracking_cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tracking_gen = self
+            .tracking_cancel
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.tracking_syncing = false;
+        self.tracking_last_auto_ms = 0;
+        self.trakt_status_src = None;
+        self.simkl_status_src = None;
         self.floppy_syncing = false;
         self.floppy_status_src = None;
         self.floppy_conn_diag = None;
@@ -5498,6 +7268,18 @@ impl Ctl {
                     self.floppy_conn_diag = None;
                     self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
                     self.render_floppy_status();
+                    // The active profile may have its own Trakt/Simkl login.
+                    self.tracking_cancel
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.tracking_gen = self
+                        .tracking_cancel
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    self.tracking_syncing = false;
+                    self.track_play = None;
+                    self.tracking_last_auto_ms = 0;
+                    self.trakt_status_src = None;
+                    self.simkl_status_src = None;
+                    self.render_tracking_status();
                     if st.signed_in
                         && let Some(uid) = st.user_id.as_deref()
                     {
@@ -5510,6 +7292,7 @@ impl Ctl {
                     self.apply_calendar_settings(&cal_settings);
                     self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
                     self.clear_calendar();
+                    self.reset_live_state();
                     self.enter_page(PAGE_HOME);
                     if !self.home_loading {
                         self.load_home(false);
@@ -5573,6 +7356,7 @@ impl Ctl {
             }
             PAGE_CONTINUE => self.refresh_cw(),
             PAGE_CALENDAR => self.refresh_calendar(false),
+            PAGE_LIVE => self.enter_live_page(),
             PAGE_SEARCH => self.start_history_backfill(),
             PAGE_LIBRARY => self.load_library(),
             PAGE_SETTINGS => self.fill_settings(),
@@ -7637,13 +9421,16 @@ impl Ctl {
         self.streams_gen = search_gen;
         self.streams = streams;
         self.streams_filter = "";
-        self.rebuild_streams_model();
         self.streams_dirty = false;
         self.streams_loading = loading;
         self.streams_status.clear();
-        self.streams_ctx = Some(target.clone());
         self.streams_from_detail = self.page == PAGE_DETAIL;
         self.streams_from_page = self.page;
+        // The context is set before the rows are built: display_stream_detail
+        // strips the new title and episode from the cards, so building with
+        // the previous target would show the full release lines first.
+        self.streams_ctx = Some(target.clone());
+        self.rebuild_streams_model();
         self.nav_push(PAGE_STREAMS);
         self.page = PAGE_STREAMS;
         self.app.set_page(PAGE_STREAMS);
@@ -7780,8 +9567,10 @@ impl Ctl {
             });
             items.extend(rows);
         }
-        self.streams_cats_model.set_vec(cats);
-        self.streams_model.set_vec(items);
+        // Addon replies arrive one by one while the page loads: syncing in
+        // place keeps the cards alive instead of rebuilding the whole list.
+        sync_model(&self.streams_cats_model, cats);
+        sync_model(&self.streams_model, items);
     }
 
     /// Picks a quality filter chip (key "" = all). Unknown keys reset to all.
@@ -7811,10 +9600,10 @@ impl Ctl {
             self.sources_streams.extend(stream_choices(&group));
             self.sources_streams.sort_by_key(|s| s.addon_order);
             self.sources_status.clear();
+            // Rows are patched in place; the scroll position is left alone
+            // while addons still answer, so the list stays still and a user
+            // scrolling through the results is not pulled away.
             self.rebuild_sources_model();
-            if self.active_source.is_some() {
-                self.request_sources_scroll();
-            }
             return;
         }
         if group.search_gen != self.streams_gen || self.page != PAGE_STREAMS {
@@ -7931,17 +9720,20 @@ impl Ctl {
                 }
             })
             .collect();
+        // -1 means the playing source is not in the list yet; the Slint
+        // side then keeps the current scroll position instead of jumping to
+        // the top.
         let scroll_row = items
             .iter()
             .position(|it| it.current)
             .map(|p| p as i32)
-            .unwrap_or(0);
+            .unwrap_or(-1);
         if self.sources_scroll_row != scroll_row {
             self.sources_scroll_row = scroll_row;
             self.bar.set_sources_scroll_row(scroll_row);
         }
-        self.bar.set_source_filters(model_rc(filters));
-        self.bar.set_sources(model_rc(items));
+        sync_model(&self.source_filters_model, filters);
+        sync_model(&self.sources_model, items);
         self.bar.set_sources_loading(self.sources_loading);
         self.bar.set_sources_status(shared(&self.sources_status));
     }
@@ -7966,7 +9758,13 @@ impl Ctl {
             self.start_sources_search();
         } else {
             self.rebuild_sources_model();
-            self.request_sources_scroll();
+            // `changed menu` places the list in the open frame. The delayed
+            // scroll is only a fallback when the rows changed while the bar
+            // was hidden; while results are still arriving the playing row
+            // can move, and the list must stay still.
+            if !self.sources_loading {
+                self.request_sources_scroll();
+            }
         }
     }
 
@@ -7980,13 +9778,12 @@ impl Ctl {
         self.sources_filter.clear();
         self.sources_loading = false;
         self.sources_status.clear();
-        self.bar
-            .set_source_filters(model_rc(Vec::<StreamCat>::new()));
-        self.bar.set_sources(model_rc(Vec::<SourceItem>::new()));
+        self.source_filters_model.set_vec(Vec::<StreamCat>::new());
+        self.sources_model.set_vec(Vec::<SourceItem>::new());
         self.bar.set_sources_loading(false);
         self.bar.set_sources_status(shared(""));
-        self.sources_scroll_row = 0;
-        self.bar.set_sources_scroll_row(0);
+        self.sources_scroll_row = -1;
+        self.bar.set_sources_scroll_row(-1);
     }
 
     /// Asks every supporting addon/scraper for sources for the episode or
@@ -8148,54 +9945,193 @@ impl Ctl {
         model_rc(items)
     }
 
-    fn build_sub_model(&self) -> ModelRc<TrackItem> {
-        let mut items: Vec<TrackItem> = Vec::new();
+    /// Audio output chips for the Audio menu: "Standard (Windows)" for mpv's
+    /// `auto`, then each playback device the running player reports. The
+    /// device mpv uses now is marked. Empty without a player session.
+    fn build_audio_output_model(&self) -> ModelRc<TrackItem> {
+        let current = if self.audio_output_device.is_empty() {
+            "auto"
+        } else {
+            self.audio_output_device.as_str()
+        };
+        let items: Vec<TrackItem> = self
+            .audio_outputs
+            .iter()
+            .map(|(name, label)| TrackItem {
+                id: shared(name),
+                label: if name == "auto" {
+                    shared(&self.t("Standard (Windows)", "Default (Windows)"))
+                } else {
+                    shared(label)
+                },
+                selected: name == current,
+            })
+            .collect();
+        model_rc(items)
+    }
+
+    /// Stores a fresh `(outputs, current device)` snapshot and pushes the
+    /// chips to the bar.
+    fn apply_audio_outputs(&mut self, outputs: Vec<(String, String)>, device: String) {
+        self.audio_output_sig = audio_output_snapshot_sig(&outputs, &device);
+        self.audio_outputs = outputs;
+        self.audio_output_device = device;
+        self.bar
+            .set_audio_outputs(self.build_audio_output_model());
+    }
+
+    /// Re-reads the audio outputs and the device in use from the running
+    /// player. Called when the Audio menu opens.
+    fn refresh_audio_outputs(&mut self) {
+        let outputs = crate::player_audio_outputs();
+        let device = crate::player_audio_device();
+        self.apply_audio_outputs(outputs, device);
+    }
+
+    /// Builds the subtitle menu: language rows (Off first, then each language
+    /// that has subtitle options, with counts) and the options of the active
+    /// language. The legacy player's language-first subtitle picker.
+    fn build_subtitle_menu(&self) -> (Vec<SubtitleLangItem>, Vec<SubtitleOptionItem>, String) {
+        struct Entry {
+            id: String,
+            lang_key: String,
+            lang_label: String,
+            source: String,
+            title: String,
+            meta: String,
+            selected: bool,
+        }
+        let group_label = |raw: &str| -> String {
+            let label = subtitle_language_label(raw, self.lang_en);
+            if label.trim().is_empty() {
+                self.t("Ukendt", "Unknown")
+            } else {
+                label
+            }
+        };
         let any_builtin_selected = self.player_subs.iter().any(|t| t.selected && !t.external);
-        items.push(TrackItem {
-            id: shared("-1"),
-            label: shared(&self.t("Fra", "Off")),
-            selected: !any_builtin_selected && self.external_sub_selected.is_none(),
-        });
-        for (i, t) in self.player_subs.iter().enumerate() {
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut builtin_n = 0usize;
+        for t in &self.player_subs {
             if t.external {
                 continue;
             }
-            items.push(TrackItem {
-                id: shared(&t.id.to_string()),
-                label: shared(&self.track_label(t, i)),
+            builtin_n += 1;
+            let raw_lang = t.lang.trim();
+            let lang_label = group_label(raw_lang);
+            let title = {
+                let title = t.title.trim();
+                if !title.is_empty() && !title.eq_ignore_ascii_case(raw_lang) {
+                    title.to_string()
+                } else if subtitle_language_label(raw_lang, self.lang_en).is_empty() {
+                    format!("{} {builtin_n}", self.t("Spor", "Track"))
+                } else {
+                    lang_label.clone()
+                }
+            };
+            let mut meta: Vec<String> = Vec::new();
+            if t.forced {
+                meta.push(self.t("Tvunget", "Forced"));
+            }
+            let codec = t.codec.trim();
+            if !codec.is_empty() {
+                meta.push(codec.to_uppercase());
+            }
+            entries.push(Entry {
+                id: t.id.to_string(),
+                lang_key: subtitle_group_key(raw_lang),
+                lang_label,
+                source: self.t("Indbygget", "Embedded"),
+                title,
+                meta: meta.join(" · "),
                 selected: t.selected,
             });
         }
         for (i, s) in self.addon_subs.iter().enumerate() {
+            let raw_lang = s.lang.trim();
             let name = s
                 .addon_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
                 .unwrap_or("Addon");
-            let lang_label = subtitle_language_label(s.lang.trim(), self.lang_en);
-            let release = s
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|l| {
-                    !l.is_empty()
-                        && !l.eq_ignore_ascii_case(s.lang.trim())
-                        && !l.eq_ignore_ascii_case(name)
-                });
-            let label = match (lang_label.is_empty(), release) {
-                (true, Some(rel)) => format!("{rel} · {name}"),
-                (true, None) => name.to_string(),
-                (false, Some(rel)) => format!("{lang_label} · {rel} · {name}"),
-                (false, None) => format!("{lang_label} · {name}"),
-            };
-            items.push(TrackItem {
-                id: shared(&format!("addon:{i}")),
-                label: shared(&label),
+            let release = s.label.as_deref().map(str::trim).filter(|l| {
+                !l.is_empty()
+                    && !l.eq_ignore_ascii_case(raw_lang)
+                    && !l.eq_ignore_ascii_case(name)
+            });
+            entries.push(Entry {
+                id: format!("addon:{i}"),
+                lang_key: subtitle_group_key(raw_lang),
+                lang_label: group_label(raw_lang),
+                source: name.to_string(),
+                title: release.unwrap_or(name).to_string(),
+                meta: String::new(),
                 selected: self.external_sub_selected == Some(i) && !any_builtin_selected,
             });
         }
-        model_rc(items)
+        // Groups in menu order: key, label, count.
+        let mut groups: Vec<(String, String, usize)> = Vec::new();
+        for e in &entries {
+            if let Some(g) = groups.iter_mut().find(|(k, _, _)| *k == e.lang_key) {
+                g.2 += 1;
+            } else {
+                groups.push((e.lang_key.clone(), e.lang_label.clone(), 1));
+            }
+        }
+        groups.sort_by_key(|a| subtitle_group_rank(&a.0, &a.1));
+        let selected_key = entries
+            .iter()
+            .find(|e| e.selected)
+            .map(|e| e.lang_key.clone())
+            .unwrap_or_else(|| "__off__".to_string());
+        let known_key = self.sub_lang_key == "__off__"
+            || groups.iter().any(|(k, _, _)| *k == self.sub_lang_key);
+        let active = if !self.sub_lang_key.is_empty() && known_key {
+            self.sub_lang_key.clone()
+        } else {
+            selected_key
+        };
+        let mut langs: Vec<SubtitleLangItem> = Vec::with_capacity(groups.len() + 1);
+        langs.push(SubtitleLangItem {
+            key: shared("__off__"),
+            label: shared(&self.t("Fra", "Off")),
+            count: SharedString::default(),
+            selected: active == "__off__",
+        });
+        for (key, label, count) in &groups {
+            langs.push(SubtitleLangItem {
+                key: shared(key),
+                label: shared(label),
+                count: shared(&count.to_string()),
+                selected: *key == active,
+            });
+        }
+        let mut options: Vec<SubtitleOptionItem> = Vec::new();
+        let empty = if active == "__off__" {
+            if entries.is_empty() {
+                if self.addon_subs_loading {
+                    self.t("Henter undertekster…", "Loading subtitles…")
+                } else {
+                    self.t("Ingen undertekster fundet.", "No subtitles found.")
+                }
+            } else {
+                self.t("Undertekster er slået fra.", "Subtitles are off.")
+            }
+        } else {
+            for e in entries.iter().filter(|e| e.lang_key == active) {
+                options.push(SubtitleOptionItem {
+                    id: shared(&e.id),
+                    source: shared(&e.source),
+                    title: shared(&e.title),
+                    meta: shared(&e.meta),
+                    selected: e.selected,
+                });
+            }
+            // The active key is a known group, so it always has options.
+            String::new()
+        };
+        (langs, options, empty)
     }
 
     fn build_speed_model(&self) -> ModelRc<TrackItem> {
@@ -8225,6 +10161,8 @@ impl Ctl {
         let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(self.lang_en);
         let ext = self.external_sub_selected.map_or(0, |i| i as u64 + 1);
         fnv1a(&mut h, &ext.to_le_bytes());
+        fnv1a(&mut h, self.sub_lang_key.as_bytes());
+        fnv1a(&mut h, &[self.addon_subs_loading as u8]);
         fnv_tracks(&mut h, &self.player_subs);
         for s in &self.addon_subs {
             fnv1a(&mut h, s.url.as_bytes());
@@ -8255,12 +10193,25 @@ impl Ctl {
         let sig = self.subs_model_sig();
         if sig != self.subs_sig {
             self.subs_sig = sig;
-            self.bar.set_subtitle_tracks(self.build_sub_model());
+            let (langs, options, empty) = self.build_subtitle_menu();
+            self.bar.set_subtitle_langs(model_rc(langs));
+            self.bar.set_subtitle_options(model_rc(options));
+            self.bar.set_subtitle_options_empty(shared(&empty));
         }
         let sig = self.speed_model_sig();
         if sig != self.speed_sig {
             self.speed_sig = sig;
             self.bar.set_speed_options(self.build_speed_model());
+        }
+        // While the Audio menu is open, keep the output chips in step with
+        // mpv: a device plugged in or removed shows up without reopening the
+        // menu.
+        if self.player_menu == 1 {
+            let outputs = crate::player_audio_outputs();
+            let device = crate::player_audio_device();
+            if audio_output_snapshot_sig(&outputs, &device) != self.audio_output_sig {
+                self.apply_audio_outputs(outputs, device);
+            }
         }
     }
 
@@ -8278,6 +10229,12 @@ impl Ctl {
         forced_start: Option<f64>,
     ) {
         let switching = self.player_active;
+        // Episode/series playback replaces any live session (and drops a
+        // pending Stalker link reply).
+        self.live_play = None;
+        self.live_link_gen = self.live_link_gen.wrapping_add(1);
+        self.bar.set_live(false);
+        win::set_hold_to_speed(self.pref_hold_to_speed);
         // Settings read before the player switches (audio delay + next episode).
         let delay_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
         // Switching episodes while the player is open: finish the old Floppy
@@ -8285,6 +10242,7 @@ impl Ctl {
         // `player_play_native` destroys that child window.
         if switching {
             self.floppy_finish_playback();
+            self.tracking_finish_playback();
             win::release_subclass();
         }
         if self.main_hwnd == 0 {
@@ -8356,6 +10314,16 @@ impl Ctl {
                         started: false,
                         paused: false,
                     });
+                self.track_play = crate::tracking::has_scrobble(&crate::bridge::state_ref().kv)
+                    .then(|| TrackPlaySession {
+                        content_id: target.content_id.clone(),
+                        content_type: target.media_type.clone(),
+                        title: target.title.clone(),
+                        season: target.season,
+                        episode: target.episode,
+                        started: false,
+                        paused: false,
+                    });
                 self.auto_marked = false;
                 self.player_active = true;
                 self.player_paused = false;
@@ -8370,11 +10338,17 @@ impl Ctl {
                 self.player_audio.clear();
                 self.player_subs.clear();
                 self.addon_subs.clear();
+                self.addon_subs_loading = true;
                 self.external_sub_selected = None;
+                self.sub_lang_key.clear();
                 self.active_play_headers = choice.headers.clone();
                 self.subs_gen = self.subs_gen.wrapping_add(1);
                 let subs_gen = self.subs_gen;
+                // A new video starts at 0.0 s: reset the bar text and make
+                // sure mpv's `sub-delay` is 0 too (each play creates a fresh
+                // mpv, so this only guards against a reused handle).
                 self.sub_delay_ms = 0;
+                let _ = crate::player_set_subtitle_delay(crate::bridge::app_state(), 0);
                 self.bar.set_sub_delay_text(shared("0.0 s"));
                 self.reset_sub_sync();
                 // Audio delay is restored from settings when "remember audio
@@ -8589,6 +10563,8 @@ impl Ctl {
             title: t.title.clone(),
             lang: t.lang.clone(),
             selected: t.selected,
+            codec: t.codec.clone(),
+            forced: t.forced,
             external: t.external,
         };
         self.player_audio = st.audio_tracks.iter().map(to_dto).collect();
@@ -8601,6 +10577,7 @@ impl Ctl {
             self.push_chapters_model();
         }
         self.floppy_on_state();
+        self.tracking_on_state();
         self.push_bar_state();
     }
 
@@ -8841,26 +10818,22 @@ impl Ctl {
         // and menu groups, so the compact tier starts below 900 logical px.
         let (k, pad, compact) = bar_tier(cw as f32 / scale);
         let w = cw.max(200);
-        let sync_list = self.player_menu == 2
-            && self.sync_captured_ms.is_some()
-            && !self.sync_cues.is_empty()
-            && !self.sync_loading
-            && !self.sync_error;
         let base_h = if self.still_watching_left.is_some() {
             360.0
         } else if menu_open {
-            if sync_list {
-                720.0
-            } else if self.player_menu == 4 {
-                660.0
-            } else {
-                600.0
-            }
+            if self.player_menu == 4 { 660.0 } else { 600.0 }
         } else {
             148.0
         };
-        let h = ((base_h * k) * scale).round() as u32;
-        let h = h.min(ch.max(80));
+        // The subtitle menu fills the player from the top edge (the official
+        // Nuvio subtitle modal is top-anchored and uses the full window
+        // height), so the language and subtitle lists get all the room above
+        // the bar.
+        let h = if self.player_menu == 2 && self.still_watching_left.is_none() {
+            ch
+        } else {
+            (((base_h * k) * scale).round() as u32).min(ch.max(80))
+        };
         let x = ox;
         let y = oy + ch as i32 - h as i32;
         let geom = (x, y, w, h);
@@ -9082,7 +11055,7 @@ impl Ctl {
         let action = if self.next_aired {
             self.t("Se", "Watch")
         } else {
-            self.t("Ikke udsendt", "Unaired")
+            self.t("Ikke sendt endnu", "Unaired")
         };
         self.banner.set_status_text(shared(&status));
         self.banner.set_action_text(shared(&action));
@@ -9494,7 +11467,7 @@ impl Ctl {
             return;
         }
         let state = crate::bridge::app_state();
-        if self.player_ended {
+        if self.player_ended && self.live_play.is_none() {
             let _ = crate::player_seek(state, 0.0);
             let _ = crate::player_set_paused(crate::bridge::app_state(), false);
             self.player_paused = false;
@@ -9509,7 +11482,7 @@ impl Ctl {
             }
             let _ = crate::player_set_paused(state, target);
             self.player_paused = target;
-            if !target {
+            if !target && self.live_play.is_none() {
                 // Check the Nuvio server again when playback resumes: another
                 // player may have watched further while this one was paused.
                 self.refresh_progress_silently();
@@ -9533,6 +11506,7 @@ impl Ctl {
         let state = crate::bridge::app_state();
         if id == "-1" {
             self.external_sub_selected = None;
+            self.sub_lang_key = "__off__".to_string();
             let _ = crate::player_set_subtitle(state, "no".to_string());
             for t in &mut self.player_subs {
                 t.selected = false;
@@ -9542,6 +11516,7 @@ impl Ctl {
                 && let Some(sub) = self.addon_subs.get(idx).cloned()
             {
                 self.external_sub_selected = Some(idx);
+                self.sub_lang_key = subtitle_group_key(&sub.lang);
                 let _ = crate::player_clear_external_subtitles(crate::bridge::app_state());
                 let _ = crate::player_add_subtitle_url(crate::bridge::app_state(), sub.url.clone());
                 let _ = crate::player_set_subtitle_visible(crate::bridge::app_state(), true);
@@ -9551,12 +11526,38 @@ impl Ctl {
             }
         } else if let Ok(tid) = id.parse::<i64>() {
             self.external_sub_selected = None;
+            if let Some(t) = self.player_subs.iter().find(|t| t.id == tid && !t.external) {
+                self.sub_lang_key = subtitle_group_key(&t.lang);
+            }
             let _ = crate::player_set_subtitle(state, tid.to_string());
             for t in &mut self.player_subs {
                 t.selected = t.id == tid && !t.external;
             }
         }
         self.reset_sub_sync();
+        self.sync_bar_models();
+        self.show_bar();
+    }
+
+    /// Picks a language row in the subtitle menu. "Off" turns subtitles off;
+    /// any other row only changes which language's options are listed.
+    fn pick_subtitle_lang(&mut self, key: &str) {
+        if key == "__off__" {
+            self.pick_subtitle("-1");
+            return;
+        }
+        let known = self
+            .player_subs
+            .iter()
+            .any(|t| !t.external && subtitle_group_key(&t.lang) == key)
+            || self
+                .addon_subs
+                .iter()
+                .any(|s| subtitle_group_key(&s.lang) == key);
+        if !known {
+            return;
+        }
+        self.sub_lang_key = key.to_string();
         self.sync_bar_models();
         self.show_bar();
     }
@@ -9569,6 +11570,9 @@ impl Ctl {
         match action {
             VideoAction::TogglePause => self.toggle_pause(),
             VideoAction::SeekRelative(d) => {
+                if self.live_play.is_some() {
+                    return;
+                }
                 let mut target = (self.player_pos + d).max(0.0);
                 if self.player_dur > 0.0 {
                     target = target.min((self.player_dur - 0.5).max(0.0));
@@ -9590,12 +11594,18 @@ impl Ctl {
                 self.show_bar();
             }
             VideoAction::NextEpisode => {
+                if self.live_play.is_some() {
+                    return;
+                }
                 self.next_auto_pending = false;
                 self.next_auto_triggered = true;
                 self.request_next_episode();
             }
             VideoAction::HoldSpeedStart => {
-                if self.pref_hold_to_speed && !self.hold_speed_active {
+                if self.live_play.is_none()
+                    && self.pref_hold_to_speed
+                    && !self.hold_speed_active
+                {
                     let speed =
                         crate::video_options::normalize_hold_speed(self.pref_hold_speed_value);
                     self.hold_prev_speed = Some(self.player_speed);
@@ -9614,6 +11624,16 @@ impl Ctl {
                 }
             }
             VideoAction::DismissNext => self.dismiss_next_banner(),
+            VideoAction::PrevChannel => {
+                if self.live_play.is_some() {
+                    self.zap_live_channel(-1);
+                }
+            }
+            VideoAction::NextChannel => {
+                if self.live_play.is_some() {
+                    self.zap_live_channel(1);
+                }
+            }
             VideoAction::Close => self.close_player(),
         }
     }
@@ -9778,7 +11798,7 @@ impl Ctl {
         self.pref_remember_audio_delay = s.remember_audio_delay;
         self.pref_hold_to_speed = s.hold_to_speed_enabled;
         self.pref_hold_speed_value = s.hold_to_speed_value;
-        win::set_hold_to_speed(s.hold_to_speed_enabled);
+        win::set_hold_to_speed(s.hold_to_speed_enabled && self.live_play.is_none());
     }
 
     /// Pauses the new episode and asks "Still watching?" with a 60 s
@@ -9841,8 +11861,8 @@ impl Ctl {
     }
 
     /// Pushes the Auto Sync block in the subtitle menu: button state, status
-    /// text and the nearest subtitle lines when a time has been captured.
-    fn push_sync_state(&self) {
+    /// text and the subtitle lines around the captured time.
+    fn push_sync_state(&mut self) {
         let enabled = self.active_addon_sub().is_some();
         let status = if !enabled {
             self.t(
@@ -9858,7 +11878,7 @@ impl Ctl {
             )
         } else if self.sync_captured_ms.is_some() && self.sync_cues.is_empty() {
             self.t("Ingen tekstlinjer fundet.", "No subtitle lines found.")
-        } else if self.sync_captured_ms.is_none() && !self.sync_cues.is_empty() {
+        } else if self.sync_captured_ms.is_none() {
             self.t(
                 "Pause ved en kendt replik og tryk Fang linje.",
                 "Pause at a known line and press Capture.",
@@ -9889,7 +11909,8 @@ impl Ctl {
             && !self.sync_error
             && let Some(cap) = self.sync_captured_ms
         {
-            for i in nearest_cue_indices(&self.sync_cues, cap, SUB_SYNC_NEAREST_MAX) {
+            for i in nearby_cue_indices(&self.sync_cues, cap, SUB_SYNC_WINDOW_MS, SUB_SYNC_CUE_MAX)
+            {
                 let cue = &self.sync_cues[i];
                 items.push(CueItem {
                     id: shared(&i.to_string()),
@@ -9903,7 +11924,10 @@ impl Ctl {
         self.bar
             .set_sync_error(enabled && self.sync_error && !self.sync_loading);
         self.bar.set_sync_status(shared(&status));
-        self.bar.set_sync_cues(model_rc(items));
+        if update_cue_model(&self.sync_cues_model, items) {
+            self.sync_cues_reset_tick = self.sync_cues_reset_tick.wrapping_add(1);
+            self.bar.set_sync_cues_reset_tick(self.sync_cues_reset_tick);
+        }
     }
 
     /// Clears Auto Sync data, e.g. when the subtitle or the video changes.
@@ -9921,7 +11945,7 @@ impl Ctl {
     }
 
     /// Capture: remembers the current video time and shows the subtitle lines
-    /// nearest to it so the user can pick the matching line.
+    /// around it so the user can pick the matching line.
     fn sub_sync_capture(&mut self) {
         if self.active_addon_sub().is_none() {
             return;
@@ -10013,6 +12037,22 @@ impl Ctl {
         {
             return;
         }
+        // Live TV: seek, chapters, skip segments and next episode do not apply
+        // to a live stream (the bar hides those controls in live mode too).
+        if self.live_play.is_some()
+            && matches!(
+                act,
+                BarAct::SeekBack
+                    | BarAct::SeekForward
+                    | BarAct::SeekTo(_)
+                    | BarAct::SeekPreview(_)
+                    | BarAct::SkipSegment
+                    | BarAct::ChapterPicked(_)
+                    | BarAct::NextEpisode
+            )
+        {
+            return;
+        }
         let state = crate::bridge::app_state();
         let refocus = !matches!(
             &act,
@@ -10029,6 +12069,7 @@ impl Ctl {
                 | BarAct::SyncReload
                 | BarAct::SyncCapture
                 | BarAct::SyncCuePicked(_)
+                | BarAct::SubtitleLangPicked(_)
                 | BarAct::SourcesReload
                 | BarAct::SourcesFilterPicked(_)
         );
@@ -10079,6 +12120,9 @@ impl Ctl {
                 if self.player_menu == 4 {
                     self.open_sources_menu();
                 }
+                if self.player_menu == 1 {
+                    self.refresh_audio_outputs();
+                }
                 self.show_bar();
                 self.layout_bar(true, None);
             }
@@ -10109,7 +12153,42 @@ impl Ctl {
                 self.sync_bar_models();
                 self.show_bar();
             }
+            BarAct::AudioOutputPicked(name) => {
+                // Check the pick against a fresh device list: a device that
+                // vanished after the menu was filled must not be saved or
+                // selected (mpv would accept the name and then fail to open
+                // audio).
+                let outputs = crate::player_audio_outputs();
+                let device = crate::player_audio_device();
+                if name == device {
+                    self.apply_audio_outputs(outputs, device);
+                } else if !name.is_empty() && outputs.iter().any(|(n, _)| n == &name) {
+                    match crate::player_set_audio_device(state, name.clone()) {
+                        Ok(()) => {
+                            // Remember the pick for the next playback: empty
+                            // means "auto", which follows the Windows default
+                            // device.
+                            let stored = if name == "auto" { String::new() } else { name.clone() };
+                            let _ = self.save_playback_pref_edit(|s| s.audio_output = stored);
+                            self.apply_audio_outputs(outputs, name);
+                        }
+                        Err(error) => {
+                            crate::crash_log::note(&format!(
+                                "player: audio-device={name} afvist: {error}"
+                            ));
+                            self.apply_audio_outputs(outputs, device);
+                        }
+                    }
+                } else {
+                    crate::crash_log::note(&format!(
+                        "player: audio-device={name} findes ikke - beholder {device}"
+                    ));
+                    self.apply_audio_outputs(outputs, device);
+                }
+                self.show_bar();
+            }
             BarAct::SubtitlePicked(id) => self.pick_subtitle(&id),
+            BarAct::SubtitleLangPicked(key) => self.pick_subtitle_lang(&key),
             BarAct::SpeedPicked(id) => {
                 if let Ok(v) = id.parse::<f64>() {
                     let _ = crate::player_set_speed(state, v);
@@ -10120,7 +12199,7 @@ impl Ctl {
                 self.show_bar();
             }
             BarAct::SubDelay(delta) => {
-                let v = (self.sub_delay_ms + delta).clamp(-60_000, 60_000);
+                let v = (self.sub_delay_ms + delta).clamp(-SUB_DELAY_LIMIT_MS, SUB_DELAY_LIMIT_MS);
                 self.set_sub_delay(v);
                 self.clear_sync_pick();
                 self.show_bar();
@@ -10178,6 +12257,8 @@ impl Ctl {
                 self.next_auto_triggered = true;
                 self.request_next_episode();
             }
+            BarAct::PrevChannel => self.zap_live_channel(-1),
+            BarAct::NextChannel => self.zap_live_channel(1),
             BarAct::Close => self.close_player(),
         }
         if self.player_active {
@@ -10268,6 +12349,7 @@ impl Ctl {
         }
         self.save_progress(true);
         self.floppy_finish_playback();
+        self.tracking_finish_playback();
         let _ = crate::player_stop_native();
         win::release_subclass();
         win::release_bar();
@@ -10275,6 +12357,9 @@ impl Ctl {
         win::set_bar_menu_open(false);
         self.video_host_hwnd = 0;
         self.player_active = false;
+        self.live_play = None;
+        self.bar.set_live(false);
+        win::set_hold_to_speed(self.pref_hold_to_speed);
         self.hold_speed_active = false;
         self.hold_prev_speed = None;
         self.hide_player_bar();
@@ -10303,7 +12388,9 @@ impl Ctl {
         self.bar.set_has_next(false);
         win::release_banner();
         self.addon_subs.clear();
+        self.addon_subs_loading = false;
         self.external_sub_selected = None;
+        self.sub_lang_key.clear();
         self.active_play_headers = None;
         self.reset_sub_sync();
         self.play = None;
@@ -10319,6 +12406,8 @@ impl Ctl {
             PAGE_DETAIL
         } else if self.streams_from_page == PAGE_CONTINUE {
             PAGE_CONTINUE
+        } else if self.streams_from_page == PAGE_LIVE {
+            PAGE_LIVE
         } else {
             PAGE_HOME
         };
@@ -10344,6 +12433,10 @@ impl Ctl {
         }
         self.page = page;
         self.app.set_page(page);
+        if page == PAGE_LIVE {
+            // Clears the "Spiller" mark on the channel that just stopped.
+            self.update_live_page();
+        }
         win::focus(self.main_hwnd);
         self.spawn_load_watched();
         self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
@@ -10490,6 +12583,7 @@ impl Ctl {
         self.apply_calendar_settings(&settings);
         self.refresh_home_layout_settings();
         self.fill_floppy_settings(&settings);
+        self.fill_tracking_settings(&settings);
         let version = format!("Nuvio-rust {} (Slint)", env!("CARGO_PKG_VERSION"));
         self.app.set_version_text(shared(&version));
         self.refresh_update_ui();
@@ -10795,6 +12889,645 @@ impl Ctl {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Trakt and Simkl (settings card, sign-in, sync and scrobbling)
+    // -----------------------------------------------------------------
+
+    fn fill_tracking_settings(&mut self, settings: &crate::DesktopSettings) {
+        self.app.set_trakt_client_id(shared(&settings.trakt.client_id));
+        self.app.set_trakt_client_secret(shared(""));
+        self.app.set_trakt_redirect_uri(shared(&settings.trakt.redirect_uri));
+        self.app.set_simkl_client_id(shared(&settings.simkl.client_id));
+        self.app.set_trakt_scrobble(settings.trakt.scrobble);
+        self.app.set_trakt_sync_watched(settings.trakt.sync_watched);
+        self.app
+            .set_trakt_sync_progress(settings.trakt.sync_progress);
+        self.app.set_simkl_scrobble(settings.simkl.scrobble);
+        self.app.set_simkl_sync_watched(settings.simkl.sync_watched);
+        self.app
+            .set_simkl_sync_progress(settings.simkl.sync_progress);
+        self.render_tracking_status();
+    }
+
+    fn tracking_error_text(&self, code: &str) -> String {
+        let code = code.trim();
+        if let Some(rest) = code.strip_prefix("trakt_request_failed: ") {
+            return format!(
+                "{}{rest}",
+                self.t("Kunne ikke kontakte Trakt: ", "Could not reach Trakt: ")
+            );
+        }
+        if let Some(rest) = code.strip_prefix("simkl_request_failed: ") {
+            return format!(
+                "{}{rest}",
+                self.t("Kunne ikke kontakte Simkl: ", "Could not reach Simkl: ")
+            );
+        }
+        match code {
+            "trakt_auth_expired" => self.t(
+                "Trakt-forbindelsen er udløbet. Forbind igen.",
+                "Trakt connection expired. Connect again.",
+            ),
+            "simkl_auth_expired" => self.t(
+                "Simkl-forbindelsen er udløbet. Forbind igen.",
+                "Simkl connection expired. Connect again.",
+            ),
+            "trakt_expired" | "simkl_expired" => {
+                self.t("Koden udløb. Prøv igen.", "The code expired. Try again.")
+            }
+            "trakt_denied" => {
+                self.t("Adgang blev afvist på Trakt.", "Access was denied on Trakt.")
+            }
+            "trakt_missing_credentials" => self.t(
+                "Udfyld Client ID og Client Secret.",
+                "Fill in the Client ID and Client Secret.",
+            ),
+            "simkl_missing_credentials" => {
+                self.t("Udfyld Client ID.", "Fill in the Client ID.")
+            }
+            "trakt_refresh_failed" => self.t(
+                "Kunne ikke forny Trakt-adgangen. Forbind igen.",
+                "Could not refresh the Trakt access. Connect again.",
+            ),
+            "not_configured" => self.t(
+                "Ingen tjeneste er forbundet.",
+                "No service is connected.",
+            ),
+            "" => self.t("Ukendt fejl.", "Unknown error."),
+            other => {
+                if let Some(rest) = other.strip_prefix("trakt: ") {
+                    format!("{}{rest}", self.t("Trakt-fejl: ", "Trakt error: "))
+                } else if let Some(rest) = other.strip_prefix("simkl: ") {
+                    format!("{}{rest}", self.t("Simkl-fejl: ", "Simkl error: "))
+                } else {
+                    other.to_string()
+                }
+            }
+        }
+    }
+
+    fn tracking_synced_text(&self, watched: usize, resume: usize) -> String {
+        if self.lang_en {
+            format!("Synced · {watched} watched · {resume} in progress")
+        } else {
+            format!("Synkroniseret · {watched} sete · {resume} i gang")
+        }
+    }
+
+    fn provider_status_parts(
+        &self,
+        simkl: bool,
+        connected: bool,
+        username: &str,
+    ) -> (String, &'static str) {
+        let src = if simkl {
+            &self.simkl_status_src
+        } else {
+            &self.trakt_status_src
+        };
+        if connected {
+            match src {
+                Some(ProviderStatus::Error(e)) => (self.tracking_error_text(e), "error"),
+                _ if self.tracking_syncing
+                    || matches!(src, Some(ProviderStatus::Syncing)) =>
+                {
+                    (self.t("Synkroniserer…", "Syncing…"), "accent")
+                }
+                Some(ProviderStatus::Synced { watched, resume }) => {
+                    (self.tracking_synced_text(*watched, *resume), "ok")
+                }
+                Some(ProviderStatus::Waiting { .. }) => (
+                    self.t("Venter på godkendelse…", "Waiting for approval…"),
+                    "accent",
+                ),
+                _ => {
+                    let name = username.trim();
+                    if name.is_empty() {
+                        (self.t("Forbundet", "Connected"), "ok")
+                    } else {
+                        (
+                            format!("{}{name}", self.t("Forbundet som ", "Connected as ")),
+                            "ok",
+                        )
+                    }
+                }
+            }
+        } else {
+            match src {
+                Some(ProviderStatus::Waiting { .. }) => (
+                    self.t("Venter på godkendelse…", "Waiting for approval…"),
+                    "accent",
+                ),
+                Some(ProviderStatus::Error(e)) => (self.tracking_error_text(e), "error"),
+                Some(ProviderStatus::Disconnected) => {
+                    (self.t("Afbrudt.", "Disconnected."), "muted")
+                }
+                _ => (self.t("Ikke forbundet", "Not connected"), "muted"),
+            }
+        }
+    }
+
+    fn render_tracking_status(&mut self) {
+        let kv = crate::bridge::state_ref().kv.clone();
+        let pid = crate::active_profile_idx(&kv);
+        let trakt_conn = crate::tracking::trakt_connected(&kv, pid);
+        let simkl_conn = crate::tracking::simkl_connected(&kv, pid);
+        let trakt_user = crate::tracking::trakt_username(&kv, pid);
+        let simkl_user = crate::tracking::simkl_username(&kv, pid);
+
+        let (trakt_text, trakt_tone) =
+            self.provider_status_parts(false, trakt_conn, &trakt_user);
+        let (simkl_text, simkl_tone) =
+            self.provider_status_parts(true, simkl_conn, &simkl_user);
+
+        let (trakt_pending, trakt_code, trakt_url) = match &self.trakt_status_src {
+            Some(ProviderStatus::Waiting { code, url }) => (true, code.clone(), url.clone()),
+            _ => (false, String::new(), String::new()),
+        };
+        let (simkl_pending, simkl_code, simkl_url) = match &self.simkl_status_src {
+            Some(ProviderStatus::Waiting { code, url }) => (true, code.clone(), url.clone()),
+            _ => (false, String::new(), String::new()),
+        };
+        let trakt_busy = trakt_pending
+            || matches!(self.trakt_status_src, Some(ProviderStatus::Syncing))
+            || (self.tracking_syncing && trakt_conn);
+        let simkl_busy = simkl_pending
+            || matches!(self.simkl_status_src, Some(ProviderStatus::Syncing))
+            || (self.tracking_syncing && simkl_conn);
+
+        self.app.set_trakt_connected(trakt_conn);
+        self.app.set_trakt_busy(trakt_busy);
+        self.app.set_trakt_status(shared(&trakt_text));
+        self.app.set_trakt_status_tone(shared(trakt_tone));
+        self.app.set_trakt_pending(trakt_pending);
+        self.app.set_trakt_pending_code(shared(&trakt_code));
+        self.app.set_trakt_pending_url(shared(&trakt_url));
+        self.app.set_trakt_account(shared(trakt_user.trim()));
+        self.app.set_simkl_connected(simkl_conn);
+        self.app.set_simkl_busy(simkl_busy);
+        self.app.set_simkl_status(shared(&simkl_text));
+        self.app.set_simkl_status_tone(shared(simkl_tone));
+        self.app.set_simkl_pending(simkl_pending);
+        self.app.set_simkl_pending_code(shared(&simkl_code));
+        self.app.set_simkl_pending_url(shared(&simkl_url));
+        self.app.set_simkl_account(shared(simkl_user.trim()));
+    }
+
+    fn tracking_toggle(&mut self, provider: &str, toggle: &str) {
+        let provider = if provider == "simkl" { "simkl" } else { "trakt" };
+        let kv = crate::bridge::state_ref().kv.clone();
+        let settings = crate::load_settings_inner(&kv);
+        use crate::tracking::TrackToggle;
+        let (current, kind) = match (provider, toggle) {
+            ("simkl", "scrobble") => (settings.simkl.scrobble, TrackToggle::Scrobble),
+            ("simkl", "watched" | "sync-watched") => {
+                (settings.simkl.sync_watched, TrackToggle::SyncWatched)
+            }
+            ("simkl", "progress" | "sync-progress") => {
+                (settings.simkl.sync_progress, TrackToggle::SyncProgress)
+            }
+            ("trakt", "scrobble") => (settings.trakt.scrobble, TrackToggle::Scrobble),
+            ("trakt", "watched" | "sync-watched") => {
+                (settings.trakt.sync_watched, TrackToggle::SyncWatched)
+            }
+            ("trakt", "progress" | "sync-progress") => {
+                (settings.trakt.sync_progress, TrackToggle::SyncProgress)
+            }
+            _ => return,
+        };
+        if crate::tracking::set_toggle(&kv, provider, kind, !current).is_err() {
+            return;
+        }
+        // A watched-history change takes effect on the next sync.
+        if matches!(kind, TrackToggle::SyncWatched) && !current {
+            self.tracking_last_auto_ms = 0;
+        }
+        let settings = crate::load_settings_inner(&kv);
+        self.fill_tracking_settings(&settings);
+    }
+
+    fn next_tracking_generation(&mut self) -> u64 {
+        let generation = self
+            .tracking_cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.tracking_gen = generation;
+        generation
+    }
+
+    fn trakt_begin_auth(&mut self, client_id: &str, client_secret: &str, redirect_uri: &str) {
+        let generation = self.next_tracking_generation();
+        self.trakt_status_src = None;
+        self.simkl_status_src = None;
+        self.app.set_trakt_client_secret(shared(""));
+        self.render_tracking_status();
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        let client_id = client_id.to_string();
+        let client_secret = client_secret.to_string();
+        let redirect_uri = redirect_uri.to_string();
+        self.rt.spawn(async move {
+            let res = crate::tracking::trakt_begin_device_auth(
+                kv,
+                &client_id,
+                &client_secret,
+                &redirect_uri,
+            )
+            .await;
+            let _ = tx.send(Msg::TraktAuthStarted(generation, res));
+        });
+    }
+
+    fn on_trakt_auth_started(
+        &mut self,
+        generation: u64,
+        res: Result<crate::tracking::TraktDeviceStart, String>,
+    ) {
+        if generation != self.tracking_gen {
+            return;
+        }
+        match res {
+            Ok(start) => {
+                self.trakt_status_src = Some(ProviderStatus::Waiting {
+                    code: start.user_code.clone(),
+                    url: start.verification_url.clone(),
+                });
+                self.render_tracking_status();
+                let _ = win::open_url(&start.verification_url);
+                let kv = crate::bridge::state_ref().kv.clone();
+                let tx = self.tx.clone();
+                let cancel = self.tracking_cancel.clone();
+                self.rt.spawn(async move {
+                    let res = crate::tracking::trakt_wait_device_auth(
+                        kv,
+                        start.device_code,
+                        start.interval_secs,
+                        start.expires_in_secs,
+                        cancel,
+                        generation,
+                    )
+                    .await;
+                    let _ = tx.send(Msg::TraktAuthDone(generation, res));
+                });
+            }
+            Err(e) => {
+                self.trakt_status_src = Some(ProviderStatus::Error(e));
+                self.render_tracking_status();
+            }
+        }
+    }
+
+    fn on_trakt_auth_done(&mut self, generation: u64, res: Result<String, String>) {
+        if generation != self.tracking_gen {
+            return;
+        }
+        match res {
+            Ok(_username) => {
+                self.trakt_status_src = Some(ProviderStatus::Connected);
+                self.render_tracking_status();
+                self.tracking_sync_now(false);
+            }
+            Err(e) if e == "cancelled" => {}
+            Err(e) => {
+                self.trakt_status_src = Some(ProviderStatus::Error(e));
+                self.render_tracking_status();
+            }
+        }
+    }
+
+    fn trakt_disconnect(&mut self) {
+        self.next_tracking_generation();
+        let kv = crate::bridge::state_ref().kv.clone();
+        match crate::tracking::disconnect_trakt(&kv) {
+            Ok(revoke) => {
+                if let Some((creds, token)) = revoke {
+                    self.rt.spawn(async move {
+                        crate::tracking::revoke_trakt(creds, token).await;
+                    });
+                }
+                self.trakt_status_src = Some(ProviderStatus::Disconnected);
+                self.app.set_trakt_client_secret(shared(""));
+                self.render_tracking_status();
+            }
+            Err(e) => {
+                self.trakt_status_src = Some(ProviderStatus::Error(e));
+                self.render_tracking_status();
+            }
+        }
+    }
+
+    fn simkl_begin_pin(&mut self, client_id: &str) {
+        let generation = self.next_tracking_generation();
+        self.simkl_status_src = None;
+        self.trakt_status_src = None;
+        self.render_tracking_status();
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        let client_id = client_id.to_string();
+        self.rt.spawn(async move {
+            let res = crate::tracking::simkl_begin_pin(kv, &client_id).await;
+            let _ = tx.send(Msg::SimklAuthStarted(generation, res));
+        });
+    }
+
+    fn on_simkl_auth_started(
+        &mut self,
+        generation: u64,
+        res: Result<crate::tracking::SimklPinStart, String>,
+    ) {
+        if generation != self.tracking_gen {
+            return;
+        }
+        match res {
+            Ok(start) => {
+                self.simkl_status_src = Some(ProviderStatus::Waiting {
+                    code: start.user_code.clone(),
+                    url: start.verification_url.clone(),
+                });
+                self.render_tracking_status();
+                let _ = win::open_url(&start.verification_url);
+                let kv = crate::bridge::state_ref().kv.clone();
+                let tx = self.tx.clone();
+                let cancel = self.tracking_cancel.clone();
+                self.rt.spawn(async move {
+                    let res = crate::tracking::simkl_wait_pin(
+                        kv,
+                        start.user_code,
+                        start.interval_secs,
+                        start.expires_in_secs,
+                        cancel,
+                        generation,
+                    )
+                    .await;
+                    let _ = tx.send(Msg::SimklAuthDone(generation, res));
+                });
+            }
+            Err(e) => {
+                self.simkl_status_src = Some(ProviderStatus::Error(e));
+                self.render_tracking_status();
+            }
+        }
+    }
+
+    fn on_simkl_auth_done(&mut self, generation: u64, res: Result<String, String>) {
+        if generation != self.tracking_gen {
+            return;
+        }
+        match res {
+            Ok(_username) => {
+                self.simkl_status_src = Some(ProviderStatus::Connected);
+                self.render_tracking_status();
+                self.tracking_sync_now(false);
+            }
+            Err(e) if e == "cancelled" => {}
+            Err(e) => {
+                self.simkl_status_src = Some(ProviderStatus::Error(e));
+                self.render_tracking_status();
+            }
+        }
+    }
+
+    fn simkl_disconnect(&mut self) {
+        self.next_tracking_generation();
+        let kv = crate::bridge::state_ref().kv.clone();
+        match crate::tracking::disconnect_simkl(&kv) {
+            Ok(()) => {
+                self.simkl_status_src = Some(ProviderStatus::Disconnected);
+                self.render_tracking_status();
+            }
+            Err(e) => {
+                self.simkl_status_src = Some(ProviderStatus::Error(e));
+                self.render_tracking_status();
+            }
+        }
+    }
+
+    fn tracking_cancel(&mut self) {
+        self.next_tracking_generation();
+        if matches!(self.trakt_status_src, Some(ProviderStatus::Waiting { .. })) {
+            self.trakt_status_src = None;
+        }
+        if matches!(self.simkl_status_src, Some(ProviderStatus::Waiting { .. })) {
+            self.simkl_status_src = None;
+        }
+        self.render_tracking_status();
+    }
+
+    fn tracking_open_url(&mut self) {
+        let trakt = match &self.trakt_status_src {
+            Some(ProviderStatus::Waiting { url, .. }) if !url.is_empty() => Some(url.clone()),
+            _ => None,
+        };
+        let simkl = match &self.simkl_status_src {
+            Some(ProviderStatus::Waiting { url, .. }) if !url.is_empty() => Some(url.clone()),
+            _ => None,
+        };
+        if let Some(url) = trakt.or(simkl) {
+            let _ = win::open_url(&url);
+        }
+    }
+
+    fn tracking_sync_now(&mut self, manual: bool) {
+        if self.tracking_syncing {
+            return;
+        }
+        let kv = crate::bridge::state_ref().kv.clone();
+        if !crate::tracking::enabled(&kv) {
+            return;
+        }
+        self.tracking_syncing = true;
+        self.tracking_last_auto_ms = unix_ms().max(0) as u64;
+        if manual {
+            let pid = crate::active_profile_idx(&kv);
+            if crate::tracking::trakt_connected(&kv, pid) {
+                self.trakt_status_src = Some(ProviderStatus::Syncing);
+            }
+            if crate::tracking::simkl_connected(&kv, pid) {
+                self.simkl_status_src = Some(ProviderStatus::Syncing);
+            }
+            self.render_tracking_status();
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::tracking::sync_now(kv).await;
+            let _ = tx.send(Msg::TrackingSynced(res));
+        });
+    }
+
+    fn on_tracking_synced(&mut self, res: Result<crate::tracking::TrackingSyncSummary, String>) {
+        self.tracking_syncing = false;
+        let kv = crate::bridge::state_ref().kv.clone();
+        let pid = crate::active_profile_idx(&kv);
+        let settings = crate::load_settings_inner(&kv);
+        let trakt_conn = crate::tracking::trakt_connected(&kv, pid);
+        let simkl_conn = crate::tracking::simkl_connected(&kv, pid);
+        match res {
+            Ok(summary) => {
+                let warning = summary.warning.clone();
+                if trakt_conn || settings.trakt.enabled {
+                    self.trakt_status_src = Some(match &warning {
+                        Some(w) if w.starts_with("trakt") => ProviderStatus::Error(w.clone()),
+                        _ if trakt_conn => ProviderStatus::Synced {
+                            watched: summary.watched,
+                            resume: summary.resume,
+                        },
+                        _ => ProviderStatus::Disconnected,
+                    });
+                }
+                if simkl_conn || settings.simkl.enabled {
+                    self.simkl_status_src = Some(match &warning {
+                        Some(w) if w.starts_with("simkl") => ProviderStatus::Error(w.clone()),
+                        _ if simkl_conn => ProviderStatus::Synced {
+                            watched: summary.watched,
+                            resume: summary.resume,
+                        },
+                        _ => ProviderStatus::Disconnected,
+                    });
+                }
+                if summary.changed {
+                    self.progress = crate::load_local_progress_inner(&kv);
+                    self.spawn_load_watched();
+                    self.refresh_cw();
+                    if self.page == PAGE_DETAIL {
+                        self.refresh_detail_flags();
+                        self.apply_detail_season();
+                    }
+                }
+            }
+            Err(e) => {
+                if trakt_conn || settings.trakt.enabled {
+                    self.trakt_status_src = Some(ProviderStatus::Error(e.clone()));
+                }
+                if simkl_conn || settings.simkl.enabled {
+                    self.simkl_status_src = Some(ProviderStatus::Error(e));
+                }
+            }
+        }
+        self.render_tracking_status();
+    }
+
+    fn tick_tracking(&mut self) {
+        let now = unix_ms().max(0) as u64;
+        if now.saturating_sub(self.tracking_last_auto_ms) < 60_000 {
+            return;
+        }
+        self.tracking_last_auto_ms = now;
+        if self.tracking_syncing {
+            return;
+        }
+        let kv = crate::bridge::state_ref().kv.clone();
+        if crate::tracking::enabled(&kv) {
+            self.tracking_sync_now(false);
+        }
+    }
+
+    fn tracking_on_state(&mut self) {
+        let Some(session) = self.track_play.as_mut() else {
+            return;
+        };
+        // Natural end of playback: no pause event. Close or the next-episode
+        // switch sends the completed stop instead.
+        if self.player_ended {
+            return;
+        }
+        let mut event: Option<crate::tracking::ScrobbleAction> = None;
+        if !session.started {
+            if !self.player_loading {
+                session.started = true;
+                session.paused = self.player_paused;
+                event = Some(crate::tracking::ScrobbleAction::Start);
+            }
+        } else if self.player_paused && !session.paused {
+            session.paused = true;
+            event = Some(crate::tracking::ScrobbleAction::Pause);
+        } else if !self.player_paused && session.paused {
+            session.paused = false;
+            event = Some(crate::tracking::ScrobbleAction::Start);
+        }
+        if let Some(action) = event {
+            self.track_scrobble(action, self.player_pos, self.player_dur, false);
+        }
+    }
+
+    fn tracking_finish_playback(&mut self) {
+        let Some(session) = self.track_play.take() else {
+            return;
+        };
+        if !session.started {
+            return;
+        }
+        let pos = self.player_pos;
+        let dur = self.player_dur;
+        let completed = self.player_ended
+            || (dur > 0.0 && pos / dur >= crate::CONTINUE_COMPLETE_FRACTION);
+        // Under 1 % watched and not completed: send pause, not stop, so an
+        // earlier resume point at the service is kept.
+        let action = if !completed && (dur <= 0.0 || pos / dur < 0.01) {
+            crate::tracking::ScrobbleAction::Pause
+        } else {
+            crate::tracking::ScrobbleAction::Stop
+        };
+        self.send_track_scrobble(
+            action,
+            session.content_id,
+            session.content_type,
+            session.title,
+            session.season,
+            session.episode,
+            pos,
+            dur,
+            completed,
+        );
+    }
+
+    fn track_scrobble(
+        &mut self,
+        action: crate::tracking::ScrobbleAction,
+        position: f64,
+        duration: f64,
+        completed: bool,
+    ) {
+        let Some(session) = self.track_play.as_ref() else {
+            return;
+        };
+        let (content_id, content_type, title) = (
+            session.content_id.clone(),
+            session.content_type.clone(),
+            session.title.clone(),
+        );
+        let (season, episode) = (session.season, session.episode);
+        self.send_track_scrobble(
+            action, content_id, content_type, title, season, episode, position, duration,
+            completed,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_track_scrobble(
+        &mut self,
+        action: crate::tracking::ScrobbleAction,
+        content_id: String,
+        content_type: String,
+        title: String,
+        season: Option<i32>,
+        episode: Option<i32>,
+        position: f64,
+        duration: f64,
+        completed: bool,
+    ) {
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tasks = self.tracking_tasks.clone();
+        tasks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.rt.spawn(async move {
+            crate::tracking::scrobble(
+                kv, action, content_id, content_type, title, season, episode, position,
+                duration, completed,
+            )
+            .await;
+            tasks.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
     fn floppy_send(
         &mut self,
         target: &FloppyTarget,
@@ -11028,7 +13761,7 @@ impl Ctl {
         let value = !crate::load_settings_inner(&state.kv).hold_to_speed_enabled;
         if self.save_playback_pref_edit(|s| s.hold_to_speed_enabled = value) {
             self.pref_hold_to_speed = value;
-            win::set_hold_to_speed(value);
+            win::set_hold_to_speed(value && self.live_play.is_none());
             self.app.set_hold_to_speed(value);
             self.mark_playback_saved();
         }
@@ -11176,6 +13909,7 @@ impl Ctl {
         if self.player_active {
             self.save_progress(true);
             self.floppy_finish_playback();
+            self.tracking_finish_playback();
         }
         let state = crate::bridge::app_state();
         let _ = self.rt.block_on(async {
@@ -11184,6 +13918,18 @@ impl Ctl {
                 crate::flush_progress_pending_now(state),
             )
             .await
+        });
+        // Give an in-flight final Trakt/Simkl scrobble (and a token refresh
+        // in front of it) a moment to finish before the process exits.
+        let tasks = self.tracking_tasks.clone();
+        self.rt.block_on(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            while tasks.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         });
         win::tray_remove(self.tray_hwnd());
         request_exit(0);
@@ -12098,6 +14844,15 @@ impl Ctl {
             PAGE_SEARCH | PAGE_LIBRARY | PAGE_CONTINUE | PAGE_CALENDAR | PAGE_SETTINGS => {
                 self.nav_back_or(PAGE_HOME)
             }
+            PAGE_LIVE => {
+                if self.live_editing && !self.live_catalog.channels.is_empty() {
+                    self.on_live_cancel_edit();
+                } else if self.live_show_guide {
+                    self.on_live_guide_toggle();
+                } else {
+                    self.nav_back_or(PAGE_HOME);
+                }
+            }
             _ => {}
         }
     }
@@ -12172,7 +14927,6 @@ impl Ctl {
                 } else if search_gen == self.sources_gen && self.player_active {
                     self.sources_loading = false;
                     self.rebuild_sources_model();
-                    self.request_sources_scroll();
                 } else if search_gen == self.streams_gen
                     && self.page == PAGE_STREAMS
                 {
@@ -12237,6 +14991,13 @@ impl Ctl {
             },
             Msg::HomeAck(res) => self.on_home_ack(res),
             Msg::Calendar { run_id, result } => self.on_calendar(run_id, result),
+            Msg::LiveLoaded { run_id, result } => self.on_live_loaded(run_id, result),
+            Msg::LiveGuide { run_id, result } => self.on_live_guide(run_id, result),
+            Msg::LiveLink {
+                run_id,
+                channel_id,
+                result,
+            } => self.on_live_link(run_id, channel_id, result),
             Msg::SearchAck { seq, result } => self.on_search_ack(seq, result),
             Msg::Detail(mt, id, res) => self.on_detail(mt, id, res),
             Msg::EpisodeOverviews {
@@ -12260,19 +15021,29 @@ impl Ctl {
             Msg::FloppyConnected(res) => self.on_floppy_connected(res),
             Msg::FloppySynced(res) => self.on_floppy_synced(res),
             Msg::FloppyDiag(generation, res) => self.on_floppy_diag(generation, res),
+            Msg::TraktAuthStarted(generation, res) => {
+                self.on_trakt_auth_started(generation, res)
+            }
+            Msg::TraktAuthDone(generation, res) => self.on_trakt_auth_done(generation, res),
+            Msg::SimklAuthStarted(generation, res) => {
+                self.on_simkl_auth_started(generation, res)
+            }
+            Msg::SimklAuthDone(generation, res) => self.on_simkl_auth_done(generation, res),
+            Msg::TrackingSynced(res) => self.on_tracking_synced(res),
             Msg::LibraryPulled(res) => self.on_library_pulled(res),
             Msg::LibraryToggled(id, res) => self.on_library_toggled(id, res),
             Msg::ContinueAction(res) => self.on_continue_action(res),
             Msg::Addons(res) => self.on_addons(res, false),
             Msg::AddonAdded(res) => self.on_addons(res, true),
             Msg::AddonSubs { generation, result } => {
-                if generation == self.subs_gen && self.player_active
-                    && let Ok(list) = result
-                {
-                    self.addon_subs = list
-                        .into_iter()
-                        .filter(|s| !s.url.trim().is_empty())
-                        .collect();
+                if generation == self.subs_gen && self.player_active {
+                    self.addon_subs_loading = false;
+                    if let Ok(list) = result {
+                        self.addon_subs = list
+                            .into_iter()
+                            .filter(|s| !s.url.trim().is_empty())
+                            .collect();
+                    }
                     self.sync_bar_models();
                     self.push_sync_state();
                 }
@@ -12332,6 +15103,8 @@ impl Ctl {
             || self.home_loading
             || self.cw_pending
             || self.calendar_loading
+            || self.live_loading
+            || self.live_guide_loading
             || self.library_loading
             || self.detail_busy
             || self.streams_loading
@@ -12380,6 +15153,24 @@ impl Ctl {
             self.streams_dirty = false;
             self.rebuild_streams_model();
         }
+        // Live TV keeps "now"/progress bars and the guide's now line current:
+        // rebuild the visible live view once per minute while it is on screen.
+        if self.page == PAGE_LIVE
+            && !self.live_catalog.channels.is_empty()
+            && !self.live_loading
+            && !self.live_editing
+            && !self.player_active
+        {
+            let minute = (win::epoch_ms() / 60_000) as i64;
+            if minute != self.live_minute {
+                self.live_minute = minute;
+                if self.live_show_guide {
+                    self.rebuild_live_guide(false);
+                } else {
+                    self.rebuild_live_channels();
+                }
+            }
+        }
         if let Some(cols) = self.home_cols_pending.take()
             && cols != self.home_cols
         {
@@ -12401,6 +15192,7 @@ impl Ctl {
             self.save_progress(false);
         }
         self.tick_floppy();
+        self.tick_tracking();
         self.pump_images();
     }
 
@@ -12476,6 +15268,15 @@ pub fn run() {
     apply_labels(&app, lang_en);
     bar.set_labels(player_labels(lang_en));
     bar.set_win_title(player_window_title(lang_en));
+    let sync_cues_model: Rc<VecModel<CueItem>> =
+        Rc::new(VecModel::from(Vec::<CueItem>::new()));
+    bar.set_sync_cues(ModelRc::from(sync_cues_model.clone()));
+    let sources_model: Rc<VecModel<SourceItem>> =
+        Rc::new(VecModel::from(Vec::<SourceItem>::new()));
+    let source_filters_model: Rc<VecModel<StreamCat>> =
+        Rc::new(VecModel::from(Vec::<StreamCat>::new()));
+    bar.set_sources(ModelRc::from(sources_model.clone()));
+    bar.set_source_filters(ModelRc::from(source_filters_model.clone()));
     banner.set_labels(player_labels(lang_en));
     banner.set_action_text(player_labels(lang_en).watch);
     banner.set_playable(true);
@@ -12524,8 +15325,16 @@ pub fn run() {
             let _ = t.send(Msg::Bar(BarAct::AudioPicked(id.to_string())));
         });
         let t = tx.clone();
+        bar.on_audio_output_picked(move |id| {
+            let _ = t.send(Msg::Bar(BarAct::AudioOutputPicked(id.to_string())));
+        });
+        let t = tx.clone();
         bar.on_subtitle_picked(move |id| {
             let _ = t.send(Msg::Bar(BarAct::SubtitlePicked(id.to_string())));
+        });
+        let t = tx.clone();
+        bar.on_subtitle_lang_picked(move |key| {
+            let _ = t.send(Msg::Bar(BarAct::SubtitleLangPicked(key.to_string())));
         });
         let t = tx.clone();
         bar.on_speed_picked(move |id| {
@@ -12604,6 +15413,14 @@ pub fn run() {
             let _ = t.send(Msg::Bar(BarAct::NextEpisode));
         });
         let t = tx.clone();
+        bar.on_prev_channel(move || {
+            let _ = t.send(Msg::Bar(BarAct::PrevChannel));
+        });
+        let t = tx.clone();
+        bar.on_next_channel(move || {
+            let _ = t.send(Msg::Bar(BarAct::NextChannel));
+        });
+        let t = tx.clone();
         banner.on_watch(move || {
             let _ = t.send(Msg::Video(VideoAction::NextEpisode));
         });
@@ -12619,6 +15436,14 @@ pub fn run() {
         Rc::new(VecModel::from(Vec::<ContinueItem>::new()));
     let calendar_episode_model: Rc<VecModel<CalendarEpisodeItem>> =
         Rc::new(VecModel::from(Vec::<CalendarEpisodeItem>::new()));
+    let live_model: Rc<VecModel<LiveChannelItem>> =
+        Rc::new(VecModel::from(Vec::<LiveChannelItem>::new()));
+    let live_filters_model: Rc<VecModel<LiveFilterItem>> =
+        Rc::new(VecModel::from(Vec::<LiveFilterItem>::new()));
+    let live_guide_model: Rc<VecModel<LiveGuideRow>> =
+        Rc::new(VecModel::from(Vec::<LiveGuideRow>::new()));
+    let live_ruler_model: Rc<VecModel<LiveRulerTick>> =
+        Rc::new(VecModel::from(Vec::<LiveRulerTick>::new()));
     let episodes_model: Rc<VecModel<EpisodeItem>> =
         Rc::new(VecModel::from(Vec::<EpisodeItem>::new()));
     let detail_cast_model: Rc<VecModel<PersonItem>> =
@@ -12633,6 +15458,10 @@ pub fn run() {
     app.set_continue_cards(ModelRc::from(cw_model.clone()));
     app.set_home_continue_cards(ModelRc::from(home_cw_model.clone()));
     app.set_calendar_episodes(ModelRc::from(calendar_episode_model.clone()));
+    app.set_live_channels(ModelRc::from(live_model.clone()));
+    app.set_live_filters(ModelRc::from(live_filters_model.clone()));
+    app.set_live_guide(ModelRc::from(live_guide_model.clone()));
+    app.set_live_guide_ticks(ModelRc::from(live_ruler_model.clone()));
     app.set_detail_episodes(ModelRc::from(episodes_model.clone()));
     app.set_detail_cast(ModelRc::from(detail_cast_model.clone()));
     app.set_detail_extra_sections(detail_grid.model());
@@ -12754,6 +15583,14 @@ pub fn run() {
         floppy_status_src: None,
         floppy_conn_diag: None,
         floppy_diag_gen: 0,
+        trakt_status_src: None,
+        simkl_status_src: None,
+        tracking_syncing: false,
+        tracking_last_auto_ms: 0,
+        tracking_gen: 0,
+        tracking_cancel: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tracking_tasks: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        track_play: None,
         detail: None,
         detail_req: None,
         detail_busy: false,
@@ -12783,8 +15620,33 @@ pub fn run() {
         sources_gen: SOURCES_SEARCH_GEN_BASE,
         sources_loading: false,
         sources_status: String::new(),
-        sources_scroll_row: 0,
+        sources_scroll_row: -1,
         sources_scroll_tick: 0,
+        sources_model,
+        source_filters_model,
+        live_catalog: crate::LiveCatalog::default(),
+        live_loaded: false,
+        live_loading: false,
+        live_guide_loading: false,
+        live_show_guide: false,
+        live_editing: false,
+        live_status: String::new(),
+        live_status_error: false,
+        live_filter: String::new(),
+        live_query: String::new(),
+        live_gen: 0,
+        live_link_gen: 0,
+        live_model,
+        live_urls: Vec::new(),
+        live_filters_model,
+        live_guide_model,
+        live_guide_urls: Vec::new(),
+        live_ruler_model,
+        live_guide_origin: 0,
+        live_guide_rev: 0,
+        live_minute: 0,
+        live_visible_ids: Vec::new(),
+        live_play: None,
         play: None,
         player_active: false,
         player_paused: false,
@@ -12798,8 +15660,13 @@ pub fn run() {
         player_speed: 1.0,
         player_audio: Vec::new(),
         player_subs: Vec::new(),
+        audio_outputs: Vec::new(),
+        audio_output_device: String::new(),
+        audio_output_sig: u64::MAX,
         external_sub_selected: None,
         addon_subs: Vec::new(),
+        addon_subs_loading: false,
+        sub_lang_key: String::new(),
         active_play_headers: None,
         subs_gen: 0,
         player_menu: 0,
@@ -12841,6 +15708,8 @@ pub fn run() {
         sync_applied_ms: None,
         sync_selected_cue: None,
         sync_cues: Vec::new(),
+        sync_cues_model,
+        sync_cues_reset_tick: 0,
         bar_visible: false,
         inactive_bar: false,
         last_activity_seen: 0,
@@ -13263,6 +16132,41 @@ pub fn run() {
             guard(|| c.borrow_mut().floppy_disconnect());
         });
         let c = ctl.clone();
+        app.on_trakt_connect(move |client_id, client_secret, redirect_uri| {
+            guard(|| {
+                c.borrow_mut()
+                    .trakt_begin_auth(&client_id, &client_secret, &redirect_uri)
+            });
+        });
+        let c = ctl.clone();
+        app.on_simkl_connect(move |client_id| {
+            guard(|| c.borrow_mut().simkl_begin_pin(&client_id));
+        });
+        let c = ctl.clone();
+        app.on_tracking_sync(move || {
+            guard(|| c.borrow_mut().tracking_sync_now(true));
+        });
+        let c = ctl.clone();
+        app.on_tracking_cancel(move || {
+            guard(|| c.borrow_mut().tracking_cancel());
+        });
+        let c = ctl.clone();
+        app.on_tracking_open_url(move || {
+            guard(|| c.borrow_mut().tracking_open_url());
+        });
+        let c = ctl.clone();
+        app.on_tracking_toggle(move |provider, toggle| {
+            guard(|| c.borrow_mut().tracking_toggle(&provider, &toggle));
+        });
+        let c = ctl.clone();
+        app.on_trakt_disconnect(move || {
+            guard(|| c.borrow_mut().trakt_disconnect());
+        });
+        let c = ctl.clone();
+        app.on_simkl_disconnect(move || {
+            guard(|| c.borrow_mut().simkl_disconnect());
+        });
+        let c = ctl.clone();
         app.on_addons_back(move || {
             guard(|| c.borrow_mut().nav_back_or(PAGE_SETTINGS));
         });
@@ -13285,6 +16189,62 @@ pub fn run() {
         let c = ctl.clone();
         app.on_addon_refresh(move |url| {
             guard(|| c.borrow_mut().addon_refresh(&url));
+        });
+        let c = ctl.clone();
+        app.on_live_provider_picked(move |provider| {
+            guard(|| c.borrow_mut().on_live_provider_picked(&provider));
+        });
+        let c = ctl.clone();
+        app.on_live_load_m3u(move || {
+            guard(|| c.borrow_mut().on_live_load_m3u());
+        });
+        let c = ctl.clone();
+        app.on_live_pick_file(move || {
+            guard(|| c.borrow_mut().on_live_pick_file());
+        });
+        let c = ctl.clone();
+        app.on_live_load_xtream(move || {
+            guard(|| c.borrow_mut().on_live_load_xtream());
+        });
+        let c = ctl.clone();
+        app.on_live_load_stalker(move || {
+            guard(|| c.borrow_mut().on_live_load_stalker());
+        });
+        let c = ctl.clone();
+        app.on_live_edit_source(move || {
+            guard(|| c.borrow_mut().on_live_edit_source());
+        });
+        let c = ctl.clone();
+        app.on_live_cancel_edit(move || {
+            guard(|| c.borrow_mut().on_live_cancel_edit());
+        });
+        let c = ctl.clone();
+        app.on_live_disconnect(move || {
+            guard(|| c.borrow_mut().on_live_disconnect());
+        });
+        let c = ctl.clone();
+        app.on_live_refresh(move || {
+            guard(|| c.borrow_mut().on_live_refresh());
+        });
+        let c = ctl.clone();
+        app.on_live_search_changed(move |text| {
+            guard(|| c.borrow_mut().on_live_search_changed(&text));
+        });
+        let c = ctl.clone();
+        app.on_live_filter_picked(move |key| {
+            guard(|| c.borrow_mut().on_live_filter_picked(&key));
+        });
+        let c = ctl.clone();
+        app.on_live_favorite_toggle(move |id| {
+            guard(|| c.borrow_mut().on_live_favorite_toggle(&id));
+        });
+        let c = ctl.clone();
+        app.on_live_channel_played(move |id| {
+            guard(|| c.borrow_mut().play_live_channel(&id));
+        });
+        let c = ctl.clone();
+        app.on_live_guide_toggle(move || {
+            guard(|| c.borrow_mut().on_live_guide_toggle());
         });
         let c = ctl.clone();
         app.on_escape_pressed(move || {
@@ -13633,12 +16593,12 @@ mod cw_badge_tests {
             cw_badge(&c, true, airs_later, today, Some(today)),
             ("New Episode".to_string(), CW_BADGE_NEW_EPISODE)
         );
-        // Upcoming air date: "Udsendes 21. jan. 2027" / "Airs 21 Jan 2027".
+        // Upcoming air date: "Sendes 21. jan. 2027" / "Airs 21 Jan 2027".
         let release = days_from_civil(2027, 1, 21);
         c.released_ms = Some(release * 86_400_000);
         assert_eq!(
             cw_badge(&c, false, now, today, Some(release)),
-            ("Udsendes 21. jan. 2027".to_string(), CW_BADGE_DARK)
+            ("Sendes 21. jan. 2027".to_string(), CW_BADGE_DARK)
         );
         assert_eq!(
             cw_badge(&c, true, now, today, Some(release)),
@@ -13655,12 +16615,12 @@ mod cw_badge_tests {
         );
         assert_eq!(
             cw_badge(&c, false, mid_now, mid_year, Some(same_year)).0,
-            "Udsendes 31. dec."
+            "Sendes 31. dec."
         );
         c.released_ms = Some(now + 3_600_000);
         assert_eq!(
             cw_badge(&c, false, now, today, Some(today)).0,
-            "Udsendes i dag"
+            "Sendes i dag"
         );
         c.released_ms = Some((today + 1) * 86_400_000);
         assert_eq!(
@@ -13670,7 +16630,7 @@ mod cw_badge_tests {
         c.released_ms = Some((today + 3) * 86_400_000);
         assert_eq!(
             cw_badge(&c, false, now, today, Some(today + 3)).0,
-            "Udsendes om 3 dage"
+            "Sendes om 3 dage"
         );
         assert_eq!(
             cw_badge(&c, true, now, today, Some(today + 3)).0,
@@ -13730,18 +16690,19 @@ mod home_grid_tests {
 
     #[test]
     fn window_width_estimate_matches_home_view_columns() {
-        // 2560 logical px (3840 at 150 %): 232 sidebar, 64 padding, 14 scrollbar.
-        assert_eq!(home_cols_for_window(2560.0), 11);
-        assert_eq!(home_cols_for_window(1280.0), 5);
-        assert_eq!(home_cols_for_window(960.0), 3);
+        // 2560 logical px (3840 at 150 %): 68 rail, 64 padding, 16 gap.
+        assert_eq!(home_cols_for_window(2560.0), 12);
+        // 1280 px is the default window: 6 posters of 176 px fill the row.
+        assert_eq!(home_cols_for_window(1280.0), 6);
+        assert_eq!(home_cols_for_window(960.0), 4);
         // Never zero columns, even before the window has a size.
         assert_eq!(home_cols_for_window(0.0), 1);
         // card-w breakpoints: 900 px view = 176 px cards, 899 px = 160 px;
         // 700 px view = 160 px cards, 699 px = 140 px.
-        assert_eq!(home_cols_for_window(232.0 + 900.0), 4);
-        assert_eq!(home_cols_for_window(1180.0), 4);
-        assert_eq!(home_cols_for_window(232.0 + 700.0), 3);
-        assert_eq!(home_cols_for_window(232.0 + 699.0), 4);
+        assert_eq!(home_cols_for_window(68.0 + 900.0), 4);
+        assert_eq!(home_cols_for_window(68.0 + 948.0), 4);
+        assert_eq!(home_cols_for_window(68.0 + 700.0), 3);
+        assert_eq!(home_cols_for_window(68.0 + 699.0), 4);
     }
 
     #[test]
@@ -13793,7 +16754,44 @@ mod floppy_status_tests {
 
 #[cfg(test)]
 mod subtitle_label_tests {
-    use super::subtitle_language_label;
+    use super::{subtitle_group_key, subtitle_group_rank, subtitle_language_label};
+
+    #[test]
+    fn subtitle_group_keys_merge_codes_and_names() {
+        assert_eq!(subtitle_group_key("dan"), "danish");
+        assert_eq!(subtitle_group_key("da"), "danish");
+        assert_eq!(subtitle_group_key("Danish"), "danish");
+        assert_eq!(subtitle_group_key("dansk"), "danish");
+        assert_eq!(subtitle_group_key("eng"), "english");
+        assert_eq!(subtitle_group_key("en"), "english");
+        assert_eq!(subtitle_group_key("pob"), "portuguese (br)");
+        assert_eq!(subtitle_group_key("en-US"), "english");
+        assert_eq!(subtitle_group_key("da-DK"), "danish");
+        assert_eq!(subtitle_group_key("es-MX"), "spanish");
+        assert_eq!(subtitle_group_key("Spanish"), "spanish");
+        assert_eq!(subtitle_group_key("pt-BR"), "portuguese (br)");
+        assert_eq!(subtitle_group_key("zh-Hant"), "chinese (traditional)");
+        assert_eq!(subtitle_group_key("und"), "__unknown__");
+        assert_eq!(subtitle_group_key("unknown"), "__unknown__");
+        assert_eq!(subtitle_group_key("  "), "__unknown__");
+    }
+
+    #[test]
+    fn subtitle_group_rank_puts_danish_english_first_and_unknown_last() {
+        let mut keys = vec![
+            ("german", "Tysk"),
+            ("__unknown__", "Ukendt"),
+            ("french", "Fransk"),
+            ("english", "Engelsk"),
+            ("danish", "Dansk"),
+        ];
+        keys.sort_by_key(|a| subtitle_group_rank(a.0, a.1));
+        let order: Vec<&str> = keys.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            order,
+            vec!["danish", "english", "french", "german", "__unknown__"]
+        );
+    }
 
     #[test]
     fn subtitle_language_labels_cover_codes_and_fallback() {
@@ -13807,7 +16805,19 @@ mod subtitle_label_tests {
         assert_eq!(subtitle_language_label("est", false), "Estisk");
         assert_eq!(subtitle_language_label("azb", false), "Sydaserbajdsjansk");
         assert_eq!(subtitle_language_label("ger", true), "German");
-        assert_eq!(subtitle_language_label("zh-hant", false), "ZH-HANT");
+        assert_eq!(
+            subtitle_language_label("zh-hant", false),
+            "Kinesisk (traditionelt)"
+        );
+        assert_eq!(
+            subtitle_language_label("zh-hans", true),
+            "Chinese (Simplified)"
+        );
+        assert_eq!(subtitle_language_label("en-US", true), "English");
+        assert_eq!(subtitle_language_label("da-DK", false), "Dansk");
+        assert_eq!(subtitle_language_label("es-MX", false), "Spansk");
+        assert_eq!(subtitle_language_label("Spanish", false), "Spansk");
+        assert_eq!(subtitle_language_label("xyz", false), "XYZ");
         assert_eq!(subtitle_language_label("  ", false), "");
     }
 }
@@ -14030,9 +17040,10 @@ mod progress_tests {
 #[cfg(test)]
 mod player_sources_tests {
     use super::{
-        PlayTarget, StreamChoice, current_source_index, resolved_play_start,
-        source_context_label, source_provider_options, source_row_text,
+        PlayTarget, SourceItem, StreamChoice, current_source_index, resolved_play_start,
+        source_context_label, source_provider_options, source_row_text, sync_model,
     };
+    use slint::{Model, VecModel};
 
     fn choice(addon: &str, provider: &str, name: &str, detail: &str, url: &str) -> StreamChoice {
         StreamChoice {
@@ -14154,6 +17165,85 @@ mod player_sources_tests {
         // Switching source keeps the exact current position, even near the end.
         assert_eq!(resolved_play_start(Some(0.0), Some(30.0), Some(120.0)), Some(120.0));
         assert_eq!(resolved_play_start(None, Some(30.0), Some(0.4)), None);
+    }
+
+    fn source(index: i32, name: &str, current: bool) -> SourceItem {
+        SourceItem {
+            index,
+            provider: "Alpha".into(),
+            name: name.into(),
+            detail: "".into(),
+            meta: "".into(),
+            quality: "1080p".into(),
+            current,
+            playable: true,
+        }
+    }
+
+    fn source_names(model: &VecModel<SourceItem>) -> Vec<String> {
+        (0..model.row_count())
+            .map(|i| {
+                model
+                    .row_data(i)
+                    .map(|r| r.name.to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sync_model_patches_rows_in_place() {
+        let model = VecModel::from(vec![
+            source(0, "a", false),
+            source(1, "b", true),
+            source(2, "c", false),
+        ]);
+        // Same rows with a new playing source: only the flag changes.
+        sync_model(
+            &model,
+            vec![
+                source(0, "a", true),
+                source(1, "b", false),
+                source(2, "c", false),
+            ],
+        );
+        assert_eq!(source_names(&model), vec!["a", "b", "c"]);
+        assert!(model.row_data(0).is_some_and(|r| r.current));
+        assert!(model.row_data(1).is_some_and(|r| !r.current));
+        // A later addon's rows sort in front: the existing rows stay and new
+        // rows are inserted in order.
+        sync_model(
+            &model,
+            vec![
+                source(3, "x", false),
+                source(0, "a", true),
+                source(1, "b", false),
+                source(2, "c", false),
+            ],
+        );
+        assert_eq!(source_names(&model), vec!["x", "a", "b", "c"]);
+        // A row inserted in the middle keeps the rows on both sides.
+        sync_model(
+            &model,
+            vec![
+                source(3, "x", false),
+                source(0, "a", true),
+                source(4, "m", false),
+                source(1, "b", false),
+                source(2, "c", false),
+            ],
+        );
+        assert_eq!(source_names(&model), vec!["x", "a", "m", "b", "c"]);
+        // A provider filter keeps a subset and drops the rest.
+        sync_model(&model, vec![source(0, "a", true)]);
+        assert_eq!(source_names(&model), vec!["a"]);
+        assert_eq!(model.row_data(0).map(|r| r.index), Some(0));
+        // Empty input clears every row; an unchanged list is left alone.
+        sync_model(&model, Vec::new());
+        assert_eq!(model.row_count(), 0);
+        let same = VecModel::from(vec![source(0, "a", true)]);
+        sync_model(&same, vec![source(0, "a", true)]);
+        assert_eq!(source_names(&same), vec!["a"]);
     }
 }
 
@@ -14324,8 +17414,12 @@ mod player_bar_tests {
 
 #[cfg(test)]
 mod auto_sync_tests {
-    use super::{auto_sync_delay_ms, nearest_cue_indices};
+    use super::{
+        CueItem, SUB_DELAY_LIMIT_MS, SUB_SYNC_CUE_MAX, SUB_SYNC_WINDOW_MS, auto_sync_delay_ms,
+        nearby_cue_indices, update_cue_model,
+    };
     use crate::player_assets::SubtitleCueItem;
+    use slint::{Model, VecModel};
 
     fn cue(time_ms: i64) -> SubtitleCueItem {
         SubtitleCueItem {
@@ -14337,7 +17431,7 @@ mod auto_sync_tests {
     }
 
     #[test]
-    fn nearest_cues_sort_by_distance_and_limit() {
+    fn nearby_cues_are_windowed_and_in_playback_order() {
         let cues = vec![
             cue(1_000),
             cue(4_000),
@@ -14346,16 +17440,72 @@ mod auto_sync_tests {
             cue(16_000),
             cue(20_000),
         ];
-        assert_eq!(nearest_cue_indices(&cues, 5_000, 5), vec![1, 2, 0, 3, 4]);
-        assert_eq!(nearest_cue_indices(&[], 5_000, 5), Vec::<usize>::new());
+        // Every line inside ±5 min is offered in playback order, not sorted
+        // by distance to the captured time.
+        assert_eq!(
+            nearby_cue_indices(&cues, 5_000, SUB_SYNC_WINDOW_MS, SUB_SYNC_CUE_MAX),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        // A line three minutes off is still inside the window; one more than
+        // five minutes off is left out.
+        let spread = vec![cue(1_000), cue(185_000), cue(400_000)];
+        assert_eq!(
+            nearby_cue_indices(&spread, 5_000, SUB_SYNC_WINDOW_MS, SUB_SYNC_CUE_MAX),
+            vec![0, 1]
+        );
+        assert!(nearby_cue_indices(&[], 5_000, SUB_SYNC_WINDOW_MS, SUB_SYNC_CUE_MAX).is_empty());
     }
 
     #[test]
-    fn auto_sync_delay_compensates_and_clamps() {
-        assert_eq!(auto_sync_delay_ms(6_600, 4_000), 2_300);
-        assert_eq!(auto_sync_delay_ms(0, 0), -300);
-        assert_eq!(auto_sync_delay_ms(70_000, 0), 60_000);
-        assert_eq!(auto_sync_delay_ms(0, 120_000), -60_000);
+    fn nearby_cues_keep_the_closest_lines_when_capped() {
+        let cues: Vec<SubtitleCueItem> = (1..=10).map(|i| cue(i * 10_000)).collect();
+        // ±20 s of 55 s holds the 40, 50, 60 and 70 s lines; the closest three
+        // are kept and shown in playback order.
+        assert_eq!(nearby_cue_indices(&cues, 55_000, 20_000, 3), vec![3, 4, 5]);
+        // Nothing inside the window: the closest lines are still offered.
+        let far = vec![cue(1_000), cue(300_000)];
+        assert_eq!(
+            nearby_cue_indices(&far, 900_000, SUB_SYNC_WINDOW_MS, SUB_SYNC_CUE_MAX),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn auto_sync_delay_aligns_cue_with_captured_time() {
+        // Captured at 6.6 s and picked the line that starts at 4.0 s: a
+        // +2.6 s delay moves it to the captured time.
+        assert_eq!(auto_sync_delay_ms(6_600, 4_000), 2_600);
+        assert_eq!(auto_sync_delay_ms(4_000, 6_600), -2_600);
+        assert_eq!(auto_sync_delay_ms(0, 0), 0);
+        // A line three minutes off gives a three minute delay.
+        assert_eq!(auto_sync_delay_ms(185_000, 5_000), 180_000);
+        // Clamped to the delay range.
+        assert_eq!(auto_sync_delay_ms(500_000, 0), SUB_DELAY_LIMIT_MS);
+        assert_eq!(auto_sync_delay_ms(0, 500_000), -SUB_DELAY_LIMIT_MS);
+    }
+
+    #[test]
+    fn cue_model_keeps_rows_and_updates_only_selection() {
+        let row = |id: &str, text: &str, selected: bool| CueItem {
+            id: id.into(),
+            time: "0:01".into(),
+            text: text.into(),
+            selected,
+        };
+        let model = VecModel::from(vec![row("1", "a", true), row("2", "b", false)]);
+        // Same rows, new pick: only the selection flags change in place, so
+        // the list is not reset to the top.
+        assert!(!update_cue_model(
+            &model,
+            vec![row("1", "a", false), row("2", "b", true)]
+        ));
+        assert_eq!(model.row_count(), 2);
+        assert!(model.row_data(0).is_some_and(|r| !r.selected));
+        assert!(model.row_data(1).is_some_and(|r| r.selected));
+        // A different row set replaces the model and asks for a scroll reset.
+        assert!(update_cue_model(&model, vec![row("3", "c", false)]));
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(model.row_data(0).map(|r| r.id.to_string()).as_deref(), Some("3"));
     }
 }
 
@@ -14572,5 +17722,100 @@ mod playback_library_tests {
         assert_eq!(normalize_subtitle_size(28.0), "28");
         assert_eq!(normalize_subtitle_size(21.0), "20");
         assert_eq!(normalize_subtitle_size(0.0), "20");
+    }
+}
+
+#[cfg(test)]
+mod live_guide_tests {
+    use super::*;
+    use nuvio_core::integrations::live_tv::{LiveChannel, LiveProgramme};
+
+    fn prog(start: i64, stop: i64, title: &str) -> LiveProgramme {
+        LiveProgramme {
+            start,
+            stop,
+            title: title.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn guide_blocks_scale_with_time_and_clip_to_the_span() {
+        let origin = 1_000_000_000_000i64;
+        // 30 minutes = 90 px, one hour = 180 px.
+        assert_eq!(Ctl::live_guide_px(origin + 30 * 60_000, origin), 90.0);
+        assert_eq!(Ctl::live_guide_px(origin + 60 * 60_000, origin), 180.0);
+        let end = origin + 24 * 60 * 60_000;
+        // A programme that started before the origin keeps its end.
+        assert_eq!(
+            Ctl::live_guide_block_span(origin - 30 * 60_000, origin + 30 * 60_000, origin, end),
+            Some((0.0, 90.0))
+        );
+        // ... and one that runs past the end is cut at the end.
+        let (x, w) =
+            Ctl::live_guide_block_span(end - 30 * 60_000, end + 3600_000, origin, end).unwrap();
+        assert_eq!((x, w), (Ctl::live_guide_px(end, origin) - 90.0, 90.0));
+        // Outside the span, empty, or too thin for a block: no block.
+        assert_eq!(
+            Ctl::live_guide_block_span(origin - 3600_000, origin, origin, end),
+            None
+        );
+        assert_eq!(
+            Ctl::live_guide_block_span(end, end + 3600_000, origin, end),
+            None
+        );
+        assert_eq!(
+            Ctl::live_guide_block_span(origin, origin + 60_000, origin, end),
+            None
+        );
+    }
+
+    #[test]
+    fn progress_is_clamped_to_the_programme() {
+        let p = prog(10_000, 20_000, "A");
+        assert_eq!(Ctl::live_progress(&p, 5_000), 0.0);
+        assert_eq!(Ctl::live_progress(&p, 15_000), 0.5);
+        assert_eq!(Ctl::live_progress(&p, 25_000), 1.0);
+    }
+
+    #[test]
+    fn now_and_next_skip_untitled_programmes() {
+        let ch = LiveChannel {
+            id: "1".into(),
+            name: "Kanal".into(),
+            url: "http://x/1".into(),
+            group: String::new(),
+            logo: String::new(),
+            epg: "kanal.dk".into(),
+            headers: Default::default(),
+            stalker_command: String::new(),
+        };
+        let mut guide = LiveGuide::new();
+        guide.insert(
+            "kanal.dk".into(),
+            vec![
+                prog(0, 3600_000, "Morgen"),
+                prog(3600_000, 7200_000, "  "),
+                prog(7200_000, 10_800_000, "Aften"),
+            ],
+        );
+        let (now, next) = Ctl::live_now_next(&guide, &ch, 1000);
+        assert_eq!(now.map(|p| p.title.as_str()), Some("Morgen"));
+        assert_eq!(next.map(|p| p.title.as_str()), Some("Aften"));
+        let (now, next) = Ctl::live_now_next(&guide, &ch, 3600_000);
+        assert!(now.is_none());
+        assert_eq!(next.map(|p| p.title.as_str()), Some("Aften"));
+    }
+
+    #[test]
+    fn guide_origin_is_local_midnight() {
+        let now = win::epoch_ms() as i64;
+        for ms in [now, now - 5 * 3600_000, now + 30 * 3600_000] {
+            let midnight = Ctl::live_local_midnight(ms);
+            assert!(midnight <= ms);
+            assert!(ms - midnight < 25 * 3600_000);
+            assert_eq!(win::local_clock_at(midnight), Some((0, 0)));
+            assert_eq!(Ctl::live_local_midnight(midnight + 3600_000), midnight);
+        }
     }
 }

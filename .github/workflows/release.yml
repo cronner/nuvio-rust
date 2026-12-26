@@ -102,12 +102,39 @@ jobs:
           "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         id: package
 
+      - name: Build Windows installer (Inno Setup)
+        id: installer
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Could not read workspace version from Cargo.toml" }
+          $ver = $line.Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($candidate in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc -or -not (Test-Path $iscc)) {
+            Write-Host "Inno Setup not found; installing with Chocolatey"
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc -or -not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+          & $iscc "/DMyAppVersion=$ver" "installer\nuvio-rust.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed with exit code $LASTEXITCODE" }
+          $setup = "dist/Nuvio-rust-$ver-windows-x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "Installer not produced: $setup" }
+          "setup=$setup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - uses: actions/upload-artifact@v4
         with:
           name: Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64
           path: |
             ${{ steps.package.outputs.zip }}
             dist/Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64.exe
+            ${{ steps.installer.outputs.setup }}
           if-no-files-found: error
 
       - name: Create GitHub Release
@@ -119,3 +146,4 @@ jobs:
           files: |
             ${{ steps.package.outputs.zip }}
             dist/Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64.exe
+            ${{ steps.installer.outputs.setup }}

@@ -133,13 +133,26 @@ fn select_windows_asset(assets: &[GitHubAsset], prefer_msi: bool) -> Option<&Git
             return Some(msi);
         }
     }
+    // Skip installer assets (the release also carries the Inno Setup
+    // installer): a self-update must download the portable exe it replaces
+    // itself with, never the setup program.
     let exes: Vec<&GitHubAsset> = assets
         .iter()
-        .filter(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .filter(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.ends_with(".exe")
+                && !lower.contains("setup")
+                && !lower.contains("install")
+        })
         .collect();
     exes.iter()
         .copied()
         .find(|a| a.name.eq_ignore_ascii_case("NuvioDesktop-Rust.exe"))
+        .or_else(|| {
+            exes.iter()
+                .copied()
+                .find(|a| a.name.to_ascii_lowercase().contains("windows-x64"))
+        })
         .or_else(|| exes.first().copied())
 }
 
@@ -741,6 +754,29 @@ mod tests {
         ];
         let picked = select_windows_asset(&assets, false).expect("exe asset");
         assert_eq!(picked.name, "Nuvio-rust-2026.12.0-windows-x64.exe");
+        // Releases also carry the Inno Setup installer: list it first to make
+        // sure the self-updater never picks it over the portable exe.
+        let with_setup = vec![
+            GitHubAsset {
+                name: "Nuvio-rust-2026.12.2-windows-x64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v2026.12.2/Nuvio-rust-2026.12.2-windows-x64-setup.exe".to_string(),
+                size: 30_000_000,
+            },
+            GitHubAsset {
+                name: "Nuvio-rust-2026.12.2-windows-x64.exe".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v2026.12.2/Nuvio-rust-2026.12.2-windows-x64.exe".to_string(),
+                size: 87_000_000,
+            },
+            GitHubAsset {
+                name: "Nuvio-rust-2026.12.2-windows-x64.zip".to_string(),
+                browser_download_url: "https://github.com/cronner/nuvio-rust/releases/download/v2026.12.2/Nuvio-rust-2026.12.2-windows-x64.zip".to_string(),
+                size: 50_000_000,
+            },
+        ];
+        for prefer_msi in [false, true] {
+            let picked = select_windows_asset(&with_setup, prefer_msi).expect("portable exe");
+            assert_eq!(picked.name, "Nuvio-rust-2026.12.2-windows-x64.exe");
+        }
         assert!(is_allowed_download_url(&picked.browser_download_url));
         assert_eq!(
             select_windows_asset(&assets, true).map(|a| a.name.as_str()),

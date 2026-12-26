@@ -3,6 +3,119 @@
 Alle vigtige ændringer i Nuvio-rust står her.
 Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
+## [Unreleased]
+
+## [2026.12.2] - 2026-12-26
+
+### Tilføjet
+
+- **Installationsprogram**: Windows-installationsprogrammet
+  `Nuvio-rust-<version>-windows-x64-setup.exe` installerer appen for den
+  aktuelle bruger uden administratorrettigheder (i
+  `%LOCALAPPDATA%\Programs\Nuvio-rust`) med genvej i Startmenuen og en
+  valgfri genvej på skrivebordet. Appen afinstalleres fra Windows' appliste,
+  og den indbyggede opdatering virker også for den installerede app.
+  Installationsprogrammet laves med Inno Setup og bygges automatisk sammen
+  med zip-filen og exe-filen ved hver release.
+- **Trakt og Simkl**: forbind under Indstillinger → Tjenester med din egen
+  Trakt API-app (Client ID, Client Secret og valgfri Redirect URI; koden
+  godkendes på trakt.tv/activate) eller Simkl Client ID (PIN-koden godkendes
+  på simkl.com/pin). For hver tjeneste kan du slå til og fra: "Scrobble under
+  afspilning" (start, pause og stop sendes under afspilning), "Synkroniser
+  set-historik" (set-status hentes, og manuelle og automatiske markeringer
+  sendes tilbage) og "Synkroniser positioner i Fortsæt" (afspilningspositioner
+  vises i Fortsæt). "Synkroniser nu" henter straks, og appen synkroniserer
+  automatisk hvert minut. Konto, token og synk-tilstand gemmes pr. profil;
+  "Afbryd" logger ud. Fejl og forbindelsesstatus vises på dansk og engelsk.
+- **Live TV**: ny side i sidepanelet til M3U-lister (URL eller lokal fil),
+  Xtream Codes og Stalker/MAG-portaler samt TV-guide fra XMLTV. Kanaler kan
+  søges og filtreres på gruppe, favoritter og seneste, og favoritter
+  (bogmærke) og de seneste kanaler huskes pr. profil. "Opdater" henter
+  listen og guiden igen. Kilden gemmes kun lokalt pr. profil.
+- **Afspiller i live-tilstand**: live-kanaler afspilles i den indbyggede
+  afspiller uden tidslinje, spring og næste afsnit. I stedet vises et
+  LIVE-mærke og knapper til forrige/næste kanal, der skifter gennem den
+  viste kanalliste. Live afspilning gemmer ikke fremdrift og slår ikke
+  undertekster, IntroDB eller næste afsnit til. Kanaler fra Stalker-portaler
+  henter et friskt afspillerlink ved hvert kanalskift.
+- **Lydudgang i afspilleren**: i afspillerens Lyd-menu kan du vælge
+  lydudgang: "Standard (Windows)", som følger Windows' standardlyd (og
+  skifter med den), eller en bestemt enhed som højttalere eller headset.
+  Valget skifter lyden med det samme og huskes til næste afspilning.
+  "Standard (Windows)" slår følgningen af Windows' standardenhed til igen.
+
+### Ændret
+
+- **Undertekstmenu i fuld højde**: undertekstmenuen fylder nu hele
+  afspilleren fra øverste kant ned til kontrolbaren, som i den officielle
+  Nuvio-desktop, så sproglisten og undertekstlisten har plads fra toppen.
+- **Live TV i TiviMate-stil**: kanallisten viser nu kanalnummer, logo,
+  kanalnavn, det aktuelle program med tidsrum og en fremdriftslinje samt
+  næste program, og grupperne (Alle, Favoritter, Seneste og hver gruppe)
+  står i en liste til venstre. TV-guiden er nu et samlet
+  programgrid for alle kanaler i den valgte gruppe eller søgning: tidslinje
+  med halve timer, "Nu"-linje og -mærke, programblokke i forskellig bredde
+  efter længde, aktuelle programmer med fremdrift, tidligere programmer
+  dæmpet og "Ingen programinformation" på kanaler uden EPG. Guiden kan
+  trækkes med musen på tidslinjen, rulles vandret og flyttes med pile og
+  "Nu", og både liste og guide opdateres hvert minut.
+- **Indstillinger i undermenuer**: indstillingerne er nu delt op i syv
+  undermenuer i en liste til venstre: Udseende, Afspilning, Undertekster,
+  Afsnit og spring, Hjem og kalender, Tjenester og System. Højre side viser
+  kun den valgte undermenus kort. Den lange afspilningsside er delt i "Sprog
+  og spor", "Afspiller", "Video", "GPU til video" og "Buffer", og
+  undertekster, næste afsnit/spring over og tjenester har fået hver sin side.
+  Den valgte undermenu huskes, til appen lukkes, og gem-beskeden vises ved
+  overskriften "Indstillinger".
+- **Venstre menu**: menuen til venstre er nu altid en smal ikonbjælke (68 px)
+  som i den officielle Nuvio-app på alle sider; den glider ud over siden
+  (192 px), når musen er over den, og lukker igen, når musen forlader den.
+  Siderne får dermed mere plads hele tiden, og ikonerne bliver stående på
+  samme plads, mens menuen åbner og lukker.
+- **Undertekstmenu efter sprog**: undertekstvalget er nu opdelt i en
+  sprogliste ("Fra" og hvert sprog med antal undertekster) og en liste med
+  det valgte sprogs undertekster. Indbyggede spor og addon-undertekster med
+  samme sprog (fx `dan`, `da` og `dansk`) samles under ét sprog, med dansk og
+  engelsk øverst og ukendt sprog sidst. Hver undertekst viser kilde (Indbygget
+  eller addon), titel og eventuelt Tvunget/kodek eller udgivelsesnavn.
+
+### Rettet
+
+- **Lydudgang**: afspilleren følger nu Windows' standard-lydenhed, når den
+  skifter (fx mellem højttalere og headset). Lyden flyttes med over på den
+  nye enhed uden at afspilningen stopper, og har du selv valgt en enhed i en
+  custom mpv.conf, respekteres det.
+- **Kilder i afspilleren**: listen hopper ikke længere til toppen, når du
+  ruller, eller mens den indlæses. Rækkerne bliver nu stående og opdateres
+  ét ad gangen, når svarerne kommer ind, i stedet for at hele listen bygges
+  om, så den ikke blinker eller hopper rundt. Den ruller kun til den
+  afspillede kilde, når menuen åbnes med et indlæst resultat (straks, uden
+  et hop bagefter); indlæses listen først, står den stille ved toppen.
+  "Henter kilder…" vises i overskriften, mens der er rækker, så listen ikke
+  flytter sig, når indlæsningen slutter.
+  Det samme gælder kortene på Kilder-siden.
+- **Rullepanel**: listen over kilder og spillerens menuer (kilder, lyd,
+  hastighed, kapitler og undertekster) holder nu afstand til rullepanelet i
+  højre kant, så panelet ikke lægger sig oven på afspilningsknappen og
+  markeringerne.
+- **Dansk sprog**: kommende afsnit viser nu "Sendes i dag", "Sendes i
+  morgen", "Sendes om 3 dage" og "Sendes 21. jan. 2027" i stedet for
+  "Udsendes …", og en episode, der ikke er sendt endnu, hedder "Ikke sendt
+  endnu". "Husker du stadig ser du?" hedder nu "Ser du stadig?", og
+  indstillingerne hedder "Forudlæsning" og "Nedmix til stereo". Floppy-kortet
+  henviser til den rigtige menu (Indstillinger → Tjenester).
+- **Live TV (Xtream)**: svarer Xtream-serveren med HTTP 401 eller 403 ved
+  forkert brugernavn eller adgangskode, viser Live TV nu "Serveren afviste
+  login. Tjek brugernavn og adgangskode." i stedet for den generelle
+  HTTP-besked.
+- **Auto Sync**: listen viser nu undertekstlinjerne omkring det fangede
+  tidspunkt (op til 200 inden for ±5 minutter) i afspilningsrækkefølge i
+  stedet for kun de fem nærmeste, så der også er linjer nok, når
+  underteksten er mere end et par minutter ude af sync. Forsinkelsen sættes
+  til forskellen mellem det fangede tidspunkt og den valgte linjes start
+  (op til ±5 minutter) uden det faste 300 ms-afslag, så den valgte replik
+  lander ved det tidspunkt, hvor den blev fanget.
+
 ## [2026.12.1] - 2026-12-25
 
 Opdateringer og forbedringer siden 2026.12.0.

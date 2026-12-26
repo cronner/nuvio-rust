@@ -25,11 +25,16 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 ## Funktioner
 
 - Nativt UI i Rust med Slint. Ingen WebView, ingen browserproces.
+- **Sidepanel**: menuen til venstre er altid en smal ikonbjælke (68 px) som i
+  den officielle Nuvio-app; hold musen over den, og den glider ud over siden
+  (192 px), så du kan se og klikke på navnene. Den lukker igen, når musen
+  forlader den.
 - **Hjem**: kataloger fra installerede addons og "Fortsæt med at se".
   Hver katalogsektion viser de første 20 titler (eller alle, hvis kataloget har færre) og fylder sidste række ud med flere titler fra samme katalog (op til 50 pr. sektion), så der ikke står tomme pladser til højre på brede vinduer.
-- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Kortene viser status øverst til højre: tid tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"), "Nyt afsnit" på blå eller "Ny sæson" på ravfarvet, når et afsnit er udkommet efter det sete, og "Udsendes 21. jan. 2027" for kommende afsnit. Under Indstillinger → Hjem vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge.
-- **Kalender**: månedskalender og dagsliste med kommende afsnit for de serier, du er i gang med, og serier fra dit bibliotek. Under Indstillinger → Kalender vælger du, om Igangværende serier (standard til) og Bibliotek (standard fra) skal være med. Klik på et afsnit åbner seriens detaljeside.
-- **Søg**: søgning på film og serier med gemt søgehistorik. Fjern en enkelt
+- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Kortene viser status øverst til højre: tid tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"), "Nyt afsnit" på blå eller "Ny sæson" på ravfarvet, når et afsnit er udkommet efter det sete, og "Sendes 21. jan. 2027" for kommende afsnit. Under Indstillinger → Hjem og kalender vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge.
+- **Kalender**: månedskalender og dagsliste med kommende afsnit for de serier, du er i gang med, og serier fra dit bibliotek. Under Indstillinger → Hjem og kalender vælger du, om Igangværende serier (standard til) og Bibliotek (standard fra) skal være med. Klik på et afsnit åbner seriens detaljeside.
+- **Live TV**: M3U-lister (URL eller lokal fil), Xtream Codes og Stalker/MAG-portaler i sidepanelet. Kanalisten og TV-guiden (XMLTV) er bygget som i TiviMate: gruppeliste til venstre, kanalrækker med nummer, logo, navn, aktuel program med tidsrum og fremdriftslinje samt næste program, og en TV-guide med tidslinje, programblokke og "Nu"-linje for alle kanaler i den valgte gruppe eller søgning. Kanaler afspilles i den indbyggede afspiller med LIVE-mærke og knapper til forrige/næste kanal.
+- **Søg**: søgning på film og serier med gemt søgehistorie. Fjern en enkelt
   søgning med ×-knappen på kortet.
 - **Bibliotek**: søg i biblioteket mens du skriver, skift mellem standard,
   A-Å, år (nyeste først) og rating (højeste først), og se antal titler (fx
@@ -65,10 +70,10 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   tekstlinjer og vælg den linje der passer til tiden), Kilder, kapitler,
   fuldskærm og en kontrolbar der kan maksimeres med dobbeltklik. En knap i
   kontrolbaren springer intro, recap, outro og eftertekster over via
-  IntroDB (auto-skip kan slås til pr. type i Indstillinger → Afspilning).
+  IntroDB (auto-skip kan slås til pr. type i Indstillinger → Afsnit og spring).
   Videoens kapitler ligger i en Kapitler-menu. Næste afsnit kan afspilles
   automatisk ved 99 % eller 1-3 min før slut, og efter 2-6 automatisk
-  afspillede afsnit kan appen spørge "Husker du stadig ser du?" med pause
+  afspillede afsnit kan appen spørge "Ser du stadig?" med pause
   og 60 sekunders nedtælling. Kilder viser streamlisten for det afsnit eller
   den film, der spilles, med filter pr. addon, Genindlæs og markering af den
   kilde, der spiller. Et klik på en anden kilde skifter uden at miste
@@ -85,40 +90,54 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   resultater (kræver ingen konto eller API-nøgle). OpenSubtitles-hash
   (`videoHash`, `videoSize`, `filename`) hentes fra streamets `behaviorHints`
   eller beregnes automatisk, også for streams med headers. Undertekstmenuen
-  viser sprognavne og udgivelsesnavn, så tracks i samme sprog kan skelnes.
+  er opdelt efter sprog: vælg sprog i venstre side (med antal undertekster
+  pr. sprog, eller "Fra"), og vælg derefter underteksten i højre side.
+  Menuen fylder hele afspilleren fra øverste kant ned til kontrolbaren.
+  Indbyggede spor viser tvunget/kodek, og addon-undertekster viser addon og
+  udgivelsesnavn, så tracks i samme sprog kan skelnes.
 - **Auto Sync**: pause ved en kendt replik, vælg en addon-undertekst, og tryk
-  "Fang linje". Appen viser de nærmeste undertekstlinjer med tidsstempel og
+  "Fang linje". Appen viser undertekstlinjerne omkring det fangede tidspunkt
+  (op til 200 inden for ±5 minutter) i afspilningsrækkefølge med tidsstempel og
   tekst, så du kan trykke på den rigtige linje og sætte forsinkelsen med det
-  samme. Den valgte linje markeres, og status viser tidspunktet og den nye
-  forsinkelse. Tekstlinjerne hentes med streamets headers, så det også virker
-  for beskyttede undertekster.
-- **GPU til video**: vælg adapter i Indstillinger → GPU til video (sendes til
-  mpv som `d3d11-adapter`).
-- **Buffer**: vælg bufferstørrelse (36–768 MB) og forspring (10–60 s) i
-  Indstillinger → Buffer. Standard er 192 MB og 30 s; 384/768 MB dækker 4K
+  samme. Forsinkelsen sættes til forskellen mellem det fangede tidspunkt og
+  den valgte linjes start (op til ±5 minutter). Den valgte linje markeres,
+  og status viser tidspunktet og den nye forsinkelse. Forsinkelsen starter
+  på 0.0 s for hver ny video. Tekstlinjerne hentes med streamets headers, så
+  det også virker for beskyttede undertekster.
+- **GPU til video**: vælg adapter under Indstillinger → Afspilning (sendes
+  til mpv som `d3d11-adapter`).
+- **Buffer**: vælg bufferstørrelse (36–768 MB) og forudlæsning (10–60 s) i
+  Indstillinger → Afspilning. Standard er 192 MB og 30 s; 384/768 MB dækker 4K
   med høj datatakt (remux). Større buffer giver mere ro på ustabile netværk.
 - **Udseende**: vælg temaet Gold, Jade eller ArcticBlue og slå AMOLED-sort til
   under Indstillinger → Udseende. Farverne skifter straks i hovedvinduet.
-- **Video**: under Indstillinger → Video vælger du hardwaredekoding
+- **Video**: under Indstillinger → Afspilning vælger du hardwaredekoding
   (automatisk, sikker, fra) og videoudgang (automatisk, gpu-next, gpu), og du
-  kan slå mix til stereo, HDR til skærmen og hold-for-hastighed til. Med
-  hold-for-hastighed afspiller videoen i 2x, mens du holder venstre museknap
-  nede på billedet.
-- **Afspilning**: under Indstillinger → Afspilning vælger du lydsprog og
-  undertekstsprog (første og andet valg) i en vælger med sprognavne, så du
-  ikke skal skrive mpv-koder. Vælgeren har alle 79 sprog: først vises de mest
-  brugte sprog plus det valgte, "Vis alle sprog" viser hele listen, og et
-  søgefelt filtrerer straks efter både det danske og engelske navn samt koder
-  (fx "tysk", "german" eller "hr"). Valget gemmes straks og gælder næste
-  afspilning.
-  Her er også automatisk undertekstvalg, fjern SDH-markeringer, nattilstand
-  (fra, lav, mellem, høj), næste afsnit-kort og -knap, auto-afspilning af
-  næste afsnit med tærskel, "Husker du stadig ser du?" med antal afsnit,
-  auto-skip af intro/recap/outro, husk lydforsinkelse samt ekstern mpv med
+  kan slå nedmix til stereo og "HDR til skærmen" til eller fra.
+- **Indstillinger**: indstillingerne er delt op i syv undermenuer i en liste
+  til venstre: Udseende, Afspilning, Undertekster, Afsnit og spring, Hjem og
+  kalender, Tjenester og System. Kun den valgte undermenus kort vises, og
+  valget huskes, til appen lukkes.
+- **Afspilning**: under Indstillinger → Afspilning vælger du i "Sprog og
+  spor" lydsprog og undertekstsprog (første og andet valg) i en vælger med
+  sprognavne, så du ikke skal skrive mpv-koder. Vælgeren har alle 79 sprog:
+  først vises de mest brugte sprog plus det valgte, "Vis alle sprog" viser
+  hele listen, og et søgefelt filtrerer straks efter både det danske og
+  engelske navn samt koder (fx "tysk", "german" eller "hr"). Valget gemmes
+  straks og gælder næste afspilning. Under "Afspiller" ligger
+  hold-for-hastighed (2x, mens du holder venstre museknap nede på billedet),
+  husk lydforsinkelse, nattilstand (fra, lav, mellem, høj) og ekstern mpv med
   valgfri sti (feltet vises, når ekstern mpv er slået til, og gemmes med
-  Gem). Under Undertekststil vælger du tekststørrelse (16/20/24/28), fed
-  tekst, kant, skygge, baggrundsboks, tekstfarve, kantfarve, lodret
-  placering og skrifttype; det gemmes straks og slår igennem med det samme.
+  Gem). Video, GPU til video og Buffer har hver deres kort samme sted.
+- **Undertekster**: under Indstillinger → Undertekster vælger du automatisk
+  undertekstvalg og fjern SDH-markeringer, og under Undertekststil vælger du
+  tekststørrelse (16/20/24/28), fed tekst, kant, skygge, baggrundsboks,
+  tekstfarve, kantfarve, lodret placering og skrifttype; det gemmes straks og
+  slår igennem med det samme.
+- **Afsnit og spring**: under Indstillinger → Afsnit og spring slår du
+  næste afsnit-kort og -knap til, auto-afspilning af næste afsnit med
+  tærskel, "Ser du stadig?" med antal afsnit samt auto-skip af
+  intro, recap og outro til.
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
@@ -133,8 +152,10 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   detalje- eller streamside åbnes, og når afspilningen genoptages efter pause.
   Dermed bruges nyere fremdrift fra en anden afspiller frem for en gammel
   lokal position.
-- **Floppy**: forbind til en selvhostet Floppy-server med server-URL og app-token under Indstillinger → Floppy. Når du er forbundet, viser kortet et grønt "Forbundet"-mærke, serveren og en grøn synkroniseringsstatus; Forbind-formularen skjules. Afspilning og manuelle set-markeringer sendes til Floppy, og Floppy-set-status og fremskridt vises i Fortsæt og på plakater. Synkroniserer automatisk hvert minut; "Synkroniser nu" henter straks.
-- **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → Systembakke for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut".
+- **Floppy**: forbind til en selvhostet Floppy-server med server-URL og app-token under Indstillinger → Tjenester. Når du er forbundet, viser kortet et grønt "Forbundet"-mærke, serveren og en grøn synkroniseringsstatus; Forbind-formularen skjules. Afspilning og manuelle set-markeringer sendes til Floppy, og Floppy-set-status og fremskridt vises i Fortsæt og på plakater. Synkroniserer automatisk hvert minut; "Synkroniser nu" henter straks.
+- **Trakt**: forbind din egen Trakt API-app (Client ID, Client Secret og valgfri Redirect URI) under Indstillinger → Tjenester. Appen viser en kode og åbner trakt.tv/activate i browseren; godkender du koden, forbindes kontoen. Mens du er forbundet, kan du slå til og fra: "Scrobble under afspilning" (start, pause og stop sendes til Trakt), "Synkroniser set-historik" (set-status hentes fra Trakt, og dine markeringer og automatiske markeringer sendes tilbage) og "Synkroniser positioner i Fortsæt" (Trakt-afspilningspositioner vises i Fortsæt). "Synkroniser nu" henter straks, og appen synkroniserer automatisk hvert minut. Konto, token og synk-tilstand gemmes pr. profil; "Afbryd" logger ud og tilbagekalder tokenet.
+- **Simkl**: forbind med din egen Simkl Client ID under Indstillinger → Tjenester. Appen viser en PIN-kode og åbner simkl.com/pin; godkender du koden, forbindes kontoen. Samme tre kontakter som Trakt: scrobble under afspilning, set-historik og positioner i Fortsæt. Synkroniserer automatisk hvert minut, og "Synkroniser nu" henter straks.
+- **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → System for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut".
 - **Sprog**: dansk og engelsk. Dansk er standard. I dansk UI har Cinemeta-katalogerne danske navne (fx "Populært · Film"), og film- og seriebeskrivelser er danske: først fra dansk Wikipedia, ellers automatisk oversat fra engelsk. Afsnitsbeskrivelser bliver også oversat til dansk, når en sæson vises.
 - **Crash-log**: panics og hændelser skrives til `crash.log`.
 
@@ -164,10 +185,19 @@ NUVIO_EMBED_LIBMPV_PATH=C:/sti/libmpv-2.dll cargo build --release -p nuvio-deskt
 
 ## Release
 
-GitHub Actions bygger og pakker automatisk en Windows-zip og en exe, når du
-pusher et tag `v<version>`. Workflowet ligger i `.github/workflows/release.yml`.
+GitHub Actions bygger og pakker automatisk en Windows-zip, en exe og et
+installationsprogram, når du pusher et tag `v<version>`. Workflowet ligger i
+`.github/workflows/release.yml`.
 Det tjekker, at tagget passer til versionen i `Cargo.toml`, og bruger afsnittet
 for versionen i `CHANGELOG.md` som release-tekst.
+
+Installationsprogrammet (`Nuvio-rust-<version>-windows-x64-setup.exe`) laves
+med Inno Setup ud fra `installer/nuvio-rust.iss`. Det installerer appen for
+den aktuelle bruger uden administratorrettigheder i
+`%LOCALAPPDATA%\Programs\Nuvio-rust` og laver en genvej i Startmenuen samt en
+valgfri genvej på skrivebordet. Appen afinstalleres fra Windows' appliste, og
+den indbyggede opdatering virker også for den installerede app. Vil du hellere
+køre uden installation, så brug exe-filen eller zip-filen.
 
 Både release-workflowet og CI (`.github/workflows/ci.yml`) henter
 `libmpv-2.dll` fra [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake)
@@ -189,7 +219,8 @@ Sådan laver du en release:
 3. Byg med `cargo build --release -p nuvio-desktop`, og kør de relevante tests.
 4. Commit og push til `main`.
 5. Opret og push tagget `v<version>`. Workflowet bygger og publicerer releasen
-   med `Nuvio-rust-<version>-windows-x64.exe` og `.zip`.
+   med `Nuvio-rust-<version>-windows-x64.exe`, `.zip` og
+   `Nuvio-rust-<version>-windows-x64-setup.exe`.
 
 ## Tastatur og mus
 
@@ -200,11 +231,12 @@ videoen:
 | Handling | Effekt |
 | --- | --- |
 | Klik eller Space | Play/pause |
-| Hold venstre museknap | Afspil i 2x, mens du holder (kan slås fra i Indstillinger → Video) |
+| Hold venstre museknap | Afspil i 2x, mens du holder (kan slås fra i Indstillinger → Afspilning) |
 | ← / → | Spring −10 s / +10 s |
 | ↑ / ↓ | Lydstyrke +5 % / −5 % |
 | M | Slå lyd fra/til |
 | N eller Shift+N | Næste afsnit (søger kilde, ellers streamlisten) |
+| Page Up / Page Down | Live TV: forrige / næste kanal |
 | F eller Enter | Fuldskærm |
 | Esc | Luk afspilleren |
 | Højreklik | Vis kontrolbaren |
@@ -227,7 +259,7 @@ Hovedvinduet:
 
 Appen tjekker GitHub-repoet `cronner/nuvio-rust` for en ny release ved opstart.
 Er der en ny version, viser den en bjælke øverst med "Opdater" og "Senere".
-Indstillinger → Om viser status og knapper. "Opdater" henter den nye exe,
+Om-kortet under Indstillinger → System viser status og knapper. "Opdater" henter den nye exe,
 udskifter den og genstarter appen. Repoet skal være offentligt, og der skal
 være en publiceret GitHub Release. Ved en ny udgivelse skal versionen i
 `Cargo.toml` hæves efter dato-reglen ovenfor, og der skal pushes et tag
@@ -249,7 +281,7 @@ være en publiceret GitHub Release. Ved en ny udgivelse skal versionen i
 - **Appen lukker uventet**: åbn `%LOCALAPPDATA%\NuvioRust\crash.log` og se den
   sidste `PANIC`-blok med fil, linje og backtrace.
 - **Intet indhold på Hjem**: tjek at der er mindst ét aktivt addon under
-  Indstillinger → Addons.
+  Indstillinger → Tjenester.
 
 ## Udvikling
 
