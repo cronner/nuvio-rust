@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.2; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.3; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -61,7 +61,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 235 unit tests
+cargo test --release --workspace --lib     # 248 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -463,12 +463,22 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
    leaves the player. The bar stays up while the cursor is over the bar
    (`last_bar_geom` from the tick's `layout_bar(force, Some(geom))`; the tick
    reads the client geometry once), a menu is open, something loads or the
-   bar is dragged (`!self.bar.get_dragging()`); otherwise it hides after 4 s
-   without mouse movement (`player_bar_idle_hidden`), even when the pointer
-   rests over the video or the video is paused. The bar is hidden when
-   `main_visible` is false. `tick_player` also follows the real client
-   size (`win::client_geometry`, physical pixels), so the video surface
-   keeps filling the window during a resize.
+   bar is dragged (`!self.bar.get_dragging() || win::size_drag_active()`, so
+   a border resize drag keeps the bar up and reflowing). Once the pointer
+   has been over the player while the bar is visible (`Ctl.bar_hover_seen`,
+   cleared in `hide_player_bar` and when a play starts), the bar hides at
+   once when the pointer leaves the player (not over video, bar or
+   next-episode card: `pointer_on_player` is false; only with real client
+   geometry so the non-Windows stubs keep the old rule), unless a menu or
+   the "Still watching?" prompt is open, something loads or the bar is
+   dragged. A bar shown while the pointer is already away (keyboard
+   shortcuts, right-click ShowBar, title-bar move) and a pointer resting
+   over the video hide it after 4 s without mouse movement
+   (`player_bar_should_hide`), even when the video is paused. The bar is
+   hidden when `main_visible` is false. `tick_player` also follows the real
+   client size (`win::client_geometry`, physical pixels), so the video
+   surface keeps filling the window during a resize (or the area returned by
+   `video_rect` while the subtitle menu is open).
 9. Next episode: `init_next_episode` (called from `start_play`) finds the
    next episode with `flatten_episodes` + `next_episode_after` (the same
    order as the official player: all seasons, sorted by season/episode;
@@ -665,9 +675,34 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   600 px when a menu is open (660 px for the Sources menu), and as tall as
   the client area when the subtitle menu (`menu == 2`) is open, so the
   subtitle box reaches the top edge like the official Nuvio subtitle modal
-  (the height is `ch` in `layout_bar` while the menu is open). The bar is
-  an owned, non-topmost window of
-  the main window; it always spans the client width (`w = cw.max(200)`) and
+  (the height is `ch` in `layout_bar` while the menu is open). The Subtitle
+  menu is a left-docked rail panel next to the video (like the official
+  Nuvio subtitle rails): `menu-box` starts at x 0 with width
+  `menu-panel-w` (`subtitle_panel_w(log_cw, k)` = `min(640 * k, 52 % of
+  the window width)` logical px, set in `layout_bar`). `win::set_bar_shape`
+  (`ui_native_win.rs`, called on every `layout_bar` call) sticks the shape
+  (window size, `panel_px`, 148 px * k * scale bottom strip) into atomics
+  and cuts the video area right of the panel and above the strip out of
+  the full-size bar window region with `CombineRgn` `RGN_DIFF`, so the
+  Slint window keeps full-width bottom controls; identical shapes are
+  skipped by `BAR_REGION_KEY`, so a DPI move that changes the logical
+  panel/strip pixels without changing the physical size re-applies it.
+  `sync_player` re-applies the region after it moves or resizes the bar
+  window; `tick_player` takes the same rectangle from `video_area`
+  (`Ctl::video_rect`), sends it to `player_set_bounds_native` and calls
+  `win::place_video` (video host + mpv's drawing child; `sync_player` uses
+  the same helper during the modal move/resize loop), so mpv scales the
+  picture and its centred subtitles into the visible area right of the panel
+  and above the strip (instead of hiding them behind the panel); with the
+  menu closed the
+  video fills the client area again. The visible video is the real video
+  surface and receives the normal player clicks (pause, double-click
+  fullscreen, wheel volume) while the menu stays open, so the user can
+  see and steer playback (e.g. pause on a line) while capturing subtitle
+  text. `release_bar` clears the panel atomics and the shape key;
+  `subtitle_panel_w` and `video_area` are tested in `player_bar_tests`.
+  The bar is an owned, non-topmost window of the main window; it always
+  spans the client width (`w = cw.max(200)`) and
   sits on its bottom edge. While the user drags or resizes the window,
   `sync_player` in `ui_native_win.rs` keeps it glued there with the client
   width and the `BAR_H` height from `layout_bar` clamped to `ch.max(80)`
@@ -687,10 +722,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   refreshes the bar; the seek buttons call `push_bar_state` right away for
   instant feedback. `start_play` resets `sub_delay_ms` and the bar's delay
   text. Player menu lists (`audio-tracks`, `subtitle-langs`,
-  `subtitle-options`, `speed-options`) are assigned through
-  `sync_bar_models()` with content
-  signatures (`audio_model_sig`, `subs_model_sig`, `speed_model_sig`, `fnv1a`
-  + `fnv_tracks`): `push_bar_state` runs on every player state update (5 Hz),
+  `subtitle-options`, `speed-options`, `resize-options`) are assigned
+  through `sync_bar_models()` with content signatures
+  (`audio_model_sig`, `subs_model_sig`, `speed_model_sig`,
+  `resize_model_sig`, `fnv1a` + `fnv_tracks`): `push_bar_state` runs on
+  every player state update (5 Hz),
   and a fresh `VecModel` each time re-lays out the open menu (and can reset
   its scroll position). `audio-outputs` (Audio menu chips) is the
   exception: it is set when the Audio menu opens and re-synced by
@@ -703,6 +739,30 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   its `k` property, which every bar/menu pill sets to `root.bar-k`.
   `PlayerStatePayload` arrives typed via `UiEvent::PlayerState`, and
   `apply_player_state` maps `MediaTrack` to the UI's `TrackDto`.
+- Picture fit in the player (official `PlayerResizeMode`): the title row has
+  an Aspect pill (`PillButton`, icon `ui-native/icons/aspect.svg` =
+  `Ico.aspect`, label = the current mode in `resize-text`) that opens menu 6
+  (`PlayerLabels.aspect-title`, "Billedformat"/"Aspect"). The right menu
+  group has no room for a sixth pill (the five pills nearly fill the right
+  cell at the 960 px minimum width), so this button sits in the title row,
+  where the title text elides instead. `resize-options` is a `TrackItem`
+  list built by `build_resize_model` (Fit/"Tilpas", Fill/"Fyld", Zoom,
+  Stretch/"Stræk" - the official's four resize modes), kept in step by
+  `resize_mode_label` and `RESIZE_MODES` (one label table, mode ids),
+  `sync_bar_models` via `resize_model_sig` (mode + language); the menu
+  also shows `PlayerLabels.aspect-hint`. `BarAct::ResizePicked` normalizes
+  the id (`player::normalize_resize_mode`), calls `player_set_resize_mode`
+  (`EmbeddedPlayer::set_resize_mode` -> `apply_resize_mode`: `keepaspect`
+  and `panscan` on the running mpv), saves `DesktopSettings.resize_mode`
+  (Zoom = panscan 0.5 as in the official Android engine; the official
+  desktop bridges use panscan 1.0 for both Fill and Zoom),
+  and re-syncs the bar; a failed call is noted in `crash.log` and nothing
+  is saved. `resize_mode_props`: fit = `keepaspect=yes, panscan=0.0`,
+  fill = `yes, 1.0`, zoom = `yes, 0.5`, stretch = `no, 0.0`; an empty or
+  unknown saved value falls back to fit. `player_play_native` passes the
+  saved mode to `play()`, which applies it before `loadfile`;
+  `begin_live_play` and `start_play_at` load it into
+  `Ctl.player_resize_mode`. External mpv is not affected.
 - Sources in the player (official `PlayerSourcesPanel`): the right menu group
   has a "Kilder"/"Sources" button (menu 4; icon `ui-native/icons/source.svg`,
   pill label `PlayerLabels.sources`; `PlayerLabels.subtitles` is the short
@@ -748,6 +808,12 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   move when loading ends.
   The menu panel (`menu_panel`) stays in the element tree
   with `visible: root.menu != 0` so the timer can reach the ScrollView by id.
+  Slint keeps `visible: false` elements in the layout, and the fluent
+  `ScrollView` has a 50 px `min-height` that wins over `max-height`, so while
+  the subtitle menu (`menu == 2`) is open `sources_scroll` collapses with
+  `min-height: 0px`, `max-height: 0px` and no stretch; the language and option
+  rails then get the remaining height above the bar instead of ending early
+  and cutting the selected option row.
   The panel shows `source_context_label` ("S1E2 • title" or movie title), a
   "Genindlæs" button and loading/error/empty states. Selecting
   a row (`BarAct::SourcesPicked`) calls `switch_source`: it saves progress,
@@ -927,6 +993,11 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
   `clamp((root.width - 100px) / 3, 240px, 345px)`, matching the official Nuvio
   card (345 × 194 px); the 8 px slack keeps three tiles on one line. Rust prefers landscape art in `rebuild_cw`:
   `artwork` → `background` → `poster`.
+  The title text on a Continue card is a click target that opens the title's
+  page (`title-picked` -> `continue-title-picked(key)` -> `Ctl::on_continue_title_picked`
+  -> `open_continue_detail`, using `cw_detail_target`); the rest of the card
+  keeps `on_card_picked`. Tested in
+  `cw_badge_tests::continue_card_title_opens_the_series_or_movie_page`.
 - Sidebar item "Fortsæt" (`L.nav-continue`, `Ico.continue-watching`) opens the
   dedicated Continue page `PAGE_CONTINUE = 8` (`ContinueView`). It shows the
   same `continue-cards` model as the Home section in a full wrapping grid,

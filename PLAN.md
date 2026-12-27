@@ -37,7 +37,9 @@
   afspilning og sendes også til ekstern mpv.
 - Afspiller: IntroDB springer intro, recap, outro og eftertekster over
   (knap i kontrolbaren og auto-skip pr. type), kapitler fra videoen i en
-  Kapitler-menu, lydforsinkelse i Lyd-menuen (huskes mellem afspilninger),
+  Kapitler-menu, billedformat i kontrolbaren (Tilpas, Fyld, Zoom og Stræk,
+  huskes mellem afspilninger), lydforsinkelse i Lyd-menuen (huskes mellem
+  afspilninger),
   auto-afspilning af næste afsnit ved 99 % eller 1-3 min før slut og
   "Ser du stadig?" efter 2-6 auto-afspillede afsnit med 60 s
   nedtælling.
@@ -61,7 +63,8 @@
 - Detaljeside med TMDB/MDBList-berigelse: fakta, cast, vurderinger, trailere
   (åbner i browseren), \"Mere som dette\" og filmserien.
 - Fortsæt-kort med statusmærker (tid tilbage, \"Nyt afsnit\", \"Ny sæson\",
-  \"Sendes …\", \"Næste\", \"Set\"), Next Up og billed-fallback.
+  \"Sendes …\", \"Næste\", \"Set\"), Next Up og billed-fallback. Klik på
+  titlen på et kort åbner titlens detaljeside.
 - Trakt og Simkl (Indstillinger → Tjenester): forbind med Trakt
   device-kode (egen API-app: Client ID, Client Secret og Redirect URI)
   eller Simkl PIN (Client ID). Hver tjeneste har tre kontakter: scrobble

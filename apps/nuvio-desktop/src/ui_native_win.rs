@@ -197,8 +197,14 @@ unsafe extern "system" {
     fn RegisterWindowMessageW(name: *const u16) -> u32;
 }
 
+/// Region combine mode for `CombineRgn`: dst = src1 minus src2.
+const RGN_DIFF: i32 = 4;
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+    fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
+    fn DeleteObject(obj: isize) -> i32;
     fn CreateRoundRectRgn(
         x1: i32,
         y1: i32,
@@ -422,6 +428,12 @@ static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
 static SHELL_HWND: AtomicIsize = AtomicIsize::new(0);
 static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static BAR_H: AtomicU32 = AtomicU32::new(0);
+// Subtitle menu panel shape (physical pixels): left-docked panel width
+// and bottom control strip height. The bar window stays full-size; the
+// video area right of the panel and above the strip is cut out of its
+// window region, and the video surface is placed in that cut-out.
+static BAR_PANEL_W: AtomicU32 = AtomicU32::new(0);
+static BAR_STRIP_H: AtomicU32 = AtomicU32::new(0);
 // Next-episode card window (owned overlay like the bar) and its position
 // relative to the client area's top-left corner, in physical pixels.
 static BANNER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -763,6 +775,7 @@ pub fn hook_bar_window(hwnd: Hwnd, tx: UiSender) {
     // is not topmost.
     if hwnd != 0 {
         BAR_HWND.store(hwnd, Ordering::SeqCst);
+        BAR_REGION_KEY.store(0, Ordering::SeqCst);
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let new_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
@@ -795,10 +808,84 @@ pub fn set_bar_height(h: u32) {
     BAR_H.store(h, Ordering::SeqCst);
 }
 
+/// Shape of the bar window (physical pixels): window size `bw` x `bh`,
+/// left-docked subtitle panel `panel_w` wide from the top and full-width
+/// bottom strip `strip_h` tall. Zero `panel_w` means the plain rectangular
+/// window. The shape is stored for `sync_player` and applied to the window
+/// region right away; redundant calls (same shape) are ignored.
+pub fn set_bar_shape(bw: i32, bh: i32, panel_w: u32, strip_h: u32) {
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    BAR_PANEL_W.store(panel_w, Ordering::SeqCst);
+    BAR_STRIP_H.store(strip_h, Ordering::SeqCst);
+    apply_bar_region(bw, bh);
+}
+
+/// Last region shape applied to the bar window (mixes the window handle and
+/// the four sizes). A DPI move can change the panel and strip pixels without
+/// changing the physical window size, so the region follows every change of
+/// the shape, not only of the physical size.
+static BAR_REGION_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// Applies the stored panel shape to the bar window of size `bw` x `bh`: the
+/// video area right of the panel and above the bottom strip is cut out of
+/// the window region, so the Slint window can stay full-size (full-width
+/// bottom controls) while the video surface in the cut-out stays visible and
+/// receives its own clicks.
+fn apply_bar_region(bw: i32, bh: i32) {
+    let bar = BAR_HWND.load(Ordering::SeqCst);
+    if bar == 0 || bw <= 0 || bh <= 0 {
+        return;
+    }
+    let panel_w = BAR_PANEL_W.load(Ordering::SeqCst) as i32;
+    let strip_h = BAR_STRIP_H.load(Ordering::SeqCst) as i32;
+    let mut key: u64 = (bar as u64) ^ 0x9E37_79B9_7F4A_7C15;
+    for v in [
+        bw as u64,
+        bh as u64,
+        panel_w.max(0) as u64,
+        strip_h.max(0) as u64,
+    ] {
+        key = (key ^ v).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    if key == BAR_REGION_KEY.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        if IsWindow(bar) == 0 {
+            return;
+        }
+        if panel_w <= 0 || panel_w >= bw || strip_h <= 0 || strip_h >= bh {
+            if SetWindowRgn(bar, 0, 1) != 0 {
+                BAR_REGION_KEY.store(key, Ordering::SeqCst);
+            }
+            return;
+        }
+        let rgn = CreateRectRgn(0, 0, bw, bh);
+        if rgn == 0 {
+            return;
+        }
+        let cut = CreateRectRgn(panel_w, 0, bw, bh - strip_h);
+        if cut != 0 {
+            CombineRgn(rgn, rgn, cut, RGN_DIFF);
+            DeleteObject(cut);
+        }
+        if SetWindowRgn(bar, rgn, 1) == 0 {
+            DeleteObject(rgn);
+        } else {
+            BAR_REGION_KEY.store(key, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Player closed: forget the bar and video windows until the next playback.
 pub fn release_bar() {
     BAR_HWND.store(0, Ordering::SeqCst);
     BAR_H.store(0, Ordering::SeqCst);
+    BAR_PANEL_W.store(0, Ordering::SeqCst);
+    BAR_STRIP_H.store(0, Ordering::SeqCst);
+    BAR_REGION_KEY.store(0, Ordering::SeqCst);
 }
 
 /// Next-episode card window: owned by the main window like the bar (no
@@ -952,10 +1039,50 @@ pub fn release_subclass() {
     MPV_CHILD.store(0, Ordering::SeqCst);
 }
 
+/// Places the video host at `(x, y, w, h)` in client coordinates (physical
+/// pixels) and fits mpv's drawing child to it. Called from `tick_player`
+/// whenever the video rectangle changes (the Subtitle menu docking moves the
+/// video right of the panel) and from `sync_player` while Windows' modal
+/// move/resize loop blocks the Slint event loop.
+pub fn place_video(x: i32, y: i32, w: u32, h: u32) {
+    let host = VIDEO_HOST.load(Ordering::SeqCst);
+    if host == 0 {
+        return;
+    }
+    unsafe {
+        if IsWindow(host) == 0 {
+            return;
+        }
+        SetWindowPos(
+            host,
+            0,
+            x,
+            y,
+            w as i32,
+            h as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let mpv = MPV_CHILD.load(Ordering::SeqCst);
+        if mpv != 0 && IsWindow(mpv) != 0 {
+            // Child of the video host: coordinates are relative to it.
+            SetWindowPos(
+                mpv,
+                0,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Glues the bar to the bottom of the main window and keeps the video surface
-/// filling its client area. Called straight from the main window procedure so
-/// it also runs inside Windows' modal move/resize loop, where the Slint event
-/// loop (and so `tick_player`) is blocked.
+/// filling its client area (or the cut-out next to the left-docked subtitle
+/// panel). Called straight from the main window procedure so it also runs
+/// inside Windows' modal move/resize loop, where the Slint event loop (and so
+/// `tick_player`) is blocked.
 fn sync_player(hwnd: Hwnd) {
     if unsafe { IsIconic(hwnd) } != 0 {
         return;
@@ -983,6 +1110,7 @@ fn sync_player(hwnd: Hwnd) {
                 bh,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+            apply_bar_region(bw, bh);
         }
         // The next-episode card moves with the window too.
         let banner = BANNER_HWND.load(Ordering::SeqCst);
@@ -1004,22 +1132,17 @@ fn sync_player(hwnd: Hwnd) {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
-        for h in [
-            VIDEO_HOST.load(Ordering::SeqCst),
-            MPV_CHILD.load(Ordering::SeqCst),
-        ] {
-            if h != 0 && IsWindow(h) != 0 {
-                SetWindowPos(
-                    h,
-                    0,
-                    0,
-                    0,
-                    cw as i32,
-                    ch as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-        }
+        // The video surface fills the client area, or while the Subtitle
+        // menu is open only the area right of the left-docked panel and
+        // above the bottom controls (same rule as `Ctl::video_rect`, which
+        // moves the surface from the UI thread on menu changes).
+        let (vx, vy, vw, vh) = super::video_area(
+            cw as i32,
+            ch as i32,
+            BAR_PANEL_W.load(Ordering::SeqCst) as i32,
+            BAR_STRIP_H.load(Ordering::SeqCst) as i32,
+        );
+        place_video(vx, vy, vw, vh);
     }
 }
 
@@ -1042,7 +1165,9 @@ fn resize_hit(hit: isize) -> bool {
     (HTLEFT..=HTBOTTOMRIGHT).contains(&hit)
 }
 
-fn size_drag_active() -> bool {
+/// True while a border resize drag of the main window is running (the
+/// player bar stays visible and reflows during it).
+pub fn size_drag_active() -> bool {
     match SIZE_DRAG.lock() {
         Ok(g) => g.is_some(),
         Err(_) => false,

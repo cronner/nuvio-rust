@@ -286,6 +286,7 @@ export struct PlayerLabels {
     subtitles-title: string,
     subtitle-languages: string,
     speed-title: string,
+    aspect-title: string,
     sources: string,
     sources-title: string,
     sources-loading: string,
@@ -304,6 +305,7 @@ export struct PlayerLabels {
     capture: string,
     chapters: string,
     chapters-title: string,
+    aspect-hint: string,
     still-watching-title: string,
     still-watching-text: string,
     still-watching-continue: string,
@@ -644,6 +646,7 @@ export global Ico {
     in property <image> forward10;
     in property <image> mute;
     in property <image> speed;
+    in property <image> aspect;
     in property <image> check;
     in property <image> bookmark;
     in property <image> bookmark-fill;
@@ -1373,7 +1376,14 @@ component ContinueCard inherits Rectangle {
     in property <length> card-w: 300px;
     // Same badge colors as the official Nuvio Continue Watching cards.
     property <color> badge-bg: root.card.badge-tone == 1 ? #1D4ED8 : (root.card.badge-tone == 2 ? #B45309 : rgba(13, 13, 13, 0.80));
+    // True while the pointer is over the drawn title text (the series name on
+    // an episode card): a click there opens the title's page, while a click
+    // anywhere else on the card keeps the card action (the episode's sources).
+    property <bool> title-hover: ta.has-hover
+        && ta.mouse-y >= title-text.y && ta.mouse-y <= title-text.y + title-text.height
+        && ta.mouse-x >= title-text.x && ta.mouse-x <= title-text.x + min(title-text.preferred-width, title-text.width);
     callback picked();
+    callback title-picked();
     callback context-action(string);
     width: root.card-w;
     height: root.card-w * 9 / 16;
@@ -1415,9 +1425,10 @@ component ContinueCard inherits Rectangle {
             horizontal-alignment: left;
             width: 100%;
         }
-        Text {
+        title-text := Text {
             text: root.card.title;
-            color: #FFFFFF;
+            color: root.title-hover ? Theme.accent : #FFFFFF;
+            animate color { duration: 140ms; easing: ease-out; }
             font-size: 15px;
             font-weight: 700;
             overflow: elide;
@@ -1477,7 +1488,16 @@ component ContinueCard inherits Rectangle {
         animate border-color { duration: 160ms; easing: ease-out; }
         animate background { duration: 160ms; easing: ease-out; }
     }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.title-hover) {
+                root.title-picked();
+            } else {
+                root.picked();
+            }
+        }
+    }
     ContextMenuArea {
         enabled: root.card.kind != "done";
         Menu {
@@ -1805,6 +1825,7 @@ component HomeContinueSection inherits VerticalLayout {
     in property <[ContinueItem]> cards;
     in property <length> cw-w: 345px;
     callback picked(string);
+    callback title-picked(string);
     callback context-action(string, string);
     spacing: 10px;
     Text {
@@ -1821,6 +1842,7 @@ component HomeContinueSection inherits VerticalLayout {
             card: c;
             card-w: root.cw-w;
             picked => { root.picked(c.key); }
+            title-picked => { root.title-picked(c.key); }
             context-action(action) => { root.context-action(c.key, action); }
         }
     }
@@ -1845,6 +1867,7 @@ component HomeView inherits Rectangle {
     property <length> card-w: root.width >= 900px ? 176px : (root.width >= 700px ? 160px : 140px);
     callback card-picked(string);
     callback card-context-action(string, string);
+    callback continue-title-picked(string);
     callback refresh();
     callback open-addons();
     // Poster columns per row reported by SectionView (follows the width).
@@ -1934,6 +1957,7 @@ component HomeView inherits Rectangle {
                         cards: root.continue-cards;
                         cw-w: root.cw-w;
                         picked(k) => { root.card-picked(k); }
+                        title-picked(k) => { root.continue-title-picked(k); }
                         context-action(k, a) => { root.card-context-action(k, a); }
                     }
                     SectionView {
@@ -1948,6 +1972,7 @@ component HomeView inherits Rectangle {
                     cards: root.continue-cards;
                     cw-w: root.cw-w;
                     picked(k) => { root.card-picked(k); }
+                    title-picked(k) => { root.continue-title-picked(k); }
                     context-action(k, a) => { root.card-context-action(k, a); }
                 }
                 Rectangle { height: 20px; }
@@ -1965,6 +1990,7 @@ component ContinueView inherits Rectangle {
     property <length> cw-w: clamp((root.width - 100px) / 3, 240px, 345px);
     callback card-picked(string);
     callback card-context-action(string, string);
+    callback continue-title-picked(string);
     callback refresh();
 
     background: Theme.bg;
@@ -2021,6 +2047,7 @@ component ContinueView inherits Rectangle {
                         card: c;
                         card-w: root.cw-w;
                         picked => { root.card-picked(c.key); }
+                        title-picked => { root.continue-title-picked(c.key); }
                         context-action(action) => { root.card-context-action(c.key, action); }
                     }
                 }
@@ -8231,6 +8258,7 @@ export component AppWindow inherits Window {
     callback home-refresh();
     callback home-cols-changed(int);
     callback continue-refresh();
+    callback continue-title-picked(string);
     callback calendar-refresh();
     callback calendar-prev-month();
     callback calendar-next-month();
@@ -8405,6 +8433,7 @@ export component AppWindow inherits Window {
                 empty: root.home-empty;
                 card-picked(key) => { root.card-picked(key); }
                 card-context-action(k, a) => { root.card-context-action(k, a); }
+                continue-title-picked(k) => { root.continue-title-picked(k); }
                 refresh => { root.home-refresh(); }
                 open-addons => { root.open-addons(); }
                 cols-changed(c) => { root.home-cols-changed(c); }
@@ -8416,6 +8445,7 @@ export component AppWindow inherits Window {
                 empty: root.continue-empty;
                 card-picked(key) => { root.card-picked(key); }
                 card-context-action(k, a) => { root.card-context-action(k, a); }
+                continue-title-picked(k) => { root.continue-title-picked(k); }
                 refresh => { root.continue-refresh(); }
             }
             if (root.page == 9) : CalendarView {
@@ -9100,6 +9130,7 @@ export component PlayerBar inherits Window {
     in-out property <float> volume;
     in-out property <string> vol-text;
     in-out property <string> speed-text;
+    in-out property <string> resize-text;
     in-out property <bool> dragging: false;
     in-out property <float> drag-fraction: 0.0;
     // Live TV channel: no seek bar or durations, channel up/down in the
@@ -9115,6 +9146,7 @@ export component PlayerBar inherits Window {
     in-out property <[SubtitleOptionItem]> subtitle-options;
     in-out property <string> subtitle-options-empty;
     in-out property <[TrackItem]> speed-options;
+    in-out property <[TrackItem]> resize-options;
     in-out property <[SourceItem]> sources;
     in-out property <[StreamCat]> source-filters;
     in-out property <string> sources-context;
@@ -9160,6 +9192,12 @@ export component PlayerBar inherits Window {
     in-out property <float> bar-k: 1.0;
     in-out property <length> bar-pad: 20px;
     in-out property <bool> bar-compact: false;
+    // Width of the left-docked subtitle menu panel (logical pixels, set
+    // from Rust, capped at 52 % of the window); the Win32 layer cuts the
+    // video area right of the panel out of the bar window region and moves
+    // the video surface into that cut-out, so the picture stays visible
+    // next to the menu while subtitle lines are captured.
+    in-out property <length> menu-panel-w: 640px;
     property <length> bar-h: 148px * root.bar-k;
     property <length> menu-h: root.win-h > root.bar-h ? root.win-h - root.bar-h : 0px;
     // Auto Sync cue list height: the list scrolls through every line near
@@ -9183,6 +9221,7 @@ export component PlayerBar inherits Window {
     callback subtitle-lang-picked(string);
     callback subtitle-picked(string);
     callback speed-picked(string);
+    callback resize-picked(string);
     callback sources-picked(int);
     callback source-filter-picked(string);
     callback sources-reload();
@@ -9226,11 +9265,16 @@ export component PlayerBar inherits Window {
                 height: 1px;
                 background: rgba(255, 255, 255, 0.08);
             }
-            // Menu content stays in a centered column on wide windows.
+            // Menu content stays in a centered column on wide windows. The
+            // Subtitle menu docks to the left as a rail panel next to the
+            // video (like the official player), so the video stays visible
+            // on the right while subtitle lines are captured.
             menu-box := Rectangle {
-                x: (parent.width - self.width) / 2;
+                x: root.menu == 2 ? 0px : (parent.width - self.width) / 2;
                 y: 0;
-                width: parent.width < 880px * root.bar-k ? parent.width : 880px * root.bar-k;
+                width: root.menu == 2
+                    ? (parent.width < root.menu-panel-w ? parent.width : root.menu-panel-w)
+                    : (parent.width < 880px * root.bar-k ? parent.width : 880px * root.bar-k);
                 height: 100%;
                 VerticalLayout {
                     padding-left: 22px * root.bar-k;
@@ -9247,7 +9291,7 @@ export component PlayerBar inherits Window {
                             border-radius: 15px * root.bar-k;
                             background: rgba(255, 255, 255, 0.08);
                             Image {
-                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : (root.menu == 3 ? Ico.speed : (root.menu == 5 ? Ico.bookmark : Ico.sources)));
+                                source: root.menu == 1 ? Ico.audio : (root.menu == 2 ? Ico.subtitles : (root.menu == 3 ? Ico.speed : (root.menu == 6 ? Ico.aspect : (root.menu == 5 ? Ico.bookmark : Ico.sources))));
                                 width: 16px * root.bar-k;
                                 height: 16px * root.bar-k;
                                 x: (parent.width - self.width) / 2;
@@ -9256,7 +9300,7 @@ export component PlayerBar inherits Window {
                             }
                         }
                         Text {
-                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : (root.menu == 3 ? root.labels.speed-title : (root.menu == 5 ? root.labels.chapters-title : root.labels.sources-title)));
+                            text: root.menu == 1 ? root.labels.audio-title : (root.menu == 2 ? root.labels.subtitles-title : (root.menu == 3 ? root.labels.speed-title : (root.menu == 6 ? root.labels.aspect-title : (root.menu == 5 ? root.labels.chapters-title : root.labels.sources-title))));
                             color: #FFFFFF;
                             font-size: 17px * root.bar-k;
                             font-weight: 700;
@@ -9548,8 +9592,14 @@ export component PlayerBar inherits Window {
                     sources_scroll := ScrollView {
                         visible: root.menu != 2;
                         // The subtitles menu's language and option rails own
-                        // the height, so the hidden Sources scroll must not
-                        // split the remaining space with them.
+                        // the height. Slint keeps hidden (`visible: false`)
+                        // elements in the layout, and the fluent ScrollView
+                        // has a 50 px min-height that wins over max-height,
+                        // so both min and max collapse to zero there (and no
+                        // stretch); otherwise the Sources scroll leaves a gap
+                        // under the rails and cuts the selected option row.
+                        min-height: root.menu == 2 ? 0px : 50px;
+                        max-height: root.menu == 2 ? 0px : root.win-h;
                         vertical-stretch: root.menu == 2 ? 0.0 : 1.0;
                         VerticalLayout {
                             alignment: start;
@@ -9622,6 +9672,22 @@ export component PlayerBar inherits Window {
                                     text: t.label;
                                     selected: t.selected;
                                     picked => { root.speed-picked(t.id); }
+                                }
+                            }
+                            if (root.menu == 6) : VerticalLayout {
+                                spacing: 6px * root.bar-k;
+                                for t in root.resize-options : TrackRow {
+                                    k: root.bar-k;
+                                    text: t.label;
+                                    selected: t.selected;
+                                    picked => { root.resize-picked(t.id); }
+                                }
+                                Text {
+                                    text: root.labels.aspect-hint;
+                                    color: #9EA3AC;
+                                    font-size: 12px * root.bar-k;
+                                    horizontal-alignment: left;
+                                    wrap: word-wrap;
                                 }
                             }
                         }
@@ -9778,6 +9844,18 @@ export component PlayerBar inherits Window {
                             fs: 12px * root.bar-k;
                             icon-size: 14px * root.bar-k;
                             clicked => { root.next-episode(); }
+                        }
+                        // Video fit: shows the active mode ("Tilpas",
+                        // "Fyld", ...) and opens the Aspect menu (6).
+                        PillButton {
+                            text: root.resize-text;
+                            icon: Ico.aspect;
+                            k: root.bar-k;
+                            active: root.menu == 6;
+                            h: 32px * root.bar-k;
+                            fs: 12px * root.bar-k;
+                            icon-size: 14px * root.bar-k;
+                            clicked => { root.toggle-menu(6); }
                         }
                         RoundButton {
                             icon: Ico.close;

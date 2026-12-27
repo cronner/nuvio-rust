@@ -31,7 +31,7 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   forlader den.
 - **Hjem**: kataloger fra installerede addons og "Fortsæt med at se".
   Hver katalogsektion viser de første 20 titler (eller alle, hvis kataloget har færre) og fylder sidste række ud med flere titler fra samme katalog (op til 50 pr. sektion), så der ikke står tomme pladser til højre på brede vinduer.
-- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Kortene viser status øverst til højre: tid tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"), "Nyt afsnit" på blå eller "Ny sæson" på ravfarvet, når et afsnit er udkommet efter det sete, og "Sendes 21. jan. 2027" for kommende afsnit. Under Indstillinger → Hjem og kalender vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge.
+- **Fortsæt**: selvstændigt menupunkt i sidepanelet med alle titler, du er i gang med, plus "Næste" (næste afsnit) og "Set" (helt sete serier inden for 90 dage). Hjem viser de første 9 kort. Fortsæt læser også den officielle Nuvio desktop-apps lokale fremskridt og set-historik på samme pc, når man er logget ind på samme konto og server. Kortene viser status øverst til højre: tid tilbage (fx "37 min tilbage" og "1 t 39 min tilbage"), "Nyt afsnit" på blå eller "Ny sæson" på ravfarvet, når et afsnit er udkommet efter det sete, og "Sendes 21. jan. 2027" for kommende afsnit. Under Indstillinger → Hjem og kalender vælger man, hvilke sektioner der vises på Hjem (Fortsæt og kataloger), og i hvilken rækkefølge. Klik på titlen på et Fortsæt-kort (fx serienavnet på et afsnitskort) for at åbne titlens detaljeside; klik på resten af kortet for at åbne afsnittets kilder (eller detaljesiden for helt sete serier), som før.
 - **Kalender**: månedskalender og dagsliste med kommende afsnit for de serier, du er i gang med, og serier fra dit bibliotek. Under Indstillinger → Hjem og kalender vælger du, om Igangværende serier (standard til) og Bibliotek (standard fra) skal være med. Klik på et afsnit åbner seriens detaljeside.
 - **Live TV**: M3U-lister (URL eller lokal fil), Xtream Codes og Stalker/MAG-portaler i sidepanelet. Kanalisten og TV-guiden (XMLTV) er bygget som i TiviMate: gruppeliste til venstre, kanalrækker med nummer, logo, navn, aktuel program med tidsrum og fremdriftslinje samt næste program, og en TV-guide med tidslinje, programblokke og "Nu"-linje for alle kanaler i den valgte gruppe eller søgning. Kanaler afspilles i den indbyggede afspiller med LIVE-mærke og knapper til forrige/næste kanal.
 - **Søg**: søgning på film og serier med gemt søgehistorie. Fjern en enkelt
@@ -66,7 +66,8 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   "Atmos", når addon'et giver dem. Gentagne titel-, afsnits- og
   filnavnlinjer og emojis i info-linjerne skjules.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
-  hastighed, undertekstforsinkelse, lydforsinkelse, Auto Sync (hent
+  hastighed, billedformat (Tilpas, Fyld, Zoom, Stræk),
+  undertekstforsinkelse, lydforsinkelse, Auto Sync (hent
   tekstlinjer og vælg den linje der passer til tiden), Kilder, kapitler,
   fuldskærm og en kontrolbar der kan maksimeres med dobbeltklik. En knap i
   kontrolbaren springer intro, recap, outro og eftertekster over via
@@ -78,11 +79,14 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   den film, der spilles, med filter pr. addon, Genindlæs og markering af den
   kilde, der spiller. Et klik på en anden kilde skifter uden at miste
   afspilningspositionen. Listen huskes, når panelet åbnes igen, og ruller
-  til den aktive kilde. Klik på videoen skifter mellem play og pause. Kontrolbaren
+  til den aktive kilde. Billedformat-knappen i kontrolbaren viser det
+  aktuelle format og åbner en menu med Tilpas, Fyld, Zoom og Stræk;
+  valget huskes til næste afspilning. Klik på videoen skifter mellem play og pause. Kontrolbaren
   vises, når musen bevæger sig over afspilleren – også i fuldskærm og mens
   videoen er sat på pause. Den bliver stående, så længe musen er over
-  kontrolbaren eller en menu er åben, og skjules efter 4 sekunder uden
-  musebevægelse, eller straks når et andet program bliver aktivt. Musen kan
+  kontrolbaren eller en menu er åben, og skjules straks, når musen flytter
+  væk fra afspilleren, eller når et andet program bliver aktivt. Resten af
+  tiden skjules den efter 4 sekunder uden musebevægelse. Musen kan
   også vise kontrolbaren over en inaktiv afspiller uden at aktivere den.
   Knapperne på kontrolbaren følger med, mens man trækker i vinduets kanter.
 - **Undertekster og OpenSubtitles**: undertekster fra installerede
@@ -92,7 +96,10 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   eller beregnes automatisk, også for streams med headers. Undertekstmenuen
   er opdelt efter sprog: vælg sprog i venstre side (med antal undertekster
   pr. sprog, eller "Fra"), og vælg derefter underteksten i højre side.
-  Menuen fylder hele afspilleren fra øverste kant ned til kontrolbaren.
+  Menuen vises som et panel til venstre (som i den officielle afspiller), og
+  videoen vises til højre for panelet, så man kan se og styre afspilningen,
+  fx mens man fanger en linje med Auto Sync. Kontrolbaren i bunden er
+  uændret.
   Indbyggede spor viser tvunget/kodek, og addon-undertekster viser addon og
   udgivelsesnavn, så tracks i samme sprog kan skelnes.
 - **Auto Sync**: pause ved en kendt replik, vælg en addon-undertekst, og tryk
@@ -243,7 +250,7 @@ videoen:
 | Dobbeltklik | Fuldskærm |
 | Musehjul | Lydstyrke |
 
-Kontrolbaren vises, når musen bevæger sig over afspilleren – både i et almindeligt vindue og i fuldskærm, og også mens videoen er sat på pause eller over en inaktiv afspiller. Den bliver stående, så længe musen er over kontrolbaren eller en menu er åben, og skjules efter 4 sekunder uden musebevægelse, eller straks når et andet program bliver aktivt.
+Kontrolbaren vises, når musen bevæger sig over afspilleren – både i et almindeligt vindue og i fuldskærm, og også mens videoen er sat på pause eller over en inaktiv afspiller. Den bliver stående, så længe musen er over kontrolbaren eller en menu er åben, og skjules straks, når musen flytter væk fra afspilleren, eller når et andet program bliver aktivt. Mens musen er over videoen, skjules den efter 4 sekunder uden musebevægelse.
 
 Hovedvinduet:
 

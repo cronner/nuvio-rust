@@ -5,6 +5,37 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.3] - 2026-12-27
+
+### Tilføjet
+
+- **Billedformat i afspilleren**: kontrolbaren har fået en knap, der viser
+  det aktuelle billedformat og åbner en menu med Tilpas (hele billedet med
+  sorte kanter), Fyld og Zoom (beskærer kanterne, så billedet fylder
+  vinduet) og Stræk (fylder hele vinduet, også hvis billedet forvrænges).
+  Valget virker straks under afspilning og huskes til næste afspilning.
+
+- **Fortsæt**: klik på titlen på et Fortsæt-kort (fx serienavnet på et
+  afsnitskort) åbner titlens side, så serien eller filmen kommer frem.
+  Resten af kortet virker som før og åbner afsnittets kilder (eller
+  detaljesiden for helt sete serier).
+
+### Ændret
+
+- **Undertekst-menu**: menuen er nu et panel til venstre (som i den
+  officielle Nuvio-afspiller) i stedet for at dække hele billedet. Videoen
+  vises til højre for panelet og kan styres som normalt (klik for
+  play/pause, dobbeltklik for fuldskærm, musehjul for lydstyrke), så man kan
+  se, hvad der bliver afspillet, mens man fanger tekst med Auto Sync.
+  Kontrolbaren i bunden er uændret.
+- **Kontrolbar**: kontrolbaren skjules nu straks, når musen flytter væk
+  fra afspilleren (videoen, kontrolbaren og næste afsnit-kortet), hvis
+  musen var over afspilleren. Mens musen er over videoen, eller når
+  kontrolbaren blev vist med tastatur eller højreklik uden musen over
+  afspilleren, skjules den fortsat efter 4 sekunder uden bevægelse. En
+  åben menu, indlæsning, "Ser du stadig?" og træk i tidslinjen eller i
+  vinduets kanter holder den stadig fremme.
+
 ## [2026.12.2] - 2026-12-26
 
 ### Tilføjet

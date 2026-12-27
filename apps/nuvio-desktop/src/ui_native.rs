@@ -53,6 +53,8 @@ mod win {
     pub fn install_shell_hook(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn hook_bar_window(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn set_bar_height(_h: u32) {}
+    pub fn set_bar_shape(_bw: i32, _bh: i32, _panel_w: u32, _strip_h: u32) {}
+    pub fn place_video(_x: i32, _y: i32, _w: u32, _h: u32) {}
     pub fn release_bar() {}
     pub fn hook_banner_window(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn set_banner_region(_w: u32, _h: u32, _radius: u32) {}
@@ -83,6 +85,9 @@ mod win {
     }
     pub fn app_is_active(_hwnd: Hwnd) -> bool {
         true
+    }
+    pub fn size_drag_active() -> bool {
+        false
     }
     pub fn local_date() -> Option<(i32, i32, i32)> {
         None
@@ -279,6 +284,7 @@ enum BarAct {
     SubtitlePicked(String),
     SubtitleLangPicked(String),
     SpeedPicked(String),
+    ResizePicked(String),
     SourcesPicked(i32),
     SourcesFilterPicked(String),
     SourcesReload,
@@ -1800,6 +1806,7 @@ fn load_icons(ico: Ico) {
     ico.set_forward10(svg(include_bytes!("../ui-native/icons/forward10.svg")));
     ico.set_mute(svg(include_bytes!("../ui-native/icons/mute.svg")));
     ico.set_speed(svg(include_bytes!("../ui-native/icons/speed.svg")));
+    ico.set_aspect(svg(include_bytes!("../ui-native/icons/aspect.svg")));
     ico.set_check(svg(include_bytes!("../ui-native/icons/check.svg")));
     ico.set_bookmark(svg(include_bytes!("../ui-native/icons/bookmark.svg")));
     ico.set_bookmark_fill(svg(include_bytes!("../ui-native/icons/bookmark-fill.svg")));
@@ -3091,23 +3098,57 @@ fn bar_tier(log_cw: f32) -> (f32, f32, bool) {
     }
 }
 
+/// Width of the left-docked subtitle menu panel (logical pixels): wide
+/// enough for the language and option rails and the Auto Sync controls,
+/// scaled with the bar tier and capped at 52 % of the window width so the
+/// right 48 % stays video (see `video_area` and `win::apply_bar_region`).
+fn subtitle_panel_w(log_cw: f32, k: f32) -> f32 {
+    (640.0 * k).min(log_cw.max(0.0) * 0.52)
+}
+
+/// Video surface rectangle `(x, y, w, h)` in physical client pixels. With no
+/// subtitle panel it is the whole client area; with the panel (Subtitle menu
+/// open) it is the area right of the panel and above the bottom controls, so
+/// mpv scales the picture and its centred subtitles into the visible part
+/// next to the menu instead of hiding them behind the panel. `tick_player`
+/// moves the video host and mpv's child with `win::place_video`; `sync_player`
+/// in `ui_native_win.rs` uses the same rule while the window is dragged or
+/// resized.
+fn video_area(cw: i32, ch: i32, panel_px: i32, strip_px: i32) -> (i32, i32, u32, u32) {
+    if panel_px <= 0 || strip_px <= 0 || cw <= 16 || ch <= 16 {
+        return (0, 0, cw.max(16) as u32, ch.max(16) as u32);
+    }
+    let pw = panel_px.min(cw - 16);
+    let sh = strip_px.min(ch - 16);
+    let w = (cw - pw).max(16);
+    let h = (ch - sh).max(16);
+    (cw - w, 0, w as u32, h as u32)
+}
+
 /// Only mouse movement over the visible player counts as player activity;
 /// motion on another monitor or over the desktop must not show the bar.
 fn player_cursor_activity(cursor_moved: bool, pointer_on_player: bool) -> bool {
     cursor_moved && pointer_on_player
 }
 
-/// Auto-hide rule for the player bar: 4 s without movement, unless the
-/// pointer is over the bar, a menu is open, something loads, or the bar is
-/// dragged. Resting over the video and a paused video do not keep it up.
-fn player_bar_idle_hidden(
+/// Auto-hide rule for the player bar. The bar hides at once when the pointer
+/// leaves the player after hovering it (`pointer_left_player`), or after 4 s
+/// without activity (`idle_ms > 4000`), unless the pointer is over the bar,
+/// a menu or the "Still watching?" prompt is open, something loads, or the
+/// bar is dragged (seek bar, or a window resize drag). Resting over the
+/// video and a paused video do not keep it up.
+fn player_bar_should_hide(
     idle_ms: u64,
-    cursor_over: bool,
+    cursor_over_bar: bool,
+    pointer_left_player: bool,
     menu_open: bool,
     loading: bool,
     dragging: bool,
 ) -> bool {
-    idle_ms > 4000 && !cursor_over && !menu_open && !loading && !dragging
+    if menu_open || loading || dragging {
+        return false;
+    }
+    pointer_left_player || (idle_ms > 4000 && !cursor_over_bar)
 }
 
 fn vstr(v: &Value, keys: &[&str]) -> Option<String> {
@@ -3749,6 +3790,24 @@ fn player_window_title(en: bool) -> SharedString {
     })
 }
 
+/// Picture fit modes for menu 6: (mode id, Danish label, English label).
+/// The ids match `player::normalize_resize_mode`.
+const RESIZE_MODES: [(&str, &str, &str); 4] = [
+    ("fit", "Tilpas", "Fit"),
+    ("fill", "Fyld", "Fill"),
+    ("zoom", "Zoom", "Zoom"),
+    ("stretch", "Stræk", "Stretch"),
+];
+
+/// Label for a canonical picture fit mode id in the active language.
+fn resize_mode_label(mode: &str, en: bool) -> &'static str {
+    RESIZE_MODES
+        .iter()
+        .find(|(id, _, _)| *id == mode)
+        .map(|(_, da, en_txt)| if en { *en_txt } else { *da })
+        .unwrap_or(if en { "Fit" } else { "Tilpas" })
+}
+
 fn player_labels(en: bool) -> PlayerLabels {
     let t = |da: &str, en_txt: &str| -> SharedString {
         SharedString::from(if en { en_txt } else { da }.to_string())
@@ -3761,6 +3820,11 @@ fn player_labels(en: bool) -> PlayerLabels {
         subtitles_title: t("Undertekster", "Subtitles"),
         subtitle_languages: t("Sprog", "Languages"),
         speed_title: t("Afspilningshastighed", "Playback speed"),
+        aspect_title: t("Billedformat", "Aspect"),
+        aspect_hint: t(
+            "Fyld og Zoom beskærer kanterne. Stræk fylder hele vinduet.",
+            "Fill and Zoom crop the edges. Stretch fills the whole window.",
+        ),
         sources: t("Kilder", "Sources"),
         sources_title: t("Kilder", "Sources"),
         sources_loading: t("Henter kilder…", "Loading sources…"),
@@ -4011,6 +4075,9 @@ struct Ctl {
     player_buffered: f64,
     player_volume: f64,
     player_speed: f64,
+    // Picture fit mode shown in the bar and menu: "fit", "fill",
+    // "zoom" or "stretch" (see player::normalize_resize_mode).
+    player_resize_mode: String,
     player_audio: Vec<TrackDto>,
     player_subs: Vec<TrackDto>,
     /// Audio output chips of the Audio menu: `(mpv device name, label)`
@@ -4065,6 +4132,7 @@ struct Ctl {
     audio_sig: u64,
     subs_sig: u64,
     speed_sig: u64,
+    resize_sig: u64,
     // Auto Sync state for the subtitle menu
     sync_gen: u64,
     sync_for: Option<usize>,
@@ -4083,6 +4151,9 @@ struct Ctl {
     bar_visible: bool,
     /// The bar was revealed by hovering the player while another app is active.
     inactive_bar: bool,
+    /// True once the pointer was over the player while this bar is visible;
+    /// only then does leaving the player hide the bar at once.
+    bar_hover_seen: bool,
     last_activity_seen: u64,
     last_cursor_pos: (i32, i32),
     last_bar_geom: (i32, i32, u32, u32),
@@ -4107,6 +4178,8 @@ struct Ctl {
     last_banner_geom: (i32, i32, u32, u32),
     main_hwnd: isize,
     last_main_size: (u32, u32),
+    // Last video surface rectangle sent to mpv (physical client pixels).
+    last_video_rect: (i32, i32, u32, u32),
     // page history for the mouse back/forward buttons
     nav_hist: Vec<i32>,
     nav_idx: usize,
@@ -4205,6 +4278,20 @@ fn cw_key(card: &CwCardDto) -> String {
         card.season.map(|v| v.to_string()).unwrap_or_default(),
         card.episode.map(|v| v.to_string()).unwrap_or_default()
     )
+}
+
+/// Detail page target for a Continue card: the addon media type
+/// (`card_content_type`: series/tv -> `series`, else `movie`) and the meta id
+/// (the resolved `detail_id`, else `content_id`), so `tmdb:` cards open a
+/// page the addons know.
+fn cw_detail_target(card: &CwCardDto) -> (&'static str, &str) {
+    let id = card.detail_id.trim();
+    let id = if id.is_empty() {
+        card.content_id.as_str()
+    } else {
+        id
+    };
+    (card_content_type(&card.content_type), id)
 }
 
 /// Artwork candidates for one Continue card, best first: the landscape
@@ -6778,6 +6865,7 @@ impl Ctl {
                 (s.width.max(16), s.height.max(16))
             });
         self.last_main_size = (video_w, video_h);
+        self.last_video_rect = (0, 0, video_w, video_h);
         let headers_opt = if headers.is_empty() {
             None
         } else {
@@ -6864,6 +6952,7 @@ impl Ctl {
                 self.player_menu = 0;
                 self.bar_visible = false;
                 self.inactive_bar = false;
+                self.bar_hover_seen = false;
                 self.last_bar_geom = (0, 0, 0, 0);
                 self.last_progress_sync = Instant::now();
                 let title = channel.name.trim().to_string();
@@ -6890,6 +6979,8 @@ impl Ctl {
                 self.bar.set_dur_text(shared(""));
                 self.bar.set_volume(1.0);
                 self.bar.set_vol_text(shared("100%"));
+                self.player_resize_mode =
+                    crate::player::normalize_resize_mode(&delay_settings.resize_mode).to_string();
                 self.bar.set_speed_text(shared("1x"));
                 self.sync_bar_models();
                 self.bar.set_menu(0);
@@ -9310,10 +9401,7 @@ impl Ctl {
     /// the card's movie/episode watched and clears its resume point, while
     /// "Fjern fra Fortsæt" only clears the resume point.
     fn continue_context_action(&mut self, key: &str, action: &str) {
-        let Some(order) = self.cw_by_key.get(key).copied() else {
-            return;
-        };
-        let Some(card) = self.cw_cards.get(&order).cloned() else {
+        let Some(card) = self.cw_card(key) else {
             return;
         };
         if card.kind == "done" {
@@ -10147,6 +10235,23 @@ impl Ctl {
         model_rc(items)
     }
 
+    fn build_resize_model(&self) -> ModelRc<TrackItem> {
+        let items: Vec<TrackItem> = RESIZE_MODES
+            .iter()
+            .map(|(id, _, _)| TrackItem {
+                id: shared(id),
+                label: shared(resize_mode_label(id, self.lang_en)),
+                selected: *id == self.player_resize_mode,
+            })
+            .collect();
+        model_rc(items)
+    }
+
+    /// Label for the picture fit button in the title row.
+    fn resize_mode_text(&self) -> String {
+        resize_mode_label(&self.player_resize_mode, self.lang_en).to_string()
+    }
+
     /// Content signatures for the player menu models. `push_bar_state` runs on
     /// every player update (five times a second while playing); a fresh model
     /// each time made Slint re-lay out the open menu (and could reset its
@@ -10184,6 +10289,12 @@ impl Ctl {
         h
     }
 
+    fn resize_model_sig(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(self.lang_en);
+        fnv1a(&mut h, self.player_resize_mode.as_bytes());
+        h
+    }
+
     fn sync_bar_models(&mut self) {
         let sig = self.audio_model_sig();
         if sig != self.audio_sig {
@@ -10202,6 +10313,12 @@ impl Ctl {
         if sig != self.speed_sig {
             self.speed_sig = sig;
             self.bar.set_speed_options(self.build_speed_model());
+        }
+        let sig = self.resize_model_sig();
+        if sig != self.resize_sig {
+            self.resize_sig = sig;
+            self.bar.set_resize_options(self.build_resize_model());
+            self.bar.set_resize_text(shared(&self.resize_mode_text()));
         }
         // While the Audio menu is open, keep the output chips in step with
         // mpv: a device plugged in or removed shows up without reopening the
@@ -10261,6 +10378,7 @@ impl Ctl {
                 (s.width.max(16), s.height.max(16))
             });
         self.last_main_size = (video_w, video_h);
+        self.last_video_rect = (0, 0, video_w, video_h);
         // Use the newest known progress for the episode (the detail and
         // streams pages refresh it from the Nuvio server), but keep an
         // explicit "start from the beginning" target at 0.
@@ -10379,6 +10497,7 @@ impl Ctl {
                 win::set_bar_menu_open(false);
                 self.bar_visible = false;
                 self.inactive_bar = false;
+                self.bar_hover_seen = false;
                 self.last_bar_geom = (0, 0, 0, 0);
                 self.last_progress_sync = Instant::now();
                 let ep_label = match (target.season, target.episode) {
@@ -10409,6 +10528,8 @@ impl Ctl {
                 self.bar.set_dur_text(shared("0:00"));
                 self.bar.set_volume(1.0);
                 self.bar.set_vol_text(shared("100%"));
+                self.player_resize_mode =
+                    crate::player::normalize_resize_mode(&delay_settings.resize_mode).to_string();
                 self.bar.set_speed_text(shared("1x"));
                 self.sync_bar_models();
                 self.bar.set_menu(0);
@@ -10643,8 +10764,22 @@ impl Ctl {
             });
         if (cw, ch) != self.last_main_size {
             self.last_main_size = (cw, ch);
-            crate::player_set_bounds_native(0, 0, cw, ch);
             self.last_bar_geom = (0, 0, 0, 0);
+        }
+        // Video surface: the whole client area, or while the Subtitle menu
+        // is open the area right of the left-docked panel and above the
+        // bottom controls (`video_rect`), so the picture stays visible next
+        // to the menu while subtitle lines are captured.
+        let video_rect = self.video_rect(cw, ch);
+        if video_rect != self.last_video_rect {
+            self.last_video_rect = video_rect;
+            crate::player_set_bounds_native(
+                video_rect.0,
+                video_rect.1,
+                video_rect.2,
+                video_rect.3,
+            );
+            win::place_video(video_rect.0, video_rect.1, video_rect.2, video_rect.3);
         }
         if self.banner_visible {
             self.position_banner(Some((ox, oy, cw, ch)));
@@ -10712,8 +10847,11 @@ impl Ctl {
         // fullscreen mode, also while paused. Movement outside the player
         // (another monitor, the desktop) is ignored. The bar stays up while
         // the pointer is over the bar, a menu is open, something is loading,
-        // or the bar is dragged; otherwise it hides after 4 s without
-        // movement, even when the cursor rests over the video or it is paused.
+        // or the bar is dragged. After the pointer has been over the player,
+        // leaving it hides the bar at once (player_bar_should_hide); resting
+        // over the video hides it after 4 s without movement, also while
+        // paused, and a bar shown while the pointer is already away keeps the
+        // 4 s rule too.
         if cursor_activity {
             win::touch();
         }
@@ -10738,13 +10876,30 @@ impl Ctl {
                 win::touch();
                 self.last_activity_seen = win::last_activity_ms();
             }
+            if pointer_on_player {
+                self.bar_hover_seen = true;
+            }
+            let menu_open =
+                self.player_menu != 0 || self.still_watching_left.is_some();
+            // A window resize drag leaves the client area, so the pointer
+            // is not on the player; treat it like a timeline drag so the
+            // bar stays up and reflows with the window.
+            let dragging = self.bar.get_dragging() || win::size_drag_active();
             let idle_ms = win::epoch_ms().saturating_sub(self.last_activity_seen);
-            if player_bar_idle_hidden(
+            // On Windows the bar hides as soon as the pointer leaves the
+            // player after hovering it. A bar shown while the pointer is
+            // already away (keyboard shortcuts, right-click, title-bar
+            // move) and a pointer resting over the video keep the 4 s idle
+            // rule. Stubs have no hover tracking (has_geom false).
+            let pointer_left_player =
+                has_geom && self.bar_hover_seen && !pointer_on_player;
+            if player_bar_should_hide(
                 idle_ms,
                 cursor_over,
-                self.player_menu != 0 || self.still_watching_left.is_some(),
+                pointer_left_player,
+                menu_open,
                 self.player_loading,
-                self.bar.get_dragging(),
+                dragging,
             ) {
                 self.hide_player_bar();
             }
@@ -10786,18 +10941,36 @@ impl Ctl {
         self.bar.set_paused(self.player_paused);
     }
 
-    /// Hides the player controls and clears the inactive-hover flag.
+    /// Hides the player controls and clears the hover flags.
     fn hide_player_bar(&mut self) {
         if self.bar_visible {
             let _ = self.bar.window().hide();
             self.bar_visible = false;
         }
         self.inactive_bar = false;
+        self.bar_hover_seen = false;
     }
 
     /// Places the bar on the bottom edge of the client area. `geom` carries the
     /// client geometry `tick_player` already read this tick; other callers
     /// pass `None`.
+    /// Video surface rectangle `(x, y, w, h)` in physical client pixels: the
+    /// whole client area, except while the Subtitle menu is open (menu 2,
+    /// without the "Still watching?" prompt): then the area right of the
+    /// left-docked panel and above the bottom controls (see `video_area`).
+    fn video_rect(&self, cw: u32, ch: u32) -> (i32, i32, u32, u32) {
+        let scale = self.app.window().scale_factor().max(0.5);
+        let (k, _, _) = bar_tier(cw as f32 / scale);
+        let panel = self.player_menu == 2 && self.still_watching_left.is_none();
+        let panel_px = if panel {
+            (subtitle_panel_w(cw.max(200) as f32 / scale, k) * scale).round() as u32
+        } else {
+            0
+        };
+        let strip_px = (148.0 * k * scale).round() as u32;
+        video_area(cw as i32, ch as i32, panel_px as i32, strip_px as i32)
+    }
+
     fn layout_bar(&mut self, force: bool, geom: Option<(i32, i32, u32, u32)>) {
         if !self.player_active || self.main_hwnd == 0 {
             return;
@@ -10818,6 +10991,7 @@ impl Ctl {
         // and menu groups, so the compact tier starts below 900 logical px.
         let (k, pad, compact) = bar_tier(cw as f32 / scale);
         let w = cw.max(200);
+        let panel_w = subtitle_panel_w(w as f32 / scale, k);
         let base_h = if self.still_watching_left.is_some() {
             360.0
         } else if menu_open {
@@ -10825,10 +10999,13 @@ impl Ctl {
         } else {
             148.0
         };
-        // The subtitle menu fills the player from the top edge (the official
-        // Nuvio subtitle modal is top-anchored and uses the full window
-        // height), so the language and subtitle lists get all the room above
-        // the bar.
+        // The subtitle menu window covers the player from the top edge so the
+        // language and subtitle lists get all the room above the bar. Only
+        // its left panel is shown: win::set_bar_shape cuts the video area
+        // right of the panel out of the window region and `video_rect` moves
+        // the video surface into that cut-out, so the picture and its
+        // subtitles stay fully visible while lines are captured (docked next
+        // to the panel like the official player's subtitle rails).
         let h = if self.player_menu == 2 && self.still_watching_left.is_none() {
             ch
         } else {
@@ -10840,6 +11017,27 @@ impl Ctl {
         // Stored in the Win32 layer too, so the bar window can follow the main
         // window while it is moved or resized (see win::sync_player).
         win::set_bar_height(h);
+        // Left-docked subtitle panel shape for the Win32 layer: the bar
+        // window stays full-size (full-width bottom controls), only the
+        // panel and the bottom controls are part of its window region and
+        // the video surface moves into the cut-out (`video_rect`). Panel
+        // width 0 restores the plain rectangular window. 148 px is the
+        // normal bar height (bar-h = 148px * bar-k in app.slint). Applied on
+        // every call, not only when the physical geometry changes: a DPI
+        // move can change k/scale (and with them the panel and strip pixels)
+        // while the physical size stays the same.
+        let subtitle_panel = self.player_menu == 2 && self.still_watching_left.is_none();
+        let panel_px = if subtitle_panel {
+            (panel_w * scale).round() as u32
+        } else {
+            0
+        };
+        win::set_bar_shape(
+            w as i32,
+            h as i32,
+            panel_px,
+            (148.0 * k * scale).round() as u32,
+        );
         if force || geom != self.last_bar_geom {
             self.last_bar_geom = geom;
             self.bar.window().set_size(PhysicalSize::new(w, h));
@@ -10865,6 +11063,9 @@ impl Ctl {
         }
         if self.bar.get_bar_compact() != compact {
             self.bar.set_bar_compact(compact);
+        }
+        if (self.bar.get_menu_panel_w() - panel_w).abs() > 0.5 {
+            self.bar.set_menu_panel_w(panel_w);
         }
         let fullscreen = self.app.window().is_fullscreen();
         if self.bar.get_fullscreen() != fullscreen {
@@ -12195,6 +12396,23 @@ impl Ctl {
                     self.player_speed = v;
                     self.bar.set_speed_text(shared(&fmt_speed(v)));
                     self.sync_bar_models();
+                }
+                self.show_bar();
+            }
+            BarAct::ResizePicked(id) => {
+                let mode = crate::player::normalize_resize_mode(&id);
+                match crate::player_set_resize_mode(state, mode.to_string()) {
+                    Ok(()) => {
+                        self.player_resize_mode = mode.to_string();
+                        let _ = self
+                            .save_playback_pref_edit(|s| s.resize_mode = mode.to_string());
+                        self.sync_bar_models();
+                    }
+                    Err(error) => {
+                        crate::crash_log::note(&format!(
+                            "player: billedformat={mode} afvist: {error}"
+                        ));
+                    }
                 }
                 self.show_bar();
             }
@@ -14772,27 +14990,13 @@ impl Ctl {
                 self.open_detail(mt, id);
             }
         } else if key.starts_with("cw|") {
-            let Some(order) = self.cw_by_key.get(key).copied() else {
-                return;
-            };
-            let Some(card) = self.cw_cards.get(&order).cloned() else {
+            let Some(card) = self.cw_card(key) else {
                 return;
             };
             if card.kind == "done" {
                 // Finished/caught-up series: open its detail page so an episode
-                // or a rewatch can be picked. Use the resolved meta id so
-                // `tmdb:` cards open a page the addons know.
-                let mt = if card.content_type == "tv" {
-                    "series"
-                } else {
-                    card.content_type.as_str()
-                };
-                let detail_id = if card.detail_id.trim().is_empty() {
-                    card.content_id.as_str()
-                } else {
-                    card.detail_id.as_str()
-                };
-                self.open_detail(mt, detail_id);
+                // or a rewatch can be picked.
+                self.open_continue_detail(&card);
                 return;
             }
             let tmdb_id =
@@ -14815,6 +15019,28 @@ impl Ctl {
                 start_secs,
             };
             self.open_streams(target);
+        }
+    }
+
+    /// Continue card behind a `cw|…` key, cloned out of the keyed list.
+    fn cw_card(&self, key: &str) -> Option<CwCardDto> {
+        let order = *self.cw_by_key.get(key)?;
+        self.cw_cards.get(&order).cloned()
+    }
+
+    /// Opens the detail page of a Continue card's title (the series of an
+    /// episode card, or the movie) through the resolved meta id.
+    fn open_continue_detail(&mut self, card: &CwCardDto) {
+        let (mt, id) = cw_detail_target(card);
+        self.open_detail(mt, id);
+    }
+
+    /// `continue-title-picked`: the title text on a Continue card opens the
+    /// title's page instead of the episode's sources, so the series or movie
+    /// can be picked from its own page (episodes, info, rewatch).
+    fn on_continue_title_picked(&mut self, key: &str) {
+        if let Some(card) = self.cw_card(key) {
+            self.open_continue_detail(&card);
         }
     }
 
@@ -15341,6 +15567,10 @@ pub fn run() {
             let _ = t.send(Msg::Bar(BarAct::SpeedPicked(id.to_string())));
         });
         let t = tx.clone();
+        bar.on_resize_picked(move |id| {
+            let _ = t.send(Msg::Bar(BarAct::ResizePicked(id.to_string())));
+        });
+        let t = tx.clone();
         bar.on_sources_picked(move |index| {
             let _ = t.send(Msg::Bar(BarAct::SourcesPicked(index)));
         });
@@ -15658,6 +15888,7 @@ pub fn run() {
         player_buffered: 0.0,
         player_volume: 100.0,
         player_speed: 1.0,
+        player_resize_mode: "fit".to_string(),
         player_audio: Vec::new(),
         player_subs: Vec::new(),
         audio_outputs: Vec::new(),
@@ -15700,6 +15931,7 @@ pub fn run() {
         audio_sig: u64::MAX,
         subs_sig: u64::MAX,
         speed_sig: u64::MAX,
+        resize_sig: u64::MAX,
         sync_gen: 0,
         sync_for: None,
         sync_loading: false,
@@ -15711,6 +15943,7 @@ pub fn run() {
         sync_cues_model,
         sync_cues_reset_tick: 0,
         bar_visible: false,
+        bar_hover_seen: false,
         inactive_bar: false,
         last_activity_seen: 0,
         last_cursor_pos: (0, 0),
@@ -15735,6 +15968,7 @@ pub fn run() {
         last_banner_geom: (0, 0, 0, 0),
         main_hwnd: 0,
         last_main_size: (0, 0),
+        last_video_rect: (0, 0, 0, 0),
         nav_hist: Vec::new(),
         nav_idx: 0,
         nav_silent: false,
@@ -15862,6 +16096,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_card_picked(move |key| {
             guard(|| c.borrow_mut().on_card_picked(&key));
+        });
+        let c = ctl.clone();
+        app.on_continue_title_picked(move |key| {
+            guard(|| c.borrow_mut().on_continue_title_picked(&key));
         });
         let c = ctl.clone();
         app.on_search_submit(move || {
@@ -16465,8 +16703,8 @@ mod calendar_tests {
 mod cw_badge_tests {
     use super::{
         CW_BADGE_DARK, CW_BADGE_NEW_EPISODE, CW_BADGE_NEW_SEASON, CW_RELEASE_ALERT_WINDOW_MS,
-        CwCardDto, cw_airs_label, cw_badge, cw_time_left_label, days_from_civil, format_short_date,
-        utc_day_of,
+        CwCardDto, cw_airs_label, cw_badge, cw_detail_target, cw_time_left_label, days_from_civil,
+        format_short_date, utc_day_of,
     };
 
     fn card(kind: &str, progress_percent: u8) -> CwCardDto {
@@ -16491,6 +16729,30 @@ mod cw_badge_tests {
             seed_at: 0,
             seed_season: Some(1),
         }
+    }
+
+    #[test]
+    fn continue_card_title_opens_the_series_or_movie_page() {
+        let mut c = card("progress", 40);
+        assert_eq!(cw_detail_target(&c), ("series", "tt1"));
+        // A `tv` or upper-case content type maps to the addon's series type.
+        c.content_type = "tv".to_string();
+        assert_eq!(cw_detail_target(&c), ("series", "tt1"));
+        c.content_type = "TV".to_string();
+        assert_eq!(cw_detail_target(&c), ("series", "tt1"));
+        // The resolved meta id wins over a `tmdb:` content id; surrounding
+        // whitespace is dropped.
+        c.content_id = "tmdb:12345".to_string();
+        c.detail_id = " tt14176470 ".to_string();
+        assert_eq!(cw_detail_target(&c), ("series", "tt14176470"));
+        // A card without a resolved id falls back to its content id.
+        c.detail_id = "  ".to_string();
+        assert_eq!(cw_detail_target(&c), ("series", "tmdb:12345"));
+        // Movies stay movies.
+        c.content_type = "movie".to_string();
+        c.content_id = "tt2".to_string();
+        c.detail_id = String::new();
+        assert_eq!(cw_detail_target(&c), ("movie", "tt2"));
     }
 
     #[test]
@@ -17391,7 +17653,7 @@ mod stream_display_tests {
 
 #[cfg(test)]
 mod player_bar_tests {
-    use super::{player_bar_idle_hidden, player_cursor_activity};
+    use super::{player_bar_should_hide, player_cursor_activity, subtitle_panel_w, video_area};
 
     #[test]
     fn cursor_activity_requires_movement_on_the_player() {
@@ -17403,12 +17665,49 @@ mod player_bar_tests {
 
     #[test]
     fn bar_hides_after_idle_but_not_while_interacting() {
-        assert!(!player_bar_idle_hidden(4000, false, false, false, false));
-        assert!(player_bar_idle_hidden(4001, false, false, false, false));
-        assert!(!player_bar_idle_hidden(9000, true, false, false, false));
-        assert!(!player_bar_idle_hidden(9000, false, true, false, false));
-        assert!(!player_bar_idle_hidden(9000, false, false, true, false));
-        assert!(!player_bar_idle_hidden(9000, false, false, false, true));
+        // Args: idle_ms, cursor_over_bar, pointer_left_player, menu_open,
+        // loading, dragging.
+        assert!(!player_bar_should_hide(4000, false, false, false, false, false));
+        assert!(player_bar_should_hide(4001, false, false, false, false, false));
+        assert!(!player_bar_should_hide(9000, true, false, false, false, false));
+        assert!(!player_bar_should_hide(9000, false, false, true, false, false));
+        assert!(!player_bar_should_hide(9000, false, false, false, true, false));
+        assert!(!player_bar_should_hide(9000, false, false, false, false, true));
+    }
+
+    #[test]
+    fn bar_hides_at_once_when_pointer_leaves_the_player() {
+        // The pointer just left the player: no idle time needed.
+        assert!(player_bar_should_hide(0, false, true, false, false, false));
+        // Never while interacting: menu/"Still watching?", loading, or a
+        // drag (seek bar or a window resize drag).
+        assert!(!player_bar_should_hide(0, false, true, true, false, false));
+        assert!(!player_bar_should_hide(0, false, true, false, true, false));
+        assert!(!player_bar_should_hide(0, false, true, false, false, true));
+    }
+
+    #[test]
+    fn subtitle_panel_docks_left_and_never_exceeds_the_window() {
+        // 640 px rail scaled like the bar tier and capped at 52 % of the
+        // window width: at 1280 px (k = 1.0) the panel is 640 px and the
+        // video keeps 640 px on the right; at the 960 px minimum window
+        // (k = 0.92) the panel is 499 px.
+        assert!((subtitle_panel_w(1280.0, 1.0) - 640.0).abs() < 0.01);
+        assert!((subtitle_panel_w(960.0, 0.92) - 499.2).abs() < 0.01);
+        assert!((subtitle_panel_w(1920.0, 1.12) - 716.8).abs() < 0.01);
+        assert!((subtitle_panel_w(300.0, 1.0) - 156.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn video_area_fills_the_space_next_to_the_subtitle_panel() {
+        // Menu closed: the video fills the client area.
+        assert_eq!(video_area(1280, 800, 0, 148), (0, 0, 1280, 800));
+        assert_eq!(video_area(1280, 800, 640, 0), (0, 0, 1280, 800));
+        // Subtitle menu open: right of the 640 px panel and above the 148 px
+        // bottom bar.
+        assert_eq!(video_area(1280, 800, 640, 148), (640, 0, 640, 652));
+        // Tiny windows keep a 16 px video area.
+        assert_eq!(video_area(100, 80, 90, 70), (84, 0, 16, 16));
     }
 }
 

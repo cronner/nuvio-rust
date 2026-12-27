@@ -180,6 +180,9 @@ fn default_still_watching_threshold() -> u32 {
 fn default_true_val() -> bool {
     true
 }
+fn default_resize_mode() -> String {
+    "fit".to_string()
+}
 fn default_nav_style() -> String {
     "sidebar".to_string()
 }
@@ -599,6 +602,11 @@ struct DesktopSettings {
     /// `wasapi/{guid}`.
     #[serde(default)]
     audio_output: String,
+    /// How the picture fills the player window: "fit" (whole picture,
+    /// with black bars), "fill" or "zoom" (crop the edges) or "stretch"
+    /// (fill the window, distorted). See `player::apply_resize_mode`.
+    #[serde(default = "default_resize_mode")]
+    resize_mode: String,
     /// Kalender: include series the user is watching (Continue cards and
     /// in-progress playback).
     #[serde(default = "default_true_val")]
@@ -701,6 +709,7 @@ impl Default for DesktopSettings {
             remember_audio_delay: true,
             audio_delay_ms: 0,
             audio_output: String::new(),
+            resize_mode: default_resize_mode(),
             calendar_include_watching: true,
             calendar_include_library: false,
             tray_enabled: false,
@@ -6051,6 +6060,7 @@ fn player_play_native(
     };
     let pinned_audio = settings.audio_output.trim().to_string();
     let pinned_audio = (!pinned_audio.is_empty()).then_some(pinned_audio.as_str());
+    let resize_mode = crate::player::normalize_resize_mode(&settings.resize_mode);
     let res = state.player.play(
         app_handle(),
         host_hwnd,
@@ -6061,6 +6071,7 @@ fn player_play_native(
         &options,
         audio_url,
         pinned_audio,
+        resize_mode,
     );
     match res {
         Ok(_) => {
@@ -6108,6 +6119,12 @@ fn player_set_audio(state: State<'_, AppState>, aid: String) -> Result<(), Strin
 
 fn player_set_audio_device(state: State<'_, AppState>, device: String) -> Result<(), String> {
     state.player.set_audio_device(&device)
+}
+
+/// Applies a picture fit mode ("fit", "fill", "zoom", "stretch") to the
+/// running player at once.
+fn player_set_resize_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+    state.player.set_resize_mode(&mode)
 }
 
 /// Audio outputs the running player can use, as `(name, label)`.

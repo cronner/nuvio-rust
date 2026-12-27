@@ -1104,6 +1104,38 @@ pub struct ViewportRect {
     pub h: u32,
 }
 
+/// Canonical picture fit mode from a saved setting. Empty or unknown
+/// values fall back to "fit" (the whole picture, bars where needed).
+pub fn normalize_resize_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fill" => "fill",
+        "zoom" => "zoom",
+        "stretch" => "stretch",
+        _ => "fit",
+    }
+}
+
+/// mpv `(keepaspect, panscan)` for a picture fit mode:
+/// - "fit": whole picture visible, black bars where the aspect differs.
+/// - "fill": crop the edges until the window is filled (panscan 1.0).
+/// - "zoom": crop half as much (panscan 0.5).
+/// - "stretch": fill the window and accept distortion (keepaspect=no).
+fn resize_mode_props(mode: &str) -> (&'static str, &'static str) {
+    match mode {
+        "fill" => ("yes", "1.0"),
+        "zoom" => ("yes", "0.5"),
+        "stretch" => ("no", "0.0"),
+        _ => ("yes", "0.0"),
+    }
+}
+
+/// Applies a picture fit mode (see `resize_mode_props`) to a running mpv.
+fn apply_resize_mode(api: &MpvApi, handle: *mut c_void, mode: &str) -> Result<(), String> {
+    let (keepaspect, panscan) = resize_mode_props(normalize_resize_mode(mode));
+    mpv_set_prop(api, handle, "keepaspect", keepaspect)?;
+    mpv_set_prop(api, handle, "panscan", panscan)
+}
+
 impl EmbeddedPlayer {
     pub fn new() -> Self {
         Self {
@@ -1123,6 +1155,7 @@ impl EmbeddedPlayer {
         options: &crate::video_options::VideoOptions,
         audio_url: Option<&str>,
         audio_device: Option<&str>,
+        resize_mode: &str,
     ) -> Result<bool, String> {
         self.stop();
 
@@ -1171,6 +1204,13 @@ impl EmbeddedPlayer {
                     "player: audio-device={device} findes ikke - bruger standard"
                 ));
             }
+        }
+        // Picture fit mode from the Aspect menu. Applied before the file
+        // loads so the first frame already has the right geometry.
+        if let Err(error) = apply_resize_mode(&api, handle, resize_mode) {
+            crate::crash_log::note(&format!(
+                "player: billedformat={resize_mode} afvist: {error}"
+            ));
         }
         mpv_cmd(&api, handle, &["loadfile", url, "replace"])?;
         // Áudio de outra fonte (vídeo 4K de um provedor + áudio pt-BR de outro):
@@ -1642,6 +1682,14 @@ impl EmbeddedPlayer {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.as_ref().ok_or("No active player")?;
         mpv_set_prop(&sess.api, sess.handle, "audio-device", device)
+    }
+
+    /// Switches how the picture fills the player window (see
+    /// `apply_resize_mode`). Takes effect at once, also mid-playback.
+    pub fn set_resize_mode(&self, mode: &str) -> Result<(), String> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let sess = guard.as_ref().ok_or("No active player")?;
+        apply_resize_mode(&sess.api, sess.handle, mode)
     }
 
     pub fn set_subtitle_track(&self, sid: &str) -> Result<(), String> {
@@ -2752,6 +2800,21 @@ impl CachedPlayerState {
 #[cfg(test)]
 mod player_tests {
     use super::{UpscaleDecision, upscale_decision};
+    use super::{normalize_resize_mode, resize_mode_props};
+
+    #[test]
+    fn resize_modes_map_to_mpv_keepaspect_and_panscan() {
+        assert_eq!(resize_mode_props("fit"), ("yes", "0.0"));
+        assert_eq!(resize_mode_props("fill"), ("yes", "1.0"));
+        assert_eq!(resize_mode_props("zoom"), ("yes", "0.5"));
+        assert_eq!(resize_mode_props("stretch"), ("no", "0.0"));
+        assert_eq!(resize_mode_props("bogus"), ("yes", "0.0"));
+        assert_eq!(normalize_resize_mode(" Fill "), "fill");
+        assert_eq!(normalize_resize_mode("ZOOM"), "zoom");
+        assert_eq!(normalize_resize_mode("stretch"), "stretch");
+        assert_eq!(normalize_resize_mode(""), "fit");
+        assert_eq!(normalize_resize_mode("old-value"), "fit");
+    }
 
     #[test]
     fn upscale_only_applies_below_1080_lines() {
