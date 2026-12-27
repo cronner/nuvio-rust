@@ -1,15 +1,21 @@
-// Nuvio-rust website: latest GitHub release info and screenshot lightbox.
-// The page works without JavaScript; static fallback values stay in the HTML.
+// Nuvio-rust website: latest GitHub release info, screenshot lightbox and
+// the scroll hint for the mobile navigation. The page works without
+// JavaScript; static fallback values stay in the HTML.
 (() => {
   "use strict";
 
   const REPO = "cronner/nuvio-rust";
 
+  // Only the three release assets the download links point at. Other .exe
+  // files in a future release (another architecture, a tool) are ignored.
   function assetKind(name) {
     const lower = String(name || "").toLowerCase();
+    if (!lower.endsWith(".exe") && !lower.endsWith(".zip")) return null;
     if (lower.endsWith("-setup.exe")) return "setup";
-    if (lower.endsWith(".exe")) return "exe";
-    if (lower.endsWith(".zip")) return "zip";
+    if (lower.startsWith("nuvio-rust-") && lower.includes("-windows-x64")) {
+      if (lower.endsWith(".exe")) return "exe";
+      if (lower.endsWith(".zip")) return "zip";
+    }
     return null;
   }
 
@@ -45,12 +51,6 @@
       }
     }
 
-    if (rel.html_url) {
-      document.querySelectorAll("[data-release-url]").forEach((el) => {
-        el.href = rel.html_url;
-      });
-    }
-
     for (const asset of rel.assets || []) {
       const kind = assetKind(asset.name);
       if (!kind || !asset.browser_download_url) continue;
@@ -81,9 +81,15 @@
       link.addEventListener("click", (event) => {
         event.preventDefault();
         const thumb = link.querySelector("img");
+        const cap = link.querySelector(".shot-cap");
+        const title = cap ? cap.querySelector("strong") : null;
         img.src = link.getAttribute("href") || "";
         img.alt = thumb ? thumb.alt : "";
-        caption.textContent = link.getAttribute("data-caption") || "";
+        caption.textContent = cap
+          ? title
+            ? `${title.textContent}: ${cap.textContent.slice(title.textContent.length)}`
+            : cap.textContent
+          : "";
         dialog.showModal();
       });
     });
@@ -94,6 +100,22 @@
     });
   }
 
+  // Fades the right edge of the mobile nav while more links are off-screen.
+  function setupNavFade() {
+    const wrap = document.getElementById("nav-wrap");
+    const nav = wrap ? wrap.querySelector(".main-nav") : null;
+    if (!wrap || !nav) return;
+    const update = () => {
+      const more = nav.scrollWidth - nav.clientWidth - nav.scrollLeft > 4;
+      wrap.classList.toggle("can-scroll-right", more);
+    };
+    nav.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    window.addEventListener("load", update);
+    update();
+  }
+
   loadLatestRelease();
   setupLightbox();
+  setupNavFade();
 })();

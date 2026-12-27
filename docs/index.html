@@ -26,15 +26,17 @@
       <img src="assets/icon-64.png" width="32" height="32" alt="">
       <span>Nuvio-rust</span>
     </a>
-    <nav class="main-nav" aria-label="Sidens afsnit">
-      <a href="#kom-i-gang">Kom i gang</a>
-      <a href="#funktioner">Funktioner</a>
-      <a href="#skarmbilleder">Skærmbilleder</a>
-      <a href="#tastatur">Tastatur</a>
-      <a href="#indstillinger">Indstillinger</a>
-      <a href="#opdatering">Opdatering</a>
-      <a href="#fejlfinding">Fejlfinding</a>
-    </nav>
+    <div class="nav-wrap" id="nav-wrap">
+      <nav class="main-nav" aria-label="Sidens afsnit">
+        <a href="#kom-i-gang">Kom i gang</a>
+        <a href="#funktioner">Funktioner</a>
+        <a href="#skarmbilleder">Skærmbilleder</a>
+        <a href="#tastatur">Tastatur</a>
+        <a href="#indstillinger">Indstillinger</a>
+        <a href="#opdatering">Opdatering</a>
+        <a href="#fejlfinding">Fejlfinding</a>
+      </nav>
+    </div>
     <div class="header-actions">
       <a class="icon-link" href="https://github.com/cronner/nuvio-rust" aria-label="Nuvio-rust på GitHub" title="GitHub">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.15.09 1.76 1.19 1.76 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.7 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
@@ -63,7 +65,7 @@
         <p class="hero-alt">
           Eller hent den portable <a data-asset="exe" href="https://github.com/cronner/nuvio-rust/releases/download/v2026.12.3/Nuvio-rust-2026.12.3-windows-x64.exe">exe (<span data-asset-size="exe">101,8 MB</span>)</a>
           eller <a data-asset="zip" href="https://github.com/cronner/nuvio-rust/releases/download/v2026.12.3/Nuvio-rust-2026.12.3-windows-x64.zip">zip (<span data-asset-size="zip">69,0 MB</span>)</a>
-          · <a data-release-url href="https://github.com/cronner/nuvio-rust/releases">alle releases</a>
+          · <a href="https://github.com/cronner/nuvio-rust/releases">alle releases</a>
         </p>
         <p class="hero-meta">Seneste version <strong data-release-version>2026.12.3</strong> · udgivet <span data-release-date>27. december 2026</span></p>
       </div>
@@ -95,15 +97,15 @@
         <article class="step">
           <span class="step-num">2</span>
           <h3>Log ind, eller fortsæt som gæst</h3>
-          <p>Log ind med din Nuvio-konto, eller fortsæt som gæst. Serveradressen kan skiftes. Er du logget ind, synkroniseres set-markeringer, «Fortsæt med at se», bibliotek og addons med kontoen. Afspilningspositionen sendes til serveren under afspilning og ved lukning.</p>
+          <p>Log ind med din Nuvio-konto, eller fortsæt som gæst. Serveradressen kan skiftes under Indstillinger → System. Er du logget ind, synkroniseres set-markeringer, «Fortsæt med at se», bibliotek og addons med kontoen. Afspilningspositionen sendes til serveren under afspilning og ved lukning.</p>
         </article>
         <article class="step">
           <span class="step-num">3</span>
           <h3>Tilføj addons</h3>
-          <p>Indholdet kommer fra Stremio-style addons. Under <strong>Indstillinger → Addons</strong> tilføjer du dem med en manifest-URL (fx Cinemeta), slår dem til eller fra og skifter rækkefølge. Uden aktive addons er Hjem tom. Under <strong>Indstillinger → Tjenester</strong> kan du tilføje TMDB og MDBList og forbinde Floppy, Trakt og Simkl.</p>
+          <p>Indholdet kommer fra Stremio-style addons. Under <strong>Indstillinger → Tjenester → Administrer addons</strong> tilføjer du dem med en manifest-URL (fx Cinemeta), slår dem til eller fra og skifter rækkefølge. Uden aktive addons er Hjem tom. Under <strong>Indstillinger → Tjenester</strong> kan du tilføje TMDB og MDBList og forbinde Floppy, Trakt og Simkl.</p>
         </article>
       </div>
-      <div class="chip-row" aria-label="Krav">
+      <div class="chip-row">
         <span class="chip">Windows 10 eller 11 (x64)</span>
         <span class="chip">Ingen administratorrettigheder</span>
         <span class="chip">libmpv er indbygget</span>
@@ -125,13 +127,13 @@
         <article class="card">
           <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"/></svg></div>
           <h3>Nativt og let</h3>
-          <p>Skrevet i Rust med et nativt Slint-interface og libmpv. Ingen WebView og ingen browserproces. Sidepanelet er en smal ikonbjælke, der glider ud, når musen er over det. Windows' medietaster og mediekontroller (SMTC) virker.</p>
+          <p>Skrevet i Rust med et nativt Slint-interface og libmpv. Ingen WebView og ingen browserproces. Sidepanelet er en smal ikonbjælke med Hjem, Fortsæt, Kalender, Live TV, Søg, Bibliotek og Indstillinger; den glider ud, når musen er over det. Windows' medietaster og mediekontroller (SMTC) virker.</p>
         </article>
 
         <article class="card">
           <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3V10.5Z"/></svg></div>
           <h3>Hjem og Fortsæt</h3>
-          <p>Kataloger fra dine addons og «Fortsæt med at se» med tid tilbage, «Nyt afsnit», «Ny sæson» og «Sendes …». Klik på titlen på et Fortsæt-kort for at åbne serien eller filmen; klik på resten for at åbne kilderne. Fortsæt viser også «Næste» og «Set» (sete serier inden for 90 dage) og læser den officielle Nuvio desktop-apps lokale fremskridt på samme pc. Vælg sektioner og rækkefølge under Indstillinger → Hjem og kalender.</p>
+          <p>Kataloger fra dine addons og «Fortsæt med at se» med tid tilbage, «Nyt afsnit», «Ny sæson» og «Sendes …». Klik på titlen på et Fortsæt-kort for at åbne serien eller filmen; klik på resten for at åbne kilderne (eller detaljesiden for helt sete serier). Fortsæt viser også «Næste» og «Set» (sete serier inden for 90 dage) og læser den officielle Nuvio desktop-apps lokale fremskridt på samme pc. Vælg sektioner og rækkefølge under Indstillinger → Hjem og kalender.</p>
         </article>
 
         <article class="card">
@@ -155,7 +157,7 @@
         <article class="card">
           <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 9 5 3-5 3V9Z"/></svg></div>
           <h3>Afspilleren</h3>
-          <p>Play/pause, spring ±10 s, lydstyrke, lydspor, hastighed, undertekstforsinkelse, lydforsinkelse, kilder, kapitler og fuldskærm. Billedformat vælges mellem Tilpas, Fyld, Zoom og Stræk og huskes. Hold venstre museknap for 2x, skift lydudgang (følg Windows eller en fast enhed), og vælg buffer (36–768 MB), GPU-adapter, hardwaredekoding, videoudgang, nedmix til stereo og HDR. Kilder viser streamlisten med filter pr. addon og skifter kilde uden at miste positionen.</p>
+          <p>Play/pause, spring ±10 s, lydstyrke, lydspor, hastighed, undertekstforsinkelse, lydforsinkelse, kilder, kapitler og fuldskærm. Billedformat vælges mellem Tilpas, Fyld, Zoom og Stræk og huskes. Hold venstre museknap for 2x, skift lydudgang (følg Windows eller en fast enhed), og vælg buffer (36–768 MB), GPU-adapter, hardwaredekoding, videoudgang, nedmix til stereo og HDR. Kilder viser streamlisten med filter pr. addon og skifter kilde uden at miste positionen. Hvert stream-kort viser navn, kvalitet, størrelse og sprog samt mærker som Blu-ray, HEVC og Atmos.</p>
         </article>
 
         <article class="card">
@@ -173,7 +175,7 @@
         <article class="card">
           <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
           <h3>Live TV</h3>
-          <p>M3U-lister (URL eller lokal fil), Xtream Codes og Stalker/MAG-portaler med XMLTV-guide. Kanallisten har nummer, logo, aktuel og næste program med fremdrift, og guiden er et samlet programgrid med tidslinje og «Nu»-linje, som i TiviMate. Favoritter og seneste kanaler huskes pr. profil. Live-kanaler afspilles med LIVE-mærke og forrige/næste kanal (Page Up/Page Down). Kilden gemmes kun lokalt.</p>
+          <p>M3U-lister (URL eller lokal fil), Xtream Codes og Stalker/MAG-portaler med XMLTV-guide. Kanallisten har nummer, logo, aktuel og næste program med fremdrift, og guiden er et samlet programgrid med tidslinje og «Nu»-linje, som i TiviMate. Favoritter og seneste kanaler huskes pr. profil. Live-kanaler afspilles med LIVE-mærke og forrige/næste kanal (Page Up/Page Down). Kilden gemmes kun lokalt. Du sætter kilden op på Live TV-siden i sidepanelet.</p>
         </article>
 
         <article class="card">
@@ -206,39 +208,39 @@
         <p>Et kig på siderne i Nuvio-rust. Klik på et billede for at forstørre.</p>
       </div>
       <div class="gallery">
-        <a class="shot" href="screenshots/home.png" data-caption="Hjem: kataloger fra dine addons og Fortsæt med at se.">
+        <a class="shot" href="screenshots/home.png">
           <img src="screenshots/home.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Hjem-siden med filmkataloger">
           <span class="shot-cap"><strong>Hjem</strong>Kataloger fra dine addons og Fortsæt med at se.</span>
         </a>
-        <a class="shot" href="screenshots/continue.png" data-caption="Fortsæt: alt du er i gang med, med tid tilbage og status.">
+        <a class="shot" href="screenshots/continue.png">
           <img src="screenshots/continue.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Fortsæt-siden med kort for igangværende titler">
           <span class="shot-cap"><strong>Fortsæt</strong>Alt du er i gang med, med tid tilbage og status.</span>
         </a>
-        <a class="shot" href="screenshots/detail.png" data-caption="Detalje: sæsoner, afsnit, beskrivelse og fortsæt-linje.">
+        <a class="shot" href="screenshots/detail.png">
           <img src="screenshots/detail.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Detaljesiden for en serie med sæsoner og afsnit">
           <span class="shot-cap"><strong>Detalje</strong>Sæsoner, afsnit, beskrivelse og fortsæt-linje.</span>
         </a>
-        <a class="shot" href="screenshots/calendar.png" data-caption="Kalender: kommende afsnit for serier, du følger.">
+        <a class="shot" href="screenshots/calendar.png">
           <img src="screenshots/calendar.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Kalender-siden med kommende afsnit">
           <span class="shot-cap"><strong>Kalender</strong>Kommende afsnit for serier, du følger.</span>
         </a>
-        <a class="shot" href="screenshots/search.png" data-caption="Søg: find film og serier med gemt søgehistorie.">
+        <a class="shot" href="screenshots/search.png">
           <img src="screenshots/search.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Søge-siden med søgefelt og resultater">
           <span class="shot-cap"><strong>Søg</strong>Find film og serier med gemt søgehistorie.</span>
         </a>
-        <a class="shot" href="screenshots/library.png" data-caption="Bibliotek: dit bibliotek med sortering og rating.">
+        <a class="shot" href="screenshots/library.png">
           <img src="screenshots/library.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Bibliotek-siden med gemte titler og sortering">
           <span class="shot-cap"><strong>Bibliotek</strong>Dit bibliotek med sortering og rating.</span>
         </a>
-        <a class="shot" href="screenshots/settings.png" data-caption="Indstillinger: syv undermenuer til alt fra udseende til tjenester.">
+        <a class="shot" href="screenshots/settings.png">
           <img src="screenshots/settings.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Indstillinger-siden med undermenuer">
-          <span class="shot-cap"><strong>Indstillinger</strong>Syv undermenuer til alt fra udseende til tjenester.</span>
+          <span class="shot-cap"><strong>Indstillinger</strong>Sprog, beskrivelser, kalender og sektioner på Hjem.</span>
         </a>
-        <a class="shot" href="screenshots/addons.png" data-caption="Addons: tilføj og administrer addons via manifest-URL.">
+        <a class="shot" href="screenshots/addons.png">
           <img src="screenshots/addons.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Addons-siden med installerede addons">
           <span class="shot-cap"><strong>Addons</strong>Tilføj og administrer addons via manifest-URL.</span>
         </a>
-        <a class="shot" href="screenshots/login.png" data-caption="Login: log ind med Nuvio-konto, eller fortsæt som gæst.">
+        <a class="shot" href="screenshots/login.png">
           <img src="screenshots/login.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Login-siden med Nuvio-konto og gæst">
           <span class="shot-cap"><strong>Login</strong>Log ind med Nuvio-konto, eller fortsæt som gæst.</span>
         </a>
@@ -258,7 +260,7 @@
           <h3>I afspilleren</h3>
           <table>
             <tbody>
-              <tr><td><kbd>Klik</kbd> eller <kbd>Space</kbd></td><td>Play/pause</td></tr>
+              <tr><td>Klik eller <kbd>Space</kbd></td><td>Play/pause</td></tr>
               <tr><td>Hold venstre museknap</td><td>Afspil i 2x, mens du holder (kan slås fra i Indstillinger → Afspilning)</td></tr>
               <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Spring −10 s / +10 s</td></tr>
               <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>Lydstyrke +5 % / −5 %</td></tr>
@@ -326,15 +328,11 @@
         </article>
         <article class="setting">
           <h3>Tjenester</h3>
-          <p>TMDB API-nøgle (v3) og MDBList API-nøgle gemmes kun lokalt og slår berigelsen til med det samme. Her forbinder du også Floppy, Trakt og Simkl.</p>
+          <p>TMDB API-nøgle (v3) og MDBList API-nøgle gemmes kun lokalt og slår berigelsen til med det samme. Her forbinder du også Floppy, Trakt og Simkl, og knappen «Administrer addons» åbner Addons-siden.</p>
         </article>
         <article class="setting">
           <h3>System</h3>
-          <p>Sprog (dansk/engelsk), beskrivelser, systembakke og Om-kortet med version, opdateringsstatus og «Tjek for opdatering».</p>
-        </article>
-        <article class="setting">
-          <h3>Addons og Konto</h3>
-          <p>Egne sider i sidepanelet: tilføj, fjern, slå til/fra, skift rækkefølge og opdater addons via manifest-URL. På Konto ser du serveradressen, logger ind eller ud og skifter server.</p>
+          <p>Sprog (dansk/engelsk), beskrivelser, systembakke, Konto og Server (skift serveradresse, log ind eller ud) samt Om-kortet med version, opdateringsstatus og «Tjek for opdatering».</p>
         </article>
       </div>
     </div>
@@ -360,7 +358,7 @@
         <div>
           <div class="mock-update" aria-hidden="true">
             <div class="mock-copy">
-              <strong>Ny version 2026.12.3 er klar</strong>
+              <strong>Ny version <span data-release-version>2026.12.3</span> er klar</strong>
             </div>
             <div class="mock-actions">
               <span class="mock-btn primary">Opdater</span>
@@ -378,7 +376,7 @@
       <div class="section-head">
         <p class="kicker">Data og fejlfinding</p>
         <h2>Hvor tingene ligger, og hvad du gør ved fejl</h2>
-        <p>Appen gemmer alt lokalt på din pc og bruger kun internettet til addons, konto, tjenester og opdateringer.</p>
+        <p>Appen gemmer alt lokalt på din pc og henter kun data fra nettet, når den skal bruge dem: addons, din konto, tjenester, metadata, undertekster, Live TV-kilder og opdateringer.</p>
       </div>
       <div class="data-grid">
         <div class="paths card-plain">
@@ -402,7 +400,7 @@
           </details>
           <details class="faq">
             <summary>Hjem er tomt</summary>
-            <div class="faq-body">Tjek at der er mindst ét aktivt addon under Indstillinger → Addons. Kataloger og streams kommer fra addons.</div>
+            <div class="faq-body">Tjek at der er mindst ét aktivt addon: åbn Indstillinger → Tjenester → Administrer addons. Kataloger og streams kommer fra addons.</div>
           </details>
           <details class="faq">
             <summary>Jeg får ikke en opdatering</summary>
@@ -480,7 +478,7 @@
     <span class="lb-caption"></span>
     <button type="button" class="lb-close" aria-label="Luk">Luk ×</button>
   </div>
-  <img src="" alt="">
+  <img alt="">
 </dialog>
 
 <script src="site.js" defer></script>
