@@ -273,6 +273,9 @@ Hovedvinduet:
 | Ctrl+1…6 | Skift side: Hjem, Søg, Bibliotek, Fortsæt, Kalender, Indstillinger |
 | Alt+← | Tilbage |
 
+AltGr-tegn som @ på et dansk tastatur går til det aktive tekstfelt. Genvejene
+Ctrl+F og Ctrl+1…6 kræver Ctrl uden Alt.
+
 ## Opdateringer
 
 Appen tjekker GitHub-repoet `cronner/nuvio-rust` for en ny release ved opstart.
