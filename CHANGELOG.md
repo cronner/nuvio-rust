@@ -5,6 +5,8 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.4] - 2026-12-27
+
 ### Tilføjet
 
 - **Hjemmeside**: [cronner.github.io/nuvio-rust](https://cronner.github.io/nuvio-rust)
@@ -12,6 +14,39 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
   skærmbilleder, tastaturgenveje, indstillinger, opdatering og fejlfinding på
   ét sted. Siden ligger i `docs/` og udgives med GitHub Pages; versionsnummer
   og downloadlinks hentes fra seneste GitHub Release.
+
+- **Streams**: klik på titlen øverst på streams-siden (fx serienavnet) for at
+  åbne titlens detaljeside, så du kan vælge et andet afsnit eller se
+  oplysninger om serien eller filmen. Er listen åbnet fra detaljesiden, går
+  klikket tilbage til den. Titlen fremhæves med temaets accentfarve, når
+  musen er over den.
+
+- **Detaljeside**: sæsonen "Ekstra" (specials) vises ikke længere under
+  Afsnit som standard. Under Indstillinger → Afsnit og spring kan du slå
+  "Vis »Ekstra«-sæson" til, så specials vises i sæsonlisten og er med i
+  rækkefølgen for Afspil og næste afsnit.
+
+### Ændret
+
+- **Log ud**: kontokortet nederst til venstre i sidebaren logger ikke længere
+  ud med det samme. Et klik åbner nu Indstillinger → System med Konto-kortet.
+  Her kræver "Log ud" en bekræftelse: første klik viser spørgsmålet "Er du
+  sikker på, at du vil logge ud?" med knapperne "Log ud" og "Annuller".
+  Mens appen logger ud, bliver boksen stående med "Logger ud…" og låste
+  knapper, til login-siden vises.
+
+### Rettet
+
+- **AltGr-tegn (@)**: på et dansk tastatur skrives @ med AltGr+2. Appen tog
+  AltGr+2 som genvejen Ctrl+2 (Søg), så tegnet forsvandt i stedet for at
+  blive skrevet i fx e-mail-feltet eller søgefeltet. Ctrl+1…6 og Ctrl+F
+  virker stadig, men når AltGr (Ctrl+Alt) holdes nede, går tasten til det
+  aktive tekstfelt.
+
+- **Kildeskift**: skifter du kilde, mens den nye kilde stadig indlæser, blev
+  afsnittet startet fra 0:00 i stedet for fra den position, du var nået til.
+  Afspilleren husker nu startpositionen, mens kilden indlæser, og fortsætter
+  fra samme sted, også hvis du skifter kilde igen under indlæsningen.
 
 ## [2026.12.3] - 2026-12-27
 

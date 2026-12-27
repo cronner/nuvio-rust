@@ -54,7 +54,9 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   slået til) samt "Mere som dette" og filmserien fra TMDB. En linje viser
   hvor playback fortsætter (fx "Fortsæt S1E4 · 12 min tilbage"), og hvert
   afsnit har en afkrydsningsknap, så enkelte afsnit kan markeres sete.
-  Fortsæt-knappen genoptager samme afsnit som linjen.
+  Fortsæt-knappen genoptager samme afsnit som linjen. Sæsonen "Ekstra"
+  (specials) vises kun, når du slår "Vis Ekstra-sæson" til under
+  Indstillinger → Afsnit og spring; den er slået fra som standard.
 - **Tjenester**: under Indstillinger → Tjenester indtaster du din egen TMDB
   API-nøgle (v3) og/eller MDBList API-nøgle. Nøglerne gemmes kun lokalt, og
   berigelsen slås til automatisk, når en nøgle gemmes. Også uden TMDB vises
@@ -63,10 +65,14 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - Set-markerede film og serier har et hak i øverste højre hjørne af
   plakaten.
 - **Streams**: streams fra addons, klar til afspilning i den indbyggede
-  libmpv-afspiller. Hvert kort viser kun den relevante info: navn, kvalitet,
-  størrelse og sprog samt korte tekniske mærker som "Blu-ray", "HEVC" og
-  "Atmos", når addon'et giver dem. Gentagne titel-, afsnits- og
-  filnavnlinjer og emojis i info-linjerne skjules.
+  libmpv-afspiller. Titlen øverst på siden kan klikkes og åbner titlens
+  detaljeside (serien eller filmen), så du kan vælge et andet afsnit eller se
+  oplysninger; er listen åbnet fra detaljesiden, går klikket tilbage til den.
+  Titlen fremhæves med temaets accentfarve, når musen er over den. Hvert kort
+  viser kun den relevante info: navn, kvalitet, størrelse og sprog samt korte
+  tekniske mærker som "Blu-ray", "HEVC" og "Atmos", når addon'et giver dem.
+  Gentagne titel-, afsnits- og filnavnlinjer og emojis i info-linjerne
+  skjules.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
   hastighed, billedformat (Tilpas, Fyld, Zoom, Stræk),
   undertekstforsinkelse, lydforsinkelse, Auto Sync (hent
@@ -146,14 +152,17 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Afsnit og spring**: under Indstillinger → Afsnit og spring slår du
   næste afsnit-kort og -knap til, auto-afspilning af næste afsnit med
   tærskel, "Ser du stadig?" med antal afsnit samt auto-skip af
-  intro, recap og outro til.
+  intro, recap og outro til. Her kan du også slå "Vis Ekstra-sæson" til,
+  så specials vises som sæsonen "Ekstra" på detaljesiden (fra som
+  standard).
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
 - **Konto**: log ind med Nuvio-konto eller fortsæt som gæst. Når du er logget ind,
   viser Konto-kortet under Indstillinger et grønt "Forbundet"-mærke og
   serveradressen; som gæst viser det "Ikke forbundet". Server-URL kan
-  skiftes. Set-markering, "Fortsæt med at se", bibliotek og addons
+  skiftes. Kontokortet nederst i sidebaren åbner Indstillinger → System, og
+  "Log ud" under Konto kræver en bekræftelse. Set-markering, "Fortsæt med at se", bibliotek og addons
   synkroniseres med kontoen (set-historik i sider à 900 med delta, bibliotek
   i sider à 500). Ændringer, der ikke kan sendes, prøves igen ved næste
   synkronisering. Afspillerens fremdrift sendes til Nuvio-serveren under

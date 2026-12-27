@@ -1677,12 +1677,16 @@ unsafe extern "system" fn wndproc_inner(
             let vk = wparam as u32;
             let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
             let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
-            if ctrl && vk == VK_F {
+            // Windows reports AltGr as Ctrl+Alt. AltGr combinations type
+            // characters (for example @ = AltGr+2 on a Danish keyboard), so
+            // the Ctrl shortcuts need Ctrl without Alt; AltGr keys fall
+            // through to the focused text field.
+            if ctrl && !alt && vk == VK_F {
                 touch();
                 send_nav(NavAction::Shortcut(2));
                 return 0;
             }
-            if ctrl && (VK_1..=VK_6).contains(&vk) {
+            if ctrl && !alt && (VK_1..=VK_6).contains(&vk) {
                 touch();
                 send_nav(NavAction::Shortcut((vk - VK_1 + 1) as u8));
                 return 0;

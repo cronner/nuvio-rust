@@ -640,6 +640,9 @@ struct DesktopSettings {
     /// "mobile" (igual Android / NuvioMobile) ou "classic" (clássico desktop).
     #[serde(default = "default_library_style")]
     library_style: String,
+    /// Show season 0 ("Ekstra"/"Specials") under Afsnit on the detail page.
+    #[serde(default)]
+    show_specials: bool,
 }
 
 impl Default for DesktopSettings {
@@ -722,6 +725,7 @@ impl Default for DesktopSettings {
             detail_hidden_sections: Vec::new(),
             episode_card_style: default_episode_card_style(),
             library_style: default_library_style(),
+            show_specials: false,
         }
     }
 }
@@ -7561,6 +7565,24 @@ mod tray_settings_tests {
         let again: DesktopSettings = serde_json::from_str(&raw).expect("roundtrip settings");
         assert!(again.tray_enabled);
         assert!(again.close_to_tray);
+    }
+}
+
+#[cfg(test)]
+mod specials_settings_tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn show_specials_defaults_off_and_survives_serde_roundtrip() {
+        assert!(!DesktopSettings::default().show_specials);
+        let empty: DesktopSettings = serde_json::from_str("{}").expect("empty settings parse");
+        assert!(!empty.show_specials);
+        let parsed: DesktopSettings = serde_json::from_str(r#"{"show_specials":true}"#)
+            .expect("specials setting parse");
+        assert!(parsed.show_specials);
+        let raw = serde_json::to_string(&parsed).expect("serialize settings");
+        let again: DesktopSettings = serde_json::from_str(&raw).expect("roundtrip settings");
+        assert!(again.show_specials);
     }
 }
 

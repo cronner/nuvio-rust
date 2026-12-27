@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.3; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.4; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -127,7 +127,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2026.12.3; `docs/site.js` replaces them
+links, sizes, version and date for 2026.12.4; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -432,7 +432,10 @@ in step with user-facing changes.
    listed in `README.md`. With no video playing, the main-window hook
    (`KIND_SHELL`) handles Ctrl+F (Search with focus), Ctrl+1..6 (pages;
    2 = Search) and Alt+Left (Back, arrives as `WM_SYSKEYDOWN`); other keys
-   fall through to Slint. `Ctl::focus_search` sets `search_focus_pending`
+   fall through to Slint. Windows reports AltGr as Ctrl+Alt, so the Ctrl+F
+   and Ctrl+1..6 checks require Ctrl without Alt: AltGr characters such as
+   @ (AltGr+2 on a Danish keyboard) reach the focused text field instead of
+   acting as shortcuts. `Ctl::focus_search` sets `search_focus_pending`
    and `tick` bumps `search-focus-tick`, which `SearchView` watches with
    `changed focus-tick => { search-edit.focus(); }` once the page is shown.
    On the video host, with hold-to-speed on (`win::set_hold_to_speed`),
@@ -649,16 +652,28 @@ in step with user-facing changes.
   volume slider with mute in `PlayerBar`).
   Buttons take `icon` + `has-icon`; text needs room next to the icon.
 - Account actions: the account card at the bottom of the sidebar is a button
-  (`account-ta` TouchArea in `AppWindow`, 46 px tall, same radius as
+  (`account-ta` TouchArea in `AppSidebar`, 46 px tall, same radius as
   `NavButton`). Its inner `HorizontalLayout` needs
   `cross-axis-alignment: center;` (`alignment` only controls the horizontal
-  axis), or the fixed-height logo circle and action icon stick to the top
-  edge. Clicking the card calls `sign-out`: a guest goes to the login page
-  (sign in, sign up or continue as guest); a signed-in user logs out. The
-  trailing icon is `Ico.login` (guest) or `Ico.logout` (signed in).
-  Indstillinger → Konto has its own buttons: white "Log ind"
-  (`L.btn-sign-in`) for guests and red "Log ud" (`L.sign-out`) for
-  signed-in users. The Konto card shows the server connection like
+  axis), or the fixed-height logo circle and trailing icon stick to the top
+  edge. Clicking the card never signs out: it calls `open-account`, which
+  sets `settings-section = "system"` and navigates to page 6, so the account
+  card under Indstillinger → System opens. The trailing icon is
+  `Ico.chevron-right`. Indstillinger → System → Konto has the account
+  buttons: white "Log ind" (`L.btn-sign-in`) for guests (calls `sign-out`,
+  which clears the guest state and shows the login page) and red "Log ud"
+  (`L.sign-out`) for signed-in users. "Log ud" needs a confirmation: the
+  first click sets `SettingsView.sign-out-confirm` and swaps the button for a
+  red-tinted box with `L.sign-out-confirm` ("Er du sikker på, at du vil logge
+  ud?" / "Are you sure you want to sign out?") and two buttons, "Log ud"
+  (calls `sign-out`) and `L.cancel` ("Annuller" / "Cancel", clears the flag).
+  `AppWindow.sign-out-busy` (bound two-way into `SettingsView`) is set in
+  `Ctl::do_sign_out` and cleared in `Msg::SignOut` and `reset_session_data`;
+  while it is true the confirmation box stays up with `L.signing-out`
+  ("Logger ud…" / "Signing out…") and the buttons are disabled, so sign-out
+  cannot fire twice. `changed section` and "Annuller" clear the flag, so a
+  pending confirmation never shows on another settings sub-page. The Konto
+  card shows the server connection like
   Floppy: `account-connected` (from `Ctl.account_connected`, set in
   `on_auth` from `st.signed_in` and cleared in `reset_session_data`)
   switches the gray "Ikke forbundet" badge and "Log ind" for a green
@@ -826,7 +841,16 @@ in step with user-facing changes.
   a row (`BarAct::SourcesPicked`) calls `switch_source`: it saves progress,
   closes the menu and calls `start_play_at(target, choice, Some(position))`
   so `resolved_play_start` keeps the exact playback position; volume, speed
-  and pause state are restored after the restart. `start_play_at` (wrapped
+  and pause state are restored after the restart. In `player.rs`,
+  `start_position` is the single rule for the `start` seek; `CachedPlayerState`
+  starts its `position_secs` from it and ignores an unavailable `time-pos`
+  report, so payloads sent while the new file loads report the start
+  position to every consumer (bar, SMTC, overlay). `apply_player_state` also
+  routes mpv's position through `next_play_position`, which never moves
+  backward while `loading` is on (a missing or pre-seek `time-pos` cannot
+  pull it down to 0:00). The bar therefore keeps showing the start position
+  during the load, and a source switch made while the new source still loads
+  continues from the same position. `start_play_at` (wrapped
   by `start_play`) resets the Sources state on episode/source starts;
   `close_player_inner` clears `play_target`/`active_source` and cancels the
   search. Tests live in `player_sources_tests` in `ui_native.rs`.
@@ -947,8 +971,21 @@ in step with user-facing changes.
   in size or language stay distinct. Stream cards hide an empty `detail`
   (max 2 lines) or `meta` line. The name column is 240 px preferred (shrinks
   to 160 px) and wraps to two lines; the per-row `quality` pill is hidden
-  for "other" and below 700 px view width. Tests live in
-  `stream_display_tests`.
+  for "other" and below 700 px view width. The title in the header is a click
+  target (`title-picked` -> `streams-title-picked` ->
+  `Ctl::streams_open_detail`) that opens the title's detail page through
+  `streams_detail_target` (media type from `card_content_type`, meta id from
+  `PlayTarget.detail_id`, else `content_id`; Continue cards carry their
+  resolved `detail_id` via `cw_detail_id`). When the previous history entry
+  is the detail page of the same title, the click calls `nav_back()` instead
+  of opening a second copy. Leaving the streams page cancels a running
+  search; `nav_show(PAGE_STREAMS)` starts it again with
+  `restart_streams_search` while `streams_loading` is still set, so the list
+  never returns to a dead spinner (it clears the loaded rows and the quality
+  filter so results are not added twice). The header title is capped at
+  `title-cap` (`max(220px, root.width - 420px)`) and elided beyond that.
+  Tests live in `stream_display_tests` and
+  `player_sources_tests::streams_title_opens_the_series_or_movie_page`.
 - Colors: background `#0D0D0D`, surfaces `#111112` (sidebar) / `#161619` /
   `#1B1B1F`, borders `rgba(255, 255, 255, 0.06–0.10)`, primary text `#F5F7F8`,
   muted `#969CA3`, accent yellow `#F0C75E`, positive green `#6FE3A1`. Keep the
@@ -1242,6 +1279,20 @@ in step with user-facing changes.
   array), `cast` (plain names shown as initial tiles without a role) and
   `trailers` without names (numbered "Trailer 2", "Trailer 3").
   `open_detail` clears the extras with `clear_detail_extras`.
+  `apply_detail` passes the parsed seasons through `detail_visible_seasons`:
+  season 0 ("Ekstra"/"Specials") is shown only when `DesktopSettings.show_specials`
+  is on (default off). The switch "Vis »Ekstra«-sæson"/"Show the “Specials”
+  season" sits in Settings → Afsnit og spring (card "Afsnit på detaljesiden"/
+  "Episodes on the detail page"): `SettingsView.show-specials-toggle` ->
+  `AppWindow.show-specials-toggle` -> `toggle_show_specials`, which saves the
+  setting and calls `rebuild_detail_seasons` (re-parses `detail_meta.videos`,
+  keeps the selected season by number via `detail_season_index`, then
+  `show_detail_seasons` refreshes chips, episode list and the play/resume
+  line; `apply_detail` and `pick_lang` use the same helper).
+  `DetailData.seasons` holds only the visible seasons, so `detail_play`,
+  `detail_resume_target`/`series_resume`, `init_next_episode` and
+  `on_next_ep_meta` skip specials while the switch is off. Tests:
+  `detail_seasons_tests` (ui_native.rs) and `specials_settings_tests` (lib.rs).
   `refresh_detail_flags` also sets `detail-progress-text` from
   `detail_resume_target` ("Fortsæt S1E4 · 12 min tilbage" using
   `cw_time_left_label`). `series_resume`/`detail_resume_target` skip
@@ -1317,7 +1368,7 @@ in step with user-facing changes.
   text, hover uses `Theme.surface-alt`): Udseende (theme, UI language,
   description language), Afspilning (Sprog og spor, Afspiller, Video, GPU,
   Buffer), Undertekster (Undertekstvalg, Undertekststil), Afsnit og spring
-  (Næste afsnit, Spring over), Hjem og kalender, Tjenester (TMDB og MDBList,
+  (Afsnit på detaljesiden, Næste afsnit, Spring over), Hjem og kalender, Tjenester (TMDB og MDBList,
   Floppy, Trakt, Simkl, Addons) and System (Systembakke, Server, Konto, Om). The picked key
   (`look`, `playback`, `subtitles`, `episodes`, `home`, `services`, `system`)
   is `SettingsView.section`, bound two-way to `AppWindow.settings-section`
@@ -1356,8 +1407,9 @@ in step with user-facing changes.
   made the hover flicker). The logo row has a fixed 40 px height, shows only
   the logo when collapsed and reveals the 22 px wordmark with `overflow:
   clip` (no elide) as the sidebar opens; the account card keeps the logo
-  circle in place and shows the label and action icon when open. In `AppWindow` the
-  page content is drawn first (`x: Theme.sidebar-rail`, width
+  circle in place and shows the label and the chevron icon when open
+  (clicking it opens Settings → System, see Account actions above). In
+  `AppWindow` the page content is drawn first (`x: Theme.sidebar-rail`, width
   `parent.width - self.x`) and `AppSidebar` on top, so the hover expansion
   overlays the page instead of moving it. `home_cols_for_window` uses the
   68 px rail.

@@ -1349,6 +1349,7 @@ impl EmbeddedPlayer {
             let mut last_media_playing: Option<bool> = None;
             let mut last_media_update: Option<std::time::Instant> = None;
             let mut cached = CachedPlayerState::default();
+            cached.position_secs = start_position(start_secs);
             let mut last_emit = std::time::Instant::now()
                 .checked_sub(CONTINUOUS_EMIT_INTERVAL)
                 .unwrap_or_else(std::time::Instant::now);
@@ -1950,6 +1951,16 @@ fn ensure_c_lc_numeric() {
     }
 }
 
+/// Start position given to mpv's `start` option. `CachedPlayerState` starts
+/// from the same value, so payloads sent while a new file loads report where
+/// playback begins instead of 0:00.
+fn start_position(start_secs: Option<f64>) -> f64 {
+    match start_secs {
+        Some(secs) if secs > 2.0 => secs,
+        _ => 0.0,
+    }
+}
+
 fn create_and_init_mpv(
     api: &MpvApi,
     wid: &str,
@@ -2043,10 +2054,9 @@ fn create_and_init_mpv(
         let _ = mpv_set_opt(api, handle, "sub-ass-override", "yes");
         let _ = mpv_set_opt(api, handle, "audio-channels", "auto");
 
-        if let Some(secs) = start_secs
-            && secs > 2.0
-        {
-            let _ = mpv_set_opt(api, handle, "start", &format!("{secs:.1}"));
+        let start_pos = start_position(start_secs);
+        if start_pos > 0.0 {
+            let _ = mpv_set_opt(api, handle, "start", &format!("{start_pos:.1}"));
         }
 
         if let Some(hdrs) = headers {
@@ -2498,13 +2508,17 @@ struct PropertyChangeFlags {
     continuous: bool,
 }
 
-fn prop_event_double(prop: &MpvEventProperty) -> f64 {
+fn prop_event_double_opt(prop: &MpvEventProperty) -> Option<f64> {
     if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() {
         let val = unsafe { *(prop.data as *const c_double) };
-        if val.is_finite() { val } else { 0.0 }
+        val.is_finite().then_some(val)
     } else {
-        0.0
+        None
     }
+}
+
+fn prop_event_double(prop: &MpvEventProperty) -> f64 {
+    prop_event_double_opt(prop).unwrap_or(0.0)
 }
 
 fn prop_event_flag(prop: &MpvEventProperty) -> bool {
@@ -2605,7 +2619,11 @@ impl CachedPlayerState {
                 flags.discrete = true;
             }
             PROP_TIME_POS => {
-                self.position_secs = prop_event_double(prop);
+                // An unavailable time-pos (no file open yet) must not reset
+                // the position playback starts from to 0.0.
+                if let Some(secs) = prop_event_double_opt(prop) {
+                    self.position_secs = secs;
+                }
                 flags.continuous = true;
             }
             PROP_DEMUXER_CACHE_TIME => {
@@ -2826,10 +2844,12 @@ mod player_tests {
         assert_eq!(upscale_decision(2160), UpscaleDecision::Skip);
     }
     use super::{
-        CachedPlayerState, MpvNode, MpvNodeList, format_external_mpv_header_fields,
-        format_http_header_fields,
+        CachedPlayerState, MPV_FORMAT_DOUBLE, MPV_FORMAT_NONE, MpvEventProperty, MpvNode,
+        MpvNodeList, PROP_TIME_POS, format_external_mpv_header_fields,
+        format_http_header_fields, start_position,
     };
     use std::collections::HashMap;
+    use std::ffi::c_void;
 
     #[test]
     fn filters_range_and_preserves_commas_and_backslashes_for_node_array() {
@@ -2944,6 +2964,38 @@ mod player_tests {
         let buffering_payload = state.build_payload(true, false);
         assert!(buffering_payload.loading);
         assert!(buffering_payload.buffering);
+    }
+
+    #[test]
+    fn loading_player_state_keeps_the_start_position_until_mpv_reports_one() {
+        // The state starts from the `start` seek mpv gets, so a payload sent
+        // before the new file has its first frame reports the start position
+        // to every consumer (bar, SMTC, overlay).
+        assert_eq!(start_position(Some(2248.9)), 2248.9);
+        assert_eq!(start_position(Some(2.0)), 0.0);
+        assert_eq!(start_position(None), 0.0);
+        let mut state = CachedPlayerState::default();
+        state.position_secs = start_position(Some(2248.9));
+        let payload = state.build_payload(false, false);
+        assert!(payload.loading);
+        assert_eq!(payload.position_secs, 2248.9);
+        // mpv reports time-pos as unavailable until the file is open: keep
+        // the start position. A real time-pos value always wins.
+        let unavailable = MpvEventProperty {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_NONE,
+            data: std::ptr::null_mut(),
+        };
+        state.apply_property_event(PROP_TIME_POS, &unavailable);
+        assert_eq!(state.position_secs, 2248.9);
+        let value = 2250.25_f64;
+        let reported = MpvEventProperty {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_DOUBLE,
+            data: &value as *const f64 as *mut c_void,
+        };
+        state.apply_property_event(PROP_TIME_POS, &reported);
+        assert_eq!(state.position_secs, 2250.25);
     }
 
     #[cfg(target_os = "windows")]

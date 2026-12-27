@@ -609,6 +609,9 @@ struct AddonSubDto {
 #[derive(Clone)]
 struct PlayTarget {
     content_id: String,
+    /// Meta id for the detail page (resolved IMDb id for `tmdb:` content ids),
+    /// used when the title on the streams page opens the title's page.
+    detail_id: String,
     media_type: String,
     video_id: String,
     play_id: String,
@@ -1784,8 +1787,6 @@ fn load_icons(ico: Ico) {
     ico.set_chevron_left(svg(include_bytes!("../ui-native/icons/chevron-left.svg")));
     ico.set_chevron_right(svg(include_bytes!("../ui-native/icons/chevron-right.svg")));
     ico.set_settings(svg(include_bytes!("../ui-native/icons/settings.svg")));
-    ico.set_logout(svg(include_bytes!("../ui-native/icons/logout.svg")));
-    ico.set_login(svg(include_bytes!("../ui-native/icons/login.svg")));
     ico.set_play(svg(include_bytes!("../ui-native/icons/play.svg")));
     ico.set_play_light(svg(include_bytes!("../ui-native/icons/play-light.svg")));
     ico.set_pause(svg(include_bytes!("../ui-native/icons/pause.svg")));
@@ -2818,6 +2819,24 @@ fn parse_episode_groups(id: &str, videos: &[Value]) -> Vec<SeasonGroup> {
         .collect()
 }
 
+/// Seasons shown on the detail page. Season 0 ("Ekstra"/"Specials") is left
+/// out unless the user has turned on "Vis Ekstra-sæson" in Settings.
+fn detail_visible_seasons(seasons: Vec<SeasonGroup>, show_specials: bool) -> Vec<SeasonGroup> {
+    seasons
+        .into_iter()
+        .filter(|s| show_specials || s.number != 0)
+        .collect()
+}
+
+/// Index of the season to select on the detail page: the season with number
+/// `wanted` when it is shown, otherwise the first shown season (0 when the
+/// list is empty).
+fn detail_season_index(seasons: &[SeasonGroup], wanted: Option<i32>) -> i32 {
+    wanted
+        .and_then(|n| seasons.iter().position(|s| s.number == n))
+        .unwrap_or(0) as i32
+}
+
 /// All episodes of all seasons, sorted like the official player's
 /// `computeNextEpisode`: by season number, then episode number.
 fn flatten_episodes(seasons: &[SeasonGroup]) -> Vec<EpisodeData> {
@@ -3057,6 +3076,20 @@ fn resolved_play_start(
         },
     };
     start.filter(|v| *v > 1.0)
+}
+
+/// Position to apply from an mpv state payload. Until the new file has its
+/// first frame, `time-pos` is missing or still a pre-seek value. While
+/// `loading` is on the position must not move backward, or the bar would
+/// drop to 0:00 while a source loads and a new source switch would restart
+/// the episode from the beginning.
+fn next_play_position(current: f64, reported: f64, loading: bool) -> f64 {
+    let reported = reported.max(0.0);
+    if loading {
+        current.max(reported)
+    } else {
+        reported
+    }
 }
 
 /// Official `hasEpisodeAired`: a missing or unreadable date counts as aired;
@@ -3371,6 +3404,11 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_nav_library(t("Bibliotek", "Library"));
     l.set_nav_settings(t("Indstillinger", "Settings"));
     l.set_sign_out(t("Log ud", "Sign out"));
+    l.set_sign_out_confirm(t(
+        "Er du sikker på, at du vil logge ud?",
+        "Are you sure you want to sign out?",
+    ));
+    l.set_signing_out(t("Logger ud…", "Signing out…"));
     l.set_home_title(t("Hjem", "Home"));
     l.set_refresh(t("Opdater", "Refresh"));
     l.set_home_continue(t("Fortsæt", "Continue watching"));
@@ -3406,6 +3444,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_library_sort_rating(t("Rating", "Rating"));
     l.set_back(t("Tilbage", "Back"));
     l.set_loading(t("Indlæser…", "Loading…"));
+    l.set_cancel(t("Annuller", "Cancel"));
     l.set_episodes(t("Afsnit", "Episodes"));
     l.set_no_episodes(t("Ingen afsnit fundet.", "No episodes found."));
     l.set_detail_cast(t("Medvirkende", "Cast"));
@@ -3514,6 +3553,12 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_settings_sub_options(t("Undertekstvalg", "Subtitle options"));
     l.set_settings_next_card(t("Næste afsnit", "Next episode"));
     l.set_settings_skip_card(t("Spring over", "Skip"));
+    l.set_settings_detail_card(t("Afsnit på detaljesiden", "Episodes on the detail page"));
+    l.set_show_specials_label(t("Vis »Ekstra«-sæson", "Show the “Specials” season"));
+    l.set_show_specials_note(t(
+        "Vis specials og bonusafsnit som sæsonen »Ekstra« under Afsnit på en series side.",
+        "Show specials and bonus episodes as the “Specials” season under Episodes on a series page.",
+    ));
     l.set_settings_api_keys(t("TMDB og MDBList", "TMDB and MDBList"));
     l.set_settings_sec_subtitles(t("Undertekster", "Subtitles"));
     l.set_settings_sec_episodes(t("Afsnit og spring", "Episodes & skip"));
@@ -3939,6 +3984,9 @@ struct Ctl {
     /// Library series. Saved in `DesktopSettings`.
     calendar_include_watching: bool,
     calendar_include_library: bool,
+    /// Indstillinger → Afsnit og spring: show season 0 ("Ekstra") under
+    /// Afsnit on the detail page. Off by default.
+    show_specials: bool,
     /// Watched timestamp map signature to refresh Continue after the
     /// one-time timestamp backfill or any timestamp change.
     watched_times_sig: (usize, u64),
@@ -4285,13 +4333,30 @@ fn cw_key(card: &CwCardDto) -> String {
 /// (the resolved `detail_id`, else `content_id`), so `tmdb:` cards open a
 /// page the addons know.
 fn cw_detail_target(card: &CwCardDto) -> (&'static str, &str) {
-    let id = card.detail_id.trim();
-    let id = if id.is_empty() {
-        card.content_id.as_str()
-    } else {
-        id
-    };
-    (card_content_type(&card.content_type), id)
+    (card_content_type(&card.content_type), cw_detail_id(card))
+}
+
+/// Meta id for a detail page: the resolved detail id when it is set, else the
+/// raw content id (so `tmdb:` content ids open the page the addons know).
+fn detail_meta_id<'a>(detail_id: &'a str, content_id: &'a str) -> &'a str {
+    let id = detail_id.trim();
+    if id.is_empty() { content_id } else { id }
+}
+
+/// Meta id for a Continue card's detail page: the resolved `detail_id`, else
+/// its `content_id`.
+fn cw_detail_id(card: &CwCardDto) -> &str {
+    detail_meta_id(&card.detail_id, &card.content_id)
+}
+
+/// Detail page target for the title in the streams header: the addon media
+/// type (`card_content_type`) and the meta id (the resolved `detail_id`, else
+/// `content_id`), the same rule as Continue cards.
+fn streams_detail_target(target: &PlayTarget) -> (&'static str, &str) {
+    (
+        card_content_type(&target.media_type),
+        detail_meta_id(&target.detail_id, &target.content_id),
+    )
 }
 
 /// Artwork candidates for one Continue card, best first: the landscape
@@ -5784,6 +5849,30 @@ impl Ctl {
         self.app.set_calendar_include_library(self.calendar_include_library);
     }
 
+    /// Saves the "Vis Ekstra-sæson" switch and refreshes an open detail page.
+    fn toggle_show_specials(&mut self) {
+        let state = crate::bridge::app_state();
+        let mut settings = crate::load_settings_inner(&state.kv);
+        settings.show_specials = !settings.show_specials;
+        let show = settings.show_specials;
+        let status = match crate::save_settings(state, settings, None) {
+            Ok(()) => {
+                self.show_specials = show;
+                self.app.set_show_specials(show);
+                self.rebuild_detail_seasons();
+                self.t("Gemt.", "Saved.")
+            }
+            Err(e) => self.err(&e),
+        };
+        self.app.set_settings_status(shared(&status));
+    }
+
+    /// Mirrors the profile's "Vis Ekstra-sæson" switch into `Ctl` and Slint.
+    fn apply_specials_setting(&mut self, settings: &crate::DesktopSettings) {
+        self.show_specials = settings.show_specials;
+        self.app.set_show_specials(self.show_specials);
+    }
+
     // ----- live tv -----
 
     /// Called when the Live TV page opens. Loads the saved catalog for the
@@ -7271,6 +7360,7 @@ impl Ctl {
         self.reset_live_state();
         let cal_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
         self.apply_calendar_settings(&cal_settings);
+        self.apply_specials_setting(&cal_settings);
         self.search_grid.clear();
         self.search_live.clear();
         self.library_items.clear();
@@ -7305,6 +7395,7 @@ impl Ctl {
         self.account_label.clear();
         self.account_text.clear();
         self.app.set_is_guest(false);
+        self.app.set_sign_out_busy(false);
         self.app.set_account_connected(false);
         self.app.set_account_server(shared(""));
         self.app.set_account_label(shared(""));
@@ -7381,6 +7472,7 @@ impl Ctl {
                     let cal_settings =
                         crate::load_settings_inner(&crate::bridge::state_ref().kv);
                     self.apply_calendar_settings(&cal_settings);
+                    self.apply_specials_setting(&cal_settings);
                     self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
                     self.clear_calendar();
                     self.reset_live_state();
@@ -7497,6 +7589,11 @@ impl Ctl {
                 self.app.set_page(PAGE_STREAMS);
                 self.app.set_streams_status(shared(&self.streams_status));
                 self.app.set_streams_loading(self.streams_loading);
+                if self.streams_loading {
+                    // Leaving the page cancels a running search; start it
+                    // again so the list cannot stay on a dead spinner.
+                    self.restart_streams_search();
+                }
             }
             _ => {
                 self.nav_silent = true;
@@ -8559,8 +8656,9 @@ impl Ctl {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let seasons = parse_episode_groups(id, &videos);
-        let is_series = meta_type != "movie" || !seasons.is_empty();
+        let parsed_seasons = parse_episode_groups(id, &videos);
+        let is_series = meta_type != "movie" || !parsed_seasons.is_empty();
+        let seasons = detail_visible_seasons(parsed_seasons, self.show_specials);
         let imdb = vstr(meta, &["imdb_id", "imdbId"]);
         let tmdb = tmdb_from_id(id).or_else(|| vstr(meta, &["tmdb_id", "tmdbId"]));
         let play_id = if id.starts_with("tmdb:") {
@@ -8596,19 +8694,9 @@ impl Ctl {
             backdrop_url: self.detail_backdrop_url.clone(),
             seasons,
         };
-        let labels: Vec<SharedString> = data
-            .seasons
-            .iter()
-            .map(|s| shared(&self.season_label(s.number)))
-            .collect();
-        self.app
-            .set_detail_seasons(model_rc(labels));
-        self.detail_season = 0;
-        self.app.set_detail_season_index(0);
         self.detail = Some(data);
         self.detail_meta = Some(meta.clone());
-        self.apply_detail_season();
-        self.refresh_detail_flags();
+        self.show_detail_seasons(None);
         self.apply_detail_extras(id, meta, is_series);
     }
 
@@ -8947,6 +9035,54 @@ impl Ctl {
         }
     }
 
+    fn detail_season_labels(&self, seasons: &[SeasonGroup]) -> Vec<SharedString> {
+        seasons
+            .iter()
+            .map(|s| shared(&self.season_label(s.number)))
+            .collect()
+    }
+
+    /// Refreshes the season chips, the episode list and the play/resume line
+    /// from `DetailData.seasons`. Selects the season with number `wanted`
+    /// when it is shown; otherwise the first shown season.
+    fn show_detail_seasons(&mut self, wanted: Option<i32>) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let labels = self.detail_season_labels(&d.seasons);
+        self.app.set_detail_seasons(model_rc(labels));
+        let index = detail_season_index(&d.seasons, wanted);
+        self.detail_season = index as usize;
+        self.app.set_detail_season_index(index);
+        self.apply_detail_season();
+        self.refresh_detail_flags();
+    }
+
+    /// Rebuilds the season list after the "Vis Ekstra-sæson" switch changes,
+    /// keeping the selected season when it is still shown.
+    fn rebuild_detail_seasons(&mut self) {
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        let Some(meta) = self.detail_meta.as_ref() else {
+            return;
+        };
+        let videos = meta
+            .get("videos")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let selected = d.seasons.get(self.detail_season).map(|s| s.number);
+        let seasons = detail_visible_seasons(
+            parse_episode_groups(&d.content_id, videos),
+            self.show_specials,
+        );
+        if let Some(d) = self.detail.as_mut() {
+            d.seasons = seasons;
+        }
+        self.show_detail_seasons(selected);
+    }
+
     fn apply_detail_season(&mut self) {
         self.render_detail_season();
         self.spawn_season_overview_translations();
@@ -9077,6 +9213,7 @@ impl Ctl {
         let start = self.resume_secs(&d.content_id, Some(ep.season), Some(ep.episode));
         let target = PlayTarget {
             content_id: d.content_id.clone(),
+            detail_id: d.content_id.clone(),
             media_type: d.media_type.clone(),
             video_id: ep.id.clone(),
             play_id: ep.id.clone(),
@@ -9143,6 +9280,7 @@ impl Ctl {
             let start = self.resume_secs(&d.content_id, None, None);
             let target = PlayTarget {
                 content_id: d.content_id.clone(),
+                detail_id: d.content_id.clone(),
                 media_type: d.media_type.clone(),
                 video_id: d.play_id.clone(),
                 play_id: d.play_id.clone(),
@@ -9543,6 +9681,11 @@ impl Ctl {
         crate::begin_stream_search(search_gen);
         self.enter_streams_page(&target, search_gen, Vec::new(), true);
         self.refresh_progress_silently();
+        self.spawn_streams_search(target, search_gen);
+    }
+
+    /// Starts the backend stream search for `target` under `search_gen`.
+    fn spawn_streams_search(&mut self, target: PlayTarget, search_gen: u64) {
         let app = crate::bridge::app_handle();
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
@@ -9563,6 +9706,51 @@ impl Ctl {
             .map(|a| a.total);
             let _ = tx.send(Msg::StreamAck { search_gen, result: res });
         });
+    }
+
+    /// Runs the stream search again when the streams page is shown with a
+    /// search that was cancelled on the way out (leaving the page cancels it).
+    /// Loaded rows are dropped so the fresh results are not added twice.
+    fn restart_streams_search(&mut self) {
+        let Some(target) = self.streams_ctx.clone() else {
+            return;
+        };
+        self.streams_gen = self.streams_gen.wrapping_add(1);
+        let search_gen = self.streams_gen;
+        crate::begin_stream_search(search_gen);
+        self.streams.clear();
+        self.streams_filter = "";
+        self.streams_dirty = false;
+        self.streams_loading = true;
+        self.streams_status.clear();
+        self.rebuild_streams_model();
+        self.app.set_streams_status(shared(""));
+        self.app.set_streams_loading(true);
+        self.spawn_streams_search(target, search_gen);
+    }
+
+    /// `streams-title-picked`: the title in the streams header opens the
+    /// title's detail page (the series or movie), so another episode or a
+    /// rewatch can be picked. When the detail page for the same title is the
+    /// previous history entry, go back to it instead of opening a second
+    /// copy.
+    fn streams_open_detail(&mut self) {
+        let Some(ctx) = self.streams_ctx.clone() else {
+            return;
+        };
+        let (mt, id) = streams_detail_target(&ctx);
+        let id = id.to_string();
+        let prev_is_detail =
+            self.nav_idx > 0 && self.nav_hist.get(self.nav_idx - 1).copied() == Some(PAGE_DETAIL);
+        let same_detail = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.content_id == id || d.content_id == ctx.content_id);
+        if prev_is_detail && same_detail {
+            self.nav_back();
+            return;
+        }
+        self.open_detail(mt, &id);
     }
 
     fn on_stream_ack(&mut self, search_gen: u64, res: Result<usize, String>) {
@@ -10666,7 +10854,7 @@ impl Ctl {
         self.player_buffering = st.buffering;
         self.player_loading = st.loading;
         self.player_ended = st.ended;
-        self.player_pos = st.position_secs.max(0.0);
+        self.player_pos = next_play_position(self.player_pos, st.position_secs, st.loading);
         self.player_buffered = st.buffered_secs.max(self.player_pos);
         if st.duration_secs > 0.0 {
             self.player_dur = st.duration_secs;
@@ -11101,6 +11289,7 @@ impl Ctl {
             if let Some(next) = next_episode_after(&all, season, episode) {
                 let nt = PlayTarget {
                     content_id: d.content_id.clone(),
+                    detail_id: d.content_id.clone(),
                     media_type: d.media_type.clone(),
                     video_id: next.id.clone(),
                     play_id: next.id.clone(),
@@ -11191,7 +11380,10 @@ impl Ctl {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let groups = parse_episode_groups(&content_id, &videos);
+        let groups = detail_visible_seasons(
+            parse_episode_groups(&content_id, &videos),
+            self.show_specials,
+        );
         let all = flatten_episodes(&groups);
         let Some(next) = next_episode_after(&all, season, episode) else {
             return;
@@ -11203,6 +11395,7 @@ impl Ctl {
             .or_else(|| vstr(&meta, &["tmdb_id", "tmdbId"]));
         let backdrop = vstr(&meta, &["background", "banner"]);
         let nt = PlayTarget {
+            detail_id: content_id.clone(),
             content_id,
             media_type,
             video_id: next.id.clone(),
@@ -12799,6 +12992,7 @@ impl Ctl {
         self.app.set_close_to_tray(settings.close_to_tray);
         self.apply_tray_settings(settings.tray_enabled, settings.close_to_tray);
         self.apply_calendar_settings(&settings);
+        self.apply_specials_setting(&settings);
         self.refresh_home_layout_settings();
         self.fill_floppy_settings(&settings);
         self.fill_tracking_settings(&settings);
@@ -13833,15 +14027,8 @@ impl Ctl {
             self.rebuild_addons();
         }
         if let Some(d) = self.detail.clone() {
-            let labels: Vec<SharedString> = d
-                .seasons
-                .iter()
-                .map(|s| shared(&self.season_label(s.number)))
-                .collect();
-            self.app
-                .set_detail_seasons(model_rc(labels));
-            self.apply_detail_season();
-            self.refresh_detail_flags();
+            let selected = d.seasons.get(self.detail_season).map(|s| s.number);
+            self.show_detail_seasons(selected);
             let (cid, is_series) = (d.content_id.clone(), d.is_series);
             if let Some(meta) = self.detail_meta.clone() {
                 self.apply_detail_extras(&cid, &meta, is_series);
@@ -14680,6 +14867,7 @@ impl Ctl {
     /// Signs out, or for a guest ends the guest state and returns to the login
     /// page so the guest can sign in or create an account.
     fn do_sign_out(&mut self) {
+        self.app.set_sign_out_busy(true);
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -15008,6 +15196,7 @@ impl Ctl {
             };
             let target = PlayTarget {
                 content_id: card.content_id.clone(),
+                detail_id: cw_detail_id(&card).to_string(),
                 media_type: card.content_type.clone(),
                 video_id: card.video_id.clone(),
                 play_id: card.video_id.clone(),
@@ -15178,6 +15367,7 @@ impl Ctl {
             Msg::Auth(res) => self.on_auth(res),
             Msg::SignOut(res) => match res {
                 Ok(()) => {
+                    self.app.set_sign_out_busy(false);
                     self.reset_session_data();
                     self.page = PAGE_LOGIN;
                     self.app.set_page(PAGE_LOGIN);
@@ -15189,6 +15379,7 @@ impl Ctl {
                     self.spawn_auth_status();
                 }
                 Err(e) => {
+                    self.app.set_sign_out_busy(false);
                     let e = self.err(&e);
                     self.app.set_settings_status(shared(&e));
                 }
@@ -15706,6 +15897,7 @@ pub fn run() {
     app.set_close_to_tray(settings.close_to_tray);
     app.set_calendar_include_watching(settings.calendar_include_watching);
     app.set_calendar_include_library(settings.calendar_include_library);
+    app.set_show_specials(settings.show_specials);
     app.set_login_busy(false);
     let login_server = crate::load_server_config_inner(&crate::bridge::state_ref().kv)
         .and_then(|c| c.discovery_url)
@@ -15783,6 +15975,7 @@ pub fn run() {
         calendar_urls: Vec::new(),
         calendar_include_watching: settings.calendar_include_watching,
         calendar_include_library: settings.calendar_include_library,
+        show_specials: settings.show_specials,
         watched_times_sig: initial_times_sig,
         search_seq: 0,
         search_status: String::new(),
@@ -16170,6 +16363,10 @@ pub fn run() {
             guard(|| c.borrow_mut().streams_back());
         });
         let c = ctl.clone();
+        app.on_streams_title_picked(move || {
+            guard(|| c.borrow_mut().streams_open_detail());
+        });
+        let c = ctl.clone();
         app.on_stream_picked(move |index| {
             guard(|| c.borrow_mut().pick_stream(index));
         });
@@ -16212,6 +16409,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_calendar_include_library_toggle(move || {
             guard(|| c.borrow_mut().toggle_calendar_include_library());
+        });
+        let c = ctl.clone();
+        app.on_show_specials_toggle(move || {
+            guard(|| c.borrow_mut().toggle_show_specials());
         });
         let c = ctl.clone();
         app.on_settings_save_services(move |tmdb_key, mdblist_key| {
@@ -17302,8 +17503,9 @@ mod progress_tests {
 #[cfg(test)]
 mod player_sources_tests {
     use super::{
-        PlayTarget, SourceItem, StreamChoice, current_source_index, resolved_play_start,
-        source_context_label, source_provider_options, source_row_text, sync_model,
+        PlayTarget, SourceItem, StreamChoice, current_source_index, next_play_position,
+        resolved_play_start, source_context_label, source_provider_options, source_row_text,
+        streams_detail_target, sync_model,
     };
     use slint::{Model, VecModel};
 
@@ -17388,6 +17590,7 @@ mod player_sources_tests {
     fn target(season: Option<i32>, episode: Option<i32>, ep_title: &str) -> PlayTarget {
         PlayTarget {
             content_id: "tt1".to_string(),
+            detail_id: "tt1".to_string(),
             media_type: "series".to_string(),
             video_id: "tt1:1:2".to_string(),
             play_id: "tt1:1:2".to_string(),
@@ -17398,6 +17601,28 @@ mod player_sources_tests {
             episode_title: ep_title.to_string(),
             start_secs: None,
         }
+    }
+
+    #[test]
+    fn streams_title_opens_the_series_or_movie_page() {
+        let mut t = target(Some(2), Some(10), "Now You See Me");
+        assert_eq!(streams_detail_target(&t), ("series", "tt1"));
+        // `tv` media types map to the addon's series type; movies stay movies.
+        t.media_type = "tv".to_string();
+        assert_eq!(streams_detail_target(&t), ("series", "tt1"));
+        t.media_type = "movie".to_string();
+        t.season = None;
+        t.episode = None;
+        assert_eq!(streams_detail_target(&t), ("movie", "tt1"));
+        // A resolved detail id (Continue cards with `tmdb:` ids) wins over the
+        // content id; surrounding whitespace is dropped.
+        t.media_type = "series".to_string();
+        t.content_id = "tmdb:12345".to_string();
+        t.detail_id = " tt14176470 ".to_string();
+        assert_eq!(streams_detail_target(&t), ("series", "tt14176470"));
+        // Without a resolved id the content id is used.
+        t.detail_id = "  ".to_string();
+        assert_eq!(streams_detail_target(&t), ("series", "tmdb:12345"));
     }
 
     #[test]
@@ -17427,6 +17652,27 @@ mod player_sources_tests {
         // Switching source keeps the exact current position, even near the end.
         assert_eq!(resolved_play_start(Some(0.0), Some(30.0), Some(120.0)), Some(120.0));
         assert_eq!(resolved_play_start(None, Some(30.0), Some(0.4)), None);
+    }
+
+    #[test]
+    fn play_position_keeps_the_start_while_a_new_source_loads() {
+        // A fresh mpv reports no time-pos (0.0) or a pre-seek value until the
+        // start seek lands: keep the position playback began from, so the
+        // bar does not drop to 0:00 and a source switch made while loading
+        // continues from there.
+        assert_eq!(next_play_position(2248.9, 0.0, true), 2248.9);
+        assert_eq!(next_play_position(2248.9, 0.4, true), 2248.9);
+        // A real position from mpv always wins, loading or not.
+        assert_eq!(next_play_position(2248.9, 2249.4, true), 2249.4);
+        assert_eq!(next_play_position(2248.9, 2250.0, false), 2250.0);
+        // A seek to 0:00 after the first frame is a real position.
+        assert_eq!(next_play_position(2248.9, 0.0, false), 0.0);
+        // A normal start from 0:00 stays at 0:00.
+        assert_eq!(next_play_position(0.0, 0.0, true), 0.0);
+        // Buffering mid-playback keeps advancing with mpv.
+        assert_eq!(next_play_position(1200.0, 1201.5, true), 1201.5);
+        // Negative reports clamp to 0:00.
+        assert_eq!(next_play_position(1200.0, -3.0, false), 0.0);
     }
 
     fn source(index: i32, name: &str, current: bool) -> SourceItem {
@@ -17878,6 +18124,66 @@ mod context_menu_tests {
         grid.set_in_library(&ids);
         assert!(!grid.sections[0].items[0].in_library);
         assert!(grid.sections[0].items[1].in_library);
+    }
+}
+
+#[cfg(test)]
+mod detail_seasons_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn videos() -> Vec<Value> {
+        vec![
+            json!({"id": "s0e1", "season": 0, "episode": 1, "title": "Behind the scenes"}),
+            json!({"id": "s1e1", "season": 1, "episode": 1, "title": "Pilot"}),
+            json!({"id": "s1e2", "season": 1, "episode": 2, "title": "Second"}),
+            json!({"id": "s2e1", "season": 2, "episode": 1, "title": "Return"}),
+        ]
+    }
+
+    #[test]
+    fn specials_season_is_hidden_unless_switched_on() {
+        let parsed = parse_episode_groups("tt1", &videos());
+        assert_eq!(
+            parsed.iter().map(|s| s.number).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let hidden = detail_visible_seasons(parsed.clone(), false);
+        assert_eq!(
+            hidden.iter().map(|s| s.number).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let shown = detail_visible_seasons(parsed, true);
+        assert_eq!(
+            shown.iter().map(|s| s.number).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn selected_season_keeps_its_number_when_the_list_changes() {
+        let parsed = parse_episode_groups("tt1", &videos());
+        let hidden = detail_visible_seasons(parsed.clone(), false);
+        let shown = detail_visible_seasons(parsed, true);
+        // Sæson 1 is index 1 with "Ekstra" shown and index 0 without it.
+        assert_eq!(detail_season_index(&shown, Some(1)), 1);
+        assert_eq!(detail_season_index(&hidden, Some(1)), 0);
+        // A hidden or unknown season falls back to the first shown season.
+        assert_eq!(detail_season_index(&hidden, Some(0)), 0);
+        assert_eq!(detail_season_index(&shown, Some(0)), 0);
+        assert_eq!(detail_season_index(&shown, Some(9)), 0);
+        assert_eq!(detail_season_index(&[], Some(1)), 0);
+    }
+
+    #[test]
+    fn hidden_specials_are_skipped_by_play_and_next_episode_order() {
+        let seasons = detail_visible_seasons(parse_episode_groups("tt1", &videos()), false);
+        let all = flatten_episodes(&seasons);
+        assert_eq!(all.first().map(|e| (e.season, e.episode)), Some((1, 1)));
+        assert_eq!(
+            next_episode_after(&all, 1, 2).map(|e| (e.season, e.episode)),
+            Some((2, 1))
+        );
     }
 }
 

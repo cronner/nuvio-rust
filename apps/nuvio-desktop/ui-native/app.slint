@@ -336,6 +336,8 @@ export global L {
     in property <string> nav-library: "";
     in property <string> nav-settings: "";
     in property <string> sign-out: "";
+    in property <string> sign-out-confirm: "";
+    in property <string> signing-out: "";
     // Home
     in property <string> home-title: "";
     in property <string> refresh: "";
@@ -363,6 +365,7 @@ export global L {
     // Common
     in property <string> back: "";
     in property <string> loading: "";
+    in property <string> cancel: "";
     // Detail
     in property <string> episodes: "";
     in property <string> no-episodes: "";
@@ -491,6 +494,9 @@ export global L {
     in property <string> settings-sec-episodes: "";
     in property <string> settings-next-card: "";
     in property <string> settings-skip-card: "";
+    in property <string> settings-detail-card: "";
+    in property <string> show-specials-label: "";
+    in property <string> show-specials-note: "";
     in property <string> settings-sec-home: "";
     in property <string> settings-api-keys: "";
     in property <string> settings-sec-system: "";
@@ -625,8 +631,6 @@ export global Ico {
     in property <image> chevron-left;
     in property <image> chevron-right;
     in property <image> settings;
-    in property <image> logout;
-    in property <image> login;
     in property <image> play;
     in property <image> play-light;
     in property <image> pause;
@@ -3104,7 +3108,16 @@ component StreamsView inherits Rectangle {
     in property <bool> loading;
     in property <[StreamItem]> items;
     in property <[StreamCat]> quality-cats;
+    // True while the pointer is over the title in the header: the title opens
+    // the title's page (the series or movie), like a Continue card title.
+    property <bool> title-hover: title-ta.has-hover;
+    // Long titles get the room next to the episode line, up to this cap, so
+    // the episode line keeps its space; the rest of the title is elided.
+    property <length> title-cap: max(220px, root.width - 420px);
+    // Slack around the title text (half on each side) for the click target.
+    property <length> title-pad: 4px;
     callback back();
+    callback title-picked();
     callback picked(int);
     callback quality-picked(string);
 
@@ -3122,13 +3135,27 @@ component StreamsView inherits Rectangle {
                 height: Theme.control-compact;
                 clicked => { root.back(); }
             }
-            Text {
-                text: root.heading;
-                color: Theme.text-strong;
-                font-size: 24px;
-                font-weight: 800;
-                horizontal-alignment: left;
-                vertical-alignment: center;
+            Rectangle {
+                background: transparent;
+                width: min(heading-text.preferred-width, root.title-cap) + root.title-pad;
+                height: heading-text.preferred-height;
+                heading-text := Text {
+                    x: root.title-pad / 2;
+                    text: root.heading;
+                    color: root.title-hover ? Theme.accent : Theme.text-strong;
+                    animate color { duration: 140ms; easing: ease-out; }
+                    font-size: 24px;
+                    font-weight: 800;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    width: parent.width - root.title-pad;
+                    height: parent.height;
+                }
+                title-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.title-picked(); }
+                }
             }
             Text {
                 text: root.sub-text;
@@ -3406,6 +3433,7 @@ component SettingsView inherits Rectangle {
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching;
     in property <bool> calendar-include-library;
+    in property <bool> show-specials;
     in property <[LangOption]> lang-options;
     in property <string> pref-audio-display;
     in property <string> pref-audio-sel;
@@ -3516,6 +3544,12 @@ component SettingsView inherits Rectangle {
     property <string> account-badge-tone: root.account-connected ? "ok" : "muted";
     // Two-way so `changed section` can clear a status from another sub-page.
     in-out property <string> status-text;
+    // True after the first click on "Log ud" in the Konto card: the card
+    // then shows the confirmation box instead of the button.
+    property <bool> sign-out-confirm: false;
+    // True from the confirming click until the sign-out finishes; AppWindow
+    // owns it (set in do_sign_out, cleared in Msg::SignOut).
+    in-out property <bool> sign-out-busy;
     in property <string> update-status;
     in property <bool> update-enabled: true;
     in property <bool> update-busy;
@@ -3532,6 +3566,7 @@ component SettingsView inherits Rectangle {
     callback close-to-tray-toggle();
     callback calendar-include-watching-toggle();
     callback calendar-include-library-toggle();
+    callback show-specials-toggle();
     callback save-playback(string);
     callback pref-picked(string, string);
     callback lang-search(string, string, bool);
@@ -3592,6 +3627,7 @@ component SettingsView inherits Rectangle {
         root.open-pref = "";
         // Status lines belong to the sub-page that produced them.
         root.status-text = "";
+        root.sign-out-confirm = false;
         settings_scroll.content-y = 0px;
     }
 
@@ -4781,10 +4817,62 @@ component SettingsView inherits Rectangle {
                             }
                         }
                     }
-                    // Afsnit og spring / Episodes and skip: next-episode card, auto-play and intro/recap/outro skipping.
+                    // Afsnit og spring / Episodes and skip: detail-page specials switch, next-episode card, auto-play and intro/recap/outro skipping.
                     if (root.section == "episodes") : VerticalLayout {
                         spacing: 18px;
                         alignment: start;
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: Theme.radius-card;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 10px;
+                                Text {
+                                    text: L.settings-detail-card;
+                                    color: Theme.text;
+                                    font-size: 17px;
+                                    font-weight: 700;
+                                    horizontal-alignment: left;
+                                }
+                                Rectangle {
+                                    border-radius: Theme.radius-control;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: rgba(255, 255, 255, 0.07);
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 12px;
+                                        cross-axis-alignment: center;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Text {
+                                                text: L.show-specials-label;
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                                horizontal-alignment: left;
+                                                width: 100%;
+                                            }
+                                            Text {
+                                                text: L.show-specials-note;
+                                                color: Theme.muted;
+                                                font-size: 11px;
+                                                horizontal-alignment: left;
+                                                wrap: word-wrap;
+                                                width: 100%;
+                                            }
+                                        }
+                                        Switch {
+                                            checked: root.show-specials;
+                                            toggled => { root.show-specials-toggle(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Rectangle {
                             background: Theme.surface;
                             border-radius: Theme.radius-card;
@@ -6248,13 +6336,54 @@ component SettingsView inherits Rectangle {
                                 if (root.is-guest) : PrimaryButton {
                                     text: L.btn-sign-in;
                                     width: 120px;
+                                    enabled: !root.sign-out-busy;
                                     clicked => { root.sign-out(); }
                                 }
-                                if (!root.is-guest) : GhostButton {
+                                // Signing out takes two clicks: the first shows a
+                                // confirmation box, and only its "Log ud" button
+                                // calls sign-out. "Annuller" restores the button.
+                                // While sign-out runs, the box stays up as
+                                // "Logger ud…" with both buttons disabled.
+                                if (!root.is-guest && !root.sign-out-confirm) : GhostButton {
                                     text: L.sign-out;
                                     danger: true;
                                     width: 120px;
-                                    clicked => { root.sign-out(); }
+                                    enabled: !root.sign-out-busy;
+                                    clicked => { root.sign-out-confirm = true; }
+                                }
+                                if (!root.is-guest && root.sign-out-confirm) : Rectangle {
+                                    background: rgba(255, 138, 138, 0.06);
+                                    border-radius: Theme.radius-control;
+                                    border-width: 1px;
+                                    border-color: rgba(255, 138, 138, 0.22);
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 10px;
+                                        Text {
+                                            text: root.sign-out-busy ? L.signing-out : L.sign-out-confirm;
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: left;
+                                            width: 100%;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            GhostButton {
+                                                text: L.sign-out;
+                                                danger: true;
+                                                width: 120px;
+                                                enabled: !root.sign-out-busy;
+                                                clicked => { root.sign-out(); }
+                                            }
+                                            GhostButton {
+                                                text: L.cancel;
+                                                width: 100px;
+                                                enabled: !root.sign-out-busy;
+                                                clicked => { root.sign-out-confirm = false; }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7843,9 +7972,8 @@ component LiveView inherits Rectangle {
 component AppSidebar inherits Rectangle {
     in property <int> page;
     in property <string> account-label;
-    in property <bool> is-guest: true;
     callback navigate(int);
-    callback sign-out();
+    callback open-account();
     // Slint only reports has-hover on the topmost TouchArea, so every button
     // and the account card report their own hover state; `ta` covers the rest
     // of the rail (logo, spacer, gaps). While open, the hover area is the
@@ -7946,11 +8074,11 @@ component AppSidebar inherits Rectangle {
             clicked => { root.navigate(6); }
         }
         Rectangle { vertical-stretch: 1; }
-        // Account card = button: click opens the login page (guest)
-        // or signs out (signed in). Same 46 px height and radius as
-        // NavButton. One layout for both states: the logo circle keeps its
-        // place in the 68 px rail and the label + action icon appear to the
-        // right when the sidebar opens.
+        // Account card = button: click opens Settings → System (the Konto
+        // card), where you sign in or out; the card never signs out by
+        // itself. Same 46 px height and radius as NavButton. One layout for
+        // both states: the logo circle keeps its place in the 68 px rail and
+        // the label + chevron appear to the right when the sidebar opens.
         Rectangle {
             height: 46px;
             border-radius: Theme.radius-control;
@@ -7989,7 +8117,7 @@ component AppSidebar inherits Rectangle {
                     horizontal-stretch: 1;
                 }
                 if (root.open) : Image {
-                    source: root.is-guest ? Ico.login : Ico.logout;
+                    source: Ico.chevron-right;
                     width: 15px;
                     height: 15px;
                     image-fit: contain;
@@ -7999,7 +8127,7 @@ component AppSidebar inherits Rectangle {
             }
             account-ta := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.sign-out(); }
+                clicked => { root.open-account(); }
             }
         }
     }
@@ -8029,6 +8157,7 @@ export component AppWindow inherits Window {
     in property <string> account-label;
     in property <string> account-lang;
     in property <bool> is-guest: true;
+    in-out property <bool> sign-out-busy: false;
     in property <string> description-lang: "da";
     in property <string> login-status;
     in property <string> login-error;
@@ -8112,6 +8241,7 @@ export component AppWindow inherits Window {
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching: true;
     in property <bool> calendar-include-library;
+    in property <bool> show-specials;
     in property <[LangOption]> lang-options;
     in property <string> settings-pref-audio-display;
     in property <string> settings-pref-audio-sel;
@@ -8291,6 +8421,7 @@ export component AppWindow inherits Window {
     callback detail-trailer-picked(string);
     callback detail-card-picked(string);
     callback streams-back();
+    callback streams-title-picked();
     callback stream-picked(int);
     callback stream-quality-picked(string);
     callback lang-picked(string);
@@ -8302,6 +8433,7 @@ export component AppWindow inherits Window {
     callback close-to-tray-toggle();
     callback calendar-include-watching-toggle();
     callback calendar-include-library-toggle();
+    callback show-specials-toggle();
     callback home-layout-move(string, int);
     callback home-layout-toggle(string);
     callback home-layout-reset();
@@ -8597,6 +8729,7 @@ export component AppWindow inherits Window {
                 items: root.stream-items;
                 quality-cats: root.streams-cats;
                 back => { root.streams-back(); }
+                title-picked => { root.streams-title-picked(); }
                 picked(index) => { root.stream-picked(index); }
                 quality-picked(key) => { root.stream-quality-picked(key); }
             }
@@ -8608,6 +8741,7 @@ export component AppWindow inherits Window {
                 version-text: root.version-text;
                 section <=> root.settings-section;
                 is-guest: root.is-guest;
+                sign-out-busy <=> root.sign-out-busy;
                 lang-da-label: "Dansk";
                 lang-en-label: "English";
                 current-lang: root.account-lang;
@@ -8624,6 +8758,8 @@ export component AppWindow inherits Window {
                 calendar-include-library: root.calendar-include-library;
                 calendar-include-watching-toggle => { root.calendar-include-watching-toggle(); }
                 calendar-include-library-toggle => { root.calendar-include-library-toggle(); }
+                show-specials: root.show-specials;
+                show-specials-toggle => { root.show-specials-toggle(); }
                 lang-options: root.lang-options;
                 pref-audio-display: root.settings-pref-audio-display;
                 pref-audio-sel: root.settings-pref-audio-sel;
@@ -8789,9 +8925,13 @@ export component AppWindow inherits Window {
             height: parent.height;
             page: root.page;
             account-label: root.account-label;
-            is-guest: root.is-guest;
             navigate(p) => { root.navigate(p); }
-            sign-out => { root.sign-out(); }
+            open-account => {
+                // The account card opens Indstillinger → System, where the
+                // Konto card has the sign-out button with its confirmation.
+                root.settings-section = "system";
+                root.navigate(6);
+            }
         }
     }
 }
