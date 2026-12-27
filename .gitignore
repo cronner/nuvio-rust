@@ -13,3 +13,7 @@ Thumbs.db
 # Store lokal libmpv og referencekilder uden for git
 /libs/*.dll
 /refs/
+
+# Lokale agent-mapper
+/.freebuff/
+/.cloud-attachments/
