@@ -4,6 +4,8 @@ En let Nuvio-klient til Windows, skrevet i Rust med et nativt Slint-UI og
 indbygget libmpv. Målet er lavere CPU- og RAM-forbrug end den officielle
 Nuvio Desktop, som kører i en WebView.
 
+Hjemmeside: [cronner.github.io/nuvio-rust](https://cronner.github.io/nuvio-rust) med download, funktioner, skærmbilleder, tastaturgenveje, indstillinger, opdatering og fejlfinding.
+
 Projektet bygger på [fenixflix1/Nuvio-Rust](https://github.com/fenixflix1/Nuvio-Rust)
 og bruger logik og `libmpv-2.dll` fra
 [NuvioMedia/NuvioDesktop](https://github.com/NuvioMedia/NuvioDesktop).
@@ -289,6 +291,15 @@ være en publiceret GitHub Release. Ved en ny udgivelse skal versionen i
   sidste `PANIC`-blok med fil, linje og backtrace.
 - **Intet indhold på Hjem**: tjek at der er mindst ét aktivt addon under
   Indstillinger → Tjenester.
+
+## Hjemmeside
+
+Hjemmesiden ligger i `docs/` og udgives med GitHub Pages fra `main` / `docs`
+på https://cronner.github.io/nuvio-rust. Den er ren HTML, CSS og JavaScript
+uden eksterne afhængigheder; versionsnummer, udgivelsesdato og downloadlinks
+hentes fra seneste GitHub Release, og statiske links står i `docs/index.html`
+som reserve. Skærmbillederne ligger både som PNG (til README) og WebP (til
+siden) i `docs/screenshots/`.
 
 ## Udvikling
 

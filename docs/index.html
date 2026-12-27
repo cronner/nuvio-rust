@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nuvio-rust – Nuvio til Windows</title>
+  <meta name="description" content="Nuvio-rust er en native Windows-klient og afspiller til Nuvio: film, serier og Live TV. Hent installationsprogrammet, se funktioner, tastegenveje, indstillinger og hvordan opdatering virker.">
+  <meta name="theme-color" content="#0D0D0D">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="da_DK">
+  <meta property="og:title" content="Nuvio-rust – Nuvio til Windows">
+  <meta property="og:description" content="Let, hurtig og nativ Windows-klient til Nuvio med indbygget libmpv-afspiller, Live TV, Fortsæt, Kalender og automatisk opdatering fra GitHub.">
+  <meta property="og:url" content="https://cronner.github.io/nuvio-rust/">
+  <meta property="og:image" content="https://cronner.github.io/nuvio-rust/screenshots/home.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="assets/favicon-32.png">
+  <link rel="apple-touch-icon" href="assets/icon-160.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#indhold">Spring til indhold</a>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="#top" aria-label="Nuvio-rust – til toppen">
+      <img src="assets/icon-64.png" width="32" height="32" alt="">
+      <span>Nuvio-rust</span>
+    </a>
+    <nav class="main-nav" aria-label="Sidens afsnit">
+      <a href="#kom-i-gang">Kom i gang</a>
+      <a href="#funktioner">Funktioner</a>
+      <a href="#skarmbilleder">Skærmbilleder</a>
+      <a href="#tastatur">Tastatur</a>
+      <a href="#indstillinger">Indstillinger</a>
+      <a href="#opdatering">Opdatering</a>
+      <a href="#fejlfinding">Fejlfinding</a>
+    </nav>
+    <div class="header-actions">
+      <a class="icon-link" href="https://github.com/cronner/nuvio-rust" aria-label="Nuvio-rust på GitHub" title="GitHub">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.15.09 1.76 1.19 1.76 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.7 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+      </a>
+      <a class="btn btn-primary btn-sm" data-asset="setup" href="https://github.com/cronner/nuvio-rust/releases/download/v2026.12.3/Nuvio-rust-2026.12.3-windows-x64-setup.exe">Download</a>
+    </div>
+  </div>
+</header>
+
+<main id="indhold">
+
+  <section class="hero" id="top">
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="dot"></span> Windows 10/11 · x64 · Gratis og open source</p>
+        <h1>Nuvio på Windows.<br><span class="grad">Let, hurtigt og nativt.</span></h1>
+        <p class="lead">Nuvio-rust er en native Windows-klient og afspiller til Nuvio: film, serier og Live TV. Den er skrevet i Rust med et nativt Slint-interface og den indbyggede libmpv-afspiller. Ingen WebView og ingen browserproces, og målet er lavere CPU- og RAM-forbrug end den officielle Nuvio Desktop.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" data-asset="setup" href="https://github.com/cronner/nuvio-rust/releases/download/v2026.12.3/Nuvio-rust-2026.12.3-windows-x64-setup.exe">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/></svg>
+            Hent installationsprogram
+            <span class="btn-meta" data-asset-size="setup">63,7 MB</span>
+          </a>
+          <a class="btn btn-ghost" href="https://github.com/cronner/nuvio-rust">Se på GitHub</a>
+        </div>
+        <p class="hero-alt">
+          Eller hent den portable <a data-asset="exe" href="https://github.com/cronner/nuvio-rust/releases/download/v2026.12.3/Nuvio-rust-2026.12.3-windows-x64.exe">exe (<span data-asset-size="exe">101,8 MB</span>)</a>
+          eller <a data-asset="zip" href="https://github.com/cronner/nuvio-rust/releases/download/v2026.12.3/Nuvio-rust-2026.12.3-windows-x64.zip">zip (<span data-asset-size="zip">69,0 MB</span>)</a>
+          · <a data-release-url href="https://github.com/cronner/nuvio-rust/releases">alle releases</a>
+        </p>
+        <p class="hero-meta">Seneste version <strong data-release-version>2026.12.3</strong> · udgivet <span data-release-date>27. december 2026</span></p>
+      </div>
+      <div class="hero-shot">
+        <div class="window">
+          <div class="window-bar">
+            <span class="w-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="w-title">Nuvio-rust</span>
+          </div>
+          <img src="screenshots/home.webp" width="1280" height="830" alt="Nuvio-rust Hjem med kataloger og filmplakater" fetchpriority="high">
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="kom-i-gang">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Kom i gang</p>
+        <h2>Fra download til afspilning på få minutter</h2>
+        <p>Tre trin. Ingen administratorrettigheder, og du skal ikke installere libmpv eller andre programmer.</p>
+      </div>
+      <div class="steps">
+        <article class="step">
+          <span class="step-num">1</span>
+          <h3>Hent og installer</h3>
+          <p>Kør installationsprogrammet. Det installerer Nuvio-rust for den aktuelle bruger i <code>%LOCALAPPDATA%\Programs\Nuvio-rust</code> og laver en genvej i Startmenuen samt en valgfri genvej på skrivebordet. Du afinstallerer appen fra Windows' appliste. Vil du ikke installere, så hent den portable exe eller zip-filen og start <code>nuvio-rust.exe</code> direkte – libmpv-afspilleren ligger indeni exe-filen og pakkes ud ved første afspilning.</p>
+        </article>
+        <article class="step">
+          <span class="step-num">2</span>
+          <h3>Log ind, eller fortsæt som gæst</h3>
+          <p>Log ind med din Nuvio-konto, eller fortsæt som gæst. Serveradressen kan skiftes. Er du logget ind, synkroniseres set-markeringer, «Fortsæt med at se», bibliotek og addons med kontoen. Afspilningspositionen sendes til serveren under afspilning og ved lukning.</p>
+        </article>
+        <article class="step">
+          <span class="step-num">3</span>
+          <h3>Tilføj addons</h3>
+          <p>Indholdet kommer fra Stremio-style addons. Under <strong>Indstillinger → Addons</strong> tilføjer du dem med en manifest-URL (fx Cinemeta), slår dem til eller fra og skifter rækkefølge. Uden aktive addons er Hjem tom. Under <strong>Indstillinger → Tjenester</strong> kan du tilføje TMDB og MDBList og forbinde Floppy, Trakt og Simkl.</p>
+        </article>
+      </div>
+      <div class="chip-row" aria-label="Krav">
+        <span class="chip">Windows 10 eller 11 (x64)</span>
+        <span class="chip">Ingen administratorrettigheder</span>
+        <span class="chip">libmpv er indbygget</span>
+        <span class="chip">Internetforbindelse</span>
+        <span class="chip">Dansk og engelsk</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="funktioner">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Funktioner</p>
+        <h2>Alt det, afspilleren kan</h2>
+        <p>Fra kataloger og Fortsæt til undertekster, Live TV og synkronisering med dine tjenester.</p>
+      </div>
+      <div class="cards">
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z"/></svg></div>
+          <h3>Nativt og let</h3>
+          <p>Skrevet i Rust med et nativt Slint-interface og libmpv. Ingen WebView og ingen browserproces. Sidepanelet er en smal ikonbjælke, der glider ud, når musen er over det. Windows' medietaster og mediekontroller (SMTC) virker.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3V10.5Z"/></svg></div>
+          <h3>Hjem og Fortsæt</h3>
+          <p>Kataloger fra dine addons og «Fortsæt med at se» med tid tilbage, «Nyt afsnit», «Ny sæson» og «Sendes …». Klik på titlen på et Fortsæt-kort for at åbne serien eller filmen; klik på resten for at åbne kilderne. Fortsæt viser også «Næste» og «Set» (sete serier inden for 90 dage) og læser den officielle Nuvio desktop-apps lokale fremskridt på samme pc. Vælg sektioner og rækkefølge under Indstillinger → Hjem og kalender.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4M16 3v4M4 10h16"/></svg></div>
+          <h3>Kalender</h3>
+          <p>Månedskalender og dagsliste med kommende afsnit for de serier, du er i gang med – og for dit bibliotek, hvis du slår det til. Klik på et afsnit for at åbne serien.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></div>
+          <h3>Søg og bibliotek</h3>
+          <p>Søgning på film og serier med gemt søgehistorie. Biblioteket kan søges i, mens du skriver, og sorteres efter standard, A-Å, år eller rating. Højreklik på et kort for at tilføje eller fjerne fra biblioteket og markere set eller uset. Set-markerede titler har et hak på plakaten.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 9h5M3 15h5M16 9h5M16 15h5"/></svg></div>
+          <h3>Detaljeside</h3>
+          <p>Backdrop, beskrivelse, sæsoner og afsnit med afkrydsning pr. afsnit og en linje, der viser, hvor afspilningen fortsætter. Med TMDB-nøgle vises land, aldersgrænse, status, studie, instruktør/skaber, cast med billeder, trailere, «Mere som dette» og filmserien. MDBList giver flere vurderinger.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 9 5 3-5 3V9Z"/></svg></div>
+          <h3>Afspilleren</h3>
+          <p>Play/pause, spring ±10 s, lydstyrke, lydspor, hastighed, undertekstforsinkelse, lydforsinkelse, kilder, kapitler og fuldskærm. Billedformat vælges mellem Tilpas, Fyld, Zoom og Stræk og huskes. Hold venstre museknap for 2x, skift lydudgang (følg Windows eller en fast enhed), og vælg buffer (36–768 MB), GPU-adapter, hardwaredekoding, videoudgang, nedmix til stereo og HDR. Kilder viser streamlisten med filter pr. addon og skifter kilde uden at miste positionen.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M6.5 12h4M13 12h4.5M6.5 15.5h7"/></svg></div>
+          <h3>Undertekster og Auto Sync</h3>
+          <p>Undertekster fra installerede addons og automatisk OpenSubtitles v3, når ingen addon giver resultater – uden konto eller nøgle. Undertekstmenuen er opdelt efter sprog og vises som et panel til venstre, mens videoen vises ved siden af. Vælg stil (størrelse, fed, kant, skygge, baggrundsboks, farver, placering og skrifttype), og brug Auto Sync: pause ved en replik, vælg underteksten, tryk «Fang linje», og vælg den rigtige linje – så sættes forsinkelsen.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l10 7-10 7V5ZM19 5v14"/></svg></div>
+          <h3>Næste afsnit og IntroDB</h3>
+          <p>Næste afsnit-knap og -kort i afspilleren. Auto-afspilning ved 99 % eller 1–3 min før slut, og «Ser du stadig?» efter 2–6 automatisk afspillede afsnit med 60 sekunders nedtælling. IntroDB springer intro, recap, outro og eftertekster over – manuelt med knappen eller automatisk pr. type.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
+          <h3>Live TV</h3>
+          <p>M3U-lister (URL eller lokal fil), Xtream Codes og Stalker/MAG-portaler med XMLTV-guide. Kanallisten har nummer, logo, aktuel og næste program med fremdrift, og guiden er et samlet programgrid med tidslinje og «Nu»-linje, som i TiviMate. Favoritter og seneste kanaler huskes pr. profil. Live-kanaler afspilles med LIVE-mærke og forrige/næste kanal (Page Up/Page Down). Kilden gemmes kun lokalt.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></svg></div>
+          <h3>Konto, Floppy, Trakt og Simkl</h3>
+          <p>Nuvio-kontoen synkroniserer set-markeringer, Fortsæt, bibliotek, addons og fremskridt. Floppy (egen server og app-token), Trakt (egen API-app, godkendelse på trakt.tv/activate) og Simkl (Client ID, PIN på simkl.com/pin) kan hver især scrobble under afspilning, synkronisere set-historik og vise positioner i Fortsæt. Floppy, Trakt og Simkl synkroniserer automatisk hvert minut – og straks med «Synkroniser nu».</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.4 0 2-.9 2-1.9 0-1.1-.9-1.5-.9-2.4 0-.9.8-1.4 1.7-1.4H17a4 4 0 0 0 4-4c0-4.4-4-8-9-8Z"/><circle cx="7.8" cy="11" r=".9" fill="currentColor" stroke="none"/><circle cx="10.6" cy="7.4" r=".9" fill="currentColor" stroke="none"/><circle cx="15" cy="8" r=".9" fill="currentColor" stroke="none"/></svg></div>
+          <h3>Udseende og sprog</h3>
+          <p>Vælg temaet Gold, Jade eller ArcticBlue, og slå AMOLED-sort til. Appen findes på dansk og engelsk. På dansk har Cinemeta-katalogerne danske navne, og beskrivelser kommer fra dansk Wikipedia eller oversættes automatisk fra engelsk.</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 20h20"/></svg></div>
+          <h3>Systembakke og crash-log</h3>
+          <p>Slå ikonet i systembakken til, og vælg om Luk skal skjule appen i systembakken. Højreklik på ikonet giver «Åbn Nuvio-rust» og «Afslut». Panics og hændelser skrives til <code>crash.log</code>, så fejl er nemme at finde.</p>
+        </article>
+
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="skarmbilleder">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Skærmbilleder</p>
+        <h2>Sådan ser appen ud</h2>
+        <p>Et kig på siderne i Nuvio-rust. Klik på et billede for at forstørre.</p>
+      </div>
+      <div class="gallery">
+        <a class="shot" href="screenshots/home.png" data-caption="Hjem: kataloger fra dine addons og Fortsæt med at se.">
+          <img src="screenshots/home.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Hjem-siden med filmkataloger">
+          <span class="shot-cap"><strong>Hjem</strong>Kataloger fra dine addons og Fortsæt med at se.</span>
+        </a>
+        <a class="shot" href="screenshots/continue.png" data-caption="Fortsæt: alt du er i gang med, med tid tilbage og status.">
+          <img src="screenshots/continue.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Fortsæt-siden med kort for igangværende titler">
+          <span class="shot-cap"><strong>Fortsæt</strong>Alt du er i gang med, med tid tilbage og status.</span>
+        </a>
+        <a class="shot" href="screenshots/detail.png" data-caption="Detalje: sæsoner, afsnit, beskrivelse og fortsæt-linje.">
+          <img src="screenshots/detail.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Detaljesiden for en serie med sæsoner og afsnit">
+          <span class="shot-cap"><strong>Detalje</strong>Sæsoner, afsnit, beskrivelse og fortsæt-linje.</span>
+        </a>
+        <a class="shot" href="screenshots/calendar.png" data-caption="Kalender: kommende afsnit for serier, du følger.">
+          <img src="screenshots/calendar.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Kalender-siden med kommende afsnit">
+          <span class="shot-cap"><strong>Kalender</strong>Kommende afsnit for serier, du følger.</span>
+        </a>
+        <a class="shot" href="screenshots/search.png" data-caption="Søg: find film og serier med gemt søgehistorie.">
+          <img src="screenshots/search.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Søge-siden med søgefelt og resultater">
+          <span class="shot-cap"><strong>Søg</strong>Find film og serier med gemt søgehistorie.</span>
+        </a>
+        <a class="shot" href="screenshots/library.png" data-caption="Bibliotek: dit bibliotek med sortering og rating.">
+          <img src="screenshots/library.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Bibliotek-siden med gemte titler og sortering">
+          <span class="shot-cap"><strong>Bibliotek</strong>Dit bibliotek med sortering og rating.</span>
+        </a>
+        <a class="shot" href="screenshots/settings.png" data-caption="Indstillinger: syv undermenuer til alt fra udseende til tjenester.">
+          <img src="screenshots/settings.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Indstillinger-siden med undermenuer">
+          <span class="shot-cap"><strong>Indstillinger</strong>Syv undermenuer til alt fra udseende til tjenester.</span>
+        </a>
+        <a class="shot" href="screenshots/addons.png" data-caption="Addons: tilføj og administrer addons via manifest-URL.">
+          <img src="screenshots/addons.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Addons-siden med installerede addons">
+          <span class="shot-cap"><strong>Addons</strong>Tilføj og administrer addons via manifest-URL.</span>
+        </a>
+        <a class="shot" href="screenshots/login.png" data-caption="Login: log ind med Nuvio-konto, eller fortsæt som gæst.">
+          <img src="screenshots/login.webp" width="1280" height="830" loading="lazy" decoding="async" alt="Login-siden med Nuvio-konto og gæst">
+          <span class="shot-cap"><strong>Login</strong>Log ind med Nuvio-konto, eller fortsæt som gæst.</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="tastatur">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Tastatur og mus</p>
+        <h2>Genveje, der gør afspilningen hurtig</h2>
+        <p>Tastaturgenvejene i afspilleren virker, uanset om videoen, kontrolbaren eller hovedvinduet har fokus. Mus virker på videoen.</p>
+      </div>
+      <div class="keys-grid">
+        <div class="keys-card">
+          <h3>I afspilleren</h3>
+          <table>
+            <tbody>
+              <tr><td><kbd>Klik</kbd> eller <kbd>Space</kbd></td><td>Play/pause</td></tr>
+              <tr><td>Hold venstre museknap</td><td>Afspil i 2x, mens du holder (kan slås fra i Indstillinger → Afspilning)</td></tr>
+              <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Spring −10 s / +10 s</td></tr>
+              <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>Lydstyrke +5 % / −5 %</td></tr>
+              <tr><td><kbd>M</kbd></td><td>Slå lyd fra/til</td></tr>
+              <tr><td><kbd>N</kbd> eller <kbd>Shift</kbd>+<kbd>N</kbd></td><td>Næste afsnit (søger kilde, ellers streamlisten)</td></tr>
+              <tr><td><kbd>Page Up</kbd> / <kbd>Page Down</kbd></td><td>Live TV: forrige / næste kanal</td></tr>
+              <tr><td><kbd>F</kbd> eller <kbd>Enter</kbd></td><td>Fuldskærm</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Luk afspilleren</td></tr>
+              <tr><td>Højreklik</td><td>Vis kontrolbaren</td></tr>
+              <tr><td>Dobbeltklik</td><td>Fuldskærm</td></tr>
+              <tr><td>Musehjul</td><td>Lydstyrke</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="keys-card">
+          <h3>I hovedvinduet</h3>
+          <table>
+            <tbody>
+              <tr><td><kbd>Esc</kbd></td><td>Tilbage, eller luk afspilleren hvis den er åben</td></tr>
+              <tr><td>Musens sideknapper</td><td>Tilbage / frem</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Åbn Søg med markøren i søgefeltet</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>6</kbd></td><td>Skift side: Hjem, Søg, Bibliotek, Fortsæt, Kalender, Indstillinger</td></tr>
+              <tr><td><kbd>Alt</kbd>+<kbd>←</kbd></td><td>Tilbage</td></tr>
+            </tbody>
+          </table>
+          <h3 class="keys-sub">Kontrolbaren</h3>
+          <ul class="note-list">
+            <li>Vises, når musen bevæger sig over afspilleren – i vindue og fuldskærm, også mens videoen er sat på pause eller over en inaktiv afspiller.</li>
+            <li>Bliver stående, så længe musen er over kontrolbaren eller en menu er åben.</li>
+            <li>Skjules straks, når musen flytter væk fra afspilleren, eller et andet program bliver aktivt. Ellers efter 4 sekunder uden musebevægelse.</li>
+            <li>Knapperne følger med, mens du trækker i vinduets kanter.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="indstillinger">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Indstillinger</p>
+        <h2>Syv undermenuer – ét sted for hver ting</h2>
+        <p>Indstillingssiden er delt op i en liste til venstre, og kun den valgte undermenus kort vises. Valget huskes, til appen lukkes.</p>
+      </div>
+      <div class="settings-grid">
+        <article class="setting">
+          <h3>Udseende</h3>
+          <p>Temaet Gold, Jade eller ArcticBlue og AMOLED-sort. Farverne skifter straks i hovedvinduet.</p>
+        </article>
+        <article class="setting">
+          <h3>Afspilning</h3>
+          <p><strong>Sprog og spor:</strong> lydsprog og undertekstsprog (første og andet valg) i en vælger med alle 79 sprog, søgning og «Vis alle sprog». <strong>Afspiller:</strong> hold-for-hastighed (2x), husk lydforsinkelse, nattilstand (fra, lav, mellem, høj) og ekstern mpv med valgfri sti. <strong>Video:</strong> hardwaredekoding (automatisk, sikker, fra), videoudgang (automatisk, gpu-next, gpu), nedmix til stereo og HDR til skærmen. <strong>GPU til video:</strong> vælg adapter. <strong>Buffer:</strong> 36–768 MB og forudlæsning 10–60 s (standard 192 MB og 30 s; 384–768 MB dækker 4K remux).</p>
+        </article>
+        <article class="setting">
+          <h3>Undertekster</h3>
+          <p>Automatisk undertekstvalg, fjern SDH-markeringer og undertekststil: størrelse (16–28), fed, kant, skygge, baggrundsboks, tekstfarve, kantfarve, lodret placering og skrifttype. Ændringer slår igennem med det samme.</p>
+        </article>
+        <article class="setting">
+          <h3>Afsnit og spring</h3>
+          <p>Næste afsnit-kort og -knap, auto-afspilning med tærskel, «Ser du stadig?» med antal afsnit samt auto-skip af intro, recap og outro.</p>
+        </article>
+        <article class="setting">
+          <h3>Hjem og kalender</h3>
+          <p>Vælg hvilke sektioner der vises på Hjem, og i hvilken rækkefølge. Vælg også om Kalender skal vise Igangværende serier (til) og Bibliotek (fra).</p>
+        </article>
+        <article class="setting">
+          <h3>Tjenester</h3>
+          <p>TMDB API-nøgle (v3) og MDBList API-nøgle gemmes kun lokalt og slår berigelsen til med det samme. Her forbinder du også Floppy, Trakt og Simkl.</p>
+        </article>
+        <article class="setting">
+          <h3>System</h3>
+          <p>Sprog (dansk/engelsk), beskrivelser, systembakke og Om-kortet med version, opdateringsstatus og «Tjek for opdatering».</p>
+        </article>
+        <article class="setting">
+          <h3>Addons og Konto</h3>
+          <p>Egne sider i sidepanelet: tilføj, fjern, slå til/fra, skift rækkefølge og opdater addons via manifest-URL. På Konto ser du serveradressen, logger ind eller ud og skifter server.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="opdatering">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Opdatering</p>
+        <h2>Ny version med ét klik – direkte fra GitHub</h2>
+        <p>Appen henter sine opdateringer fra GitHub-repoet <a href="https://github.com/cronner/nuvio-rust/releases">cronner/nuvio-rust</a>. Det virker både for appen fra installationsprogrammet og den portable exe.</p>
+      </div>
+      <div class="update-grid">
+        <div>
+          <ul class="check-list">
+            <li>Ved opstart tjekker appen GitHub for en ny release.</li>
+            <li>Er der en ny version, vises en bjælke øverst med «Opdater» og «Senere».</li>
+            <li>«Opdater» henter den nye exe fra GitHub, udskifter den og genstarter appen.</li>
+            <li>Om-kortet under <strong>Indstillinger → System</strong> viser version og status, og «Tjek for opdatering» tjekker igen med det samme.</li>
+            <li>Vil du slå opdatering fra, så sæt miljøvariablen <code>NUVIO_DISABLE_UPDATES=1</code>.</li>
+          </ul>
+        </div>
+        <div>
+          <div class="mock-update" aria-hidden="true">
+            <div class="mock-copy">
+              <strong>Ny version 2026.12.3 er klar</strong>
+            </div>
+            <div class="mock-actions">
+              <span class="mock-btn primary">Opdater</span>
+              <span class="mock-btn">Senere</span>
+            </div>
+          </div>
+          <p class="mock-cap">Sådan ser bjælken ud i appen, når en ny version er klar.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="fejlfinding">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Data og fejlfinding</p>
+        <h2>Hvor tingene ligger, og hvad du gør ved fejl</h2>
+        <p>Appen gemmer alt lokalt på din pc og bruger kun internettet til addons, konto, tjenester og opdateringer.</p>
+      </div>
+      <div class="data-grid">
+        <div class="paths card-plain">
+          <h3>Filer og mapper</h3>
+          <dl>
+            <div><dt>Database og indstillinger</dt><dd><code>%APPDATA%\NuvioRust\nuvio.sqlite3</code></dd></div>
+            <div><dt>Cache</dt><dd><code>%LOCALAPPDATA%\NuvioRust\Cache</code></dd></div>
+            <div><dt>Udpakket libmpv</dt><dd><code>%LOCALAPPDATA%\NuvioDesktop\runtime\&lt;version&gt;\libmpv-2.dll</code></dd></div>
+            <div><dt>Crash-log</dt><dd><code>%LOCALAPPDATA%\NuvioRust\crash.log</code></dd></div>
+            <div><dt>Installationsmappe</dt><dd><code>%LOCALAPPDATA%\Programs\Nuvio-rust</code></dd></div>
+          </dl>
+        </div>
+        <div class="faq-list">
+          <details class="faq">
+            <summary>Der er intet billede eller ingen lyd ved afspilning</summary>
+            <div class="faq-body">Tjek GPU-adapter og videoudgang under Indstillinger → Afspilning. Bygger du selv appen, så tjek at <code>libmpv-2.dll</code> blev fundet under bygningen – ellers står der en advarsel fra cargo.</div>
+          </details>
+          <details class="faq">
+            <summary>Appen lukker uventet</summary>
+            <div class="faq-body">Åbn <code>%LOCALAPPDATA%\NuvioRust\crash.log</code> og se den sidste <code>PANIC</code>-blok med fil, linje og backtrace.</div>
+          </details>
+          <details class="faq">
+            <summary>Hjem er tomt</summary>
+            <div class="faq-body">Tjek at der er mindst ét aktivt addon under Indstillinger → Addons. Kataloger og streams kommer fra addons.</div>
+          </details>
+          <details class="faq">
+            <summary>Jeg får ikke en opdatering</summary>
+            <div class="faq-body">Appen henter den seneste publicerede GitHub Release (ikke draft eller prerelease). Tjek at <code>NUVIO_DISABLE_UPDATES</code> ikke er sat, og tryk «Tjek for opdatering» under Indstillinger → System.</div>
+          </details>
+          <details class="faq">
+            <summary>Undertekster mangler, eller de passer ikke til videoen</summary>
+            <div class="faq-body">Undertekst-addons bruges først; ellers hentes OpenSubtitles v3 automatisk. Vælg et andet spor i undertekstmenuen, eller brug Auto Sync til at ramme den rigtige linje.</div>
+          </details>
+          <details class="faq">
+            <summary>Hvad kræver appen?</summary>
+            <div class="faq-body">Windows 10 eller 11 (x64). Ingen administratorrettigheder og ingen separat libmpv-installation. Til eget byg kræves Rust stable (<code>x86_64-pc-windows-msvc</code>), Visual Studio 2022 Build Tools og <code>libs/libmpv-2.dll</code>.</div>
+          </details>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="udvikling">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Udvikling og links</p>
+        <h2>Open source på GitHub</h2>
+        <p>Nuvio-rust er gratis og open source under GPL-3.0-or-later. Koden, ændringsloggen og retningslinjerne ligger på GitHub.</p>
+      </div>
+      <div class="dev-grid">
+        <div class="card-plain link-card">
+          <h3>Find det hele her</h3>
+          <ul class="link-list">
+            <li><a href="https://github.com/cronner/nuvio-rust">Kildekode på GitHub <span aria-hidden="true">→</span></a></li>
+            <li><a href="https://github.com/cronner/nuvio-rust/releases">Releases og ældre versioner <span aria-hidden="true">→</span></a></li>
+            <li><a href="https://github.com/cronner/nuvio-rust/issues">Fejl og ønsker (Issues) <span aria-hidden="true">→</span></a></li>
+            <li><a href="https://github.com/cronner/nuvio-rust/blob/main/CHANGELOG.md">Ændringslog (CHANGELOG.md) <span aria-hidden="true">→</span></a></li>
+            <li><a href="https://github.com/cronner/nuvio-rust/blob/main/AGENTS.md">Udviklerguide (AGENTS.md) <span aria-hidden="true">→</span></a></li>
+            <li><a href="https://github.com/cronner/nuvio-rust/blob/main/LICENSE">Licens (GPL-3.0-or-later) <span aria-hidden="true">→</span></a></li>
+          </ul>
+        </div>
+        <div class="card-plain build-card">
+          <h3>Byg selv</h3>
+          <p>Kræver Rust stable til <code>x86_64-pc-windows-msvc</code>, Visual Studio 2022 Build Tools og <code>libs/libmpv-2.dll</code> (kan hentes fra <a href="https://github.com/shinchiro/mpv-winbuild-cmake">shinchiro/mpv-winbuild-cmake</a>).</p>
+          <pre><code>cargo build --release -p nuvio-desktop
+./target/release/nuvio-rust.exe</code></pre>
+          <p class="small">Vil du bruge en anden libmpv-fil, så sæt <code>NUVIO_EMBED_LIBMPV_PATH</code> til dens sti.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-top">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <img src="assets/icon-64.png" width="30" height="30" alt="">
+          <span>Nuvio-rust</span>
+        </a>
+        <p>Native Windows-klient og afspiller til Nuvio: film, serier og Live TV.</p>
+      </div>
+      <nav class="footer-links" aria-label="Links">
+        <a href="https://github.com/cronner/nuvio-rust">GitHub</a>
+        <a href="https://github.com/cronner/nuvio-rust/releases">Releases</a>
+        <a href="https://github.com/cronner/nuvio-rust/issues">Issues</a>
+        <a href="https://github.com/cronner/nuvio-rust/blob/main/CHANGELOG.md">Ændringslog</a>
+      </nav>
+    </div>
+    <p class="footer-credit">Bygger på <a href="https://github.com/fenixflix1/Nuvio-Rust">fenixflix1/Nuvio-Rust</a> og bruger logik og <code>libmpv-2.dll</code> fra <a href="https://github.com/NuvioMedia/NuvioDesktop">NuvioMedia/NuvioDesktop</a>. Et uafhængigt open source-projekt under GPL-3.0-or-later.</p>
+    <p class="footer-copy">© 2026 cronner · Nuvio-rust</p>
+  </div>
+</footer>
+
+<dialog class="lightbox" id="lightbox" aria-label="Skærmbillede">
+  <div class="lb-bar">
+    <span class="lb-caption"></span>
+    <button type="button" class="lb-close" aria-label="Luk">Luk ×</button>
+  </div>
+  <img src="" alt="">
+</dialog>
+
+<script src="site.js" defer></script>
+</body>
+</html>

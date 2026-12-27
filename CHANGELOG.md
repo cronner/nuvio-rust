@@ -5,6 +5,14 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+### Tilføjet
+
+- **Hjemmeside**: [cronner.github.io/nuvio-rust](https://cronner.github.io/nuvio-rust)
+  samler download af installationsprogram, exe og zip, kom i gang, funktioner,
+  skærmbilleder, tastaturgenveje, indstillinger, opdatering og fejlfinding på
+  ét sted. Siden ligger i `docs/` og udgives med GitHub Pages; versionsnummer
+  og downloadlinks hentes fra seneste GitHub Release.
+
 ## [2026.12.3] - 2026-12-27
 
 ### Tilføjet

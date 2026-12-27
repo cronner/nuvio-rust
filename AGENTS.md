@@ -117,13 +117,20 @@ cargo test --release -p nuvio-desktop tracking     # Trakt/Simkl auth, sync and 
 | `apps/nuvio-desktop/ui/` (rest), `gen/`, `capabilities/`, `tauri*.json` | Legacy Tauri/WebView leftovers (old JS UI, old configs). Not built, not used by the native app. Do not edit |
 | `apps/nuvio-desktop/docs/` | Two old Portuguese notes about mobile parity, not user documentation |
 | `crates/nuvio-*` | Workspace library crates (see below) |
-| `docs/screenshots/` | Screenshots used in README (1280×830 window captures) |
+| `docs/` | GitHub Pages website (https://cronner.github.io/nuvio-rust, served from `main` `/docs`): `index.html`, `style.css`, `site.js`, `assets/`, `fonts/`, `screenshots/` (1280×830 window captures: PNG for README, WebP for the site) |
 | `README.md`, `CHANGELOG.md`, `PLAN.md` | User docs, changelog (Danish, Keep a Changelog), status/ideas |
 | `refs/` | Local reference sources (official Nuvio desktop etc.), ignored by git, not part of the build |
 | `libs/libmpv-2.dll` | Local libmpv DLL for embedding, ignored by git |
 
 `target/`, `dist/`, `refs/`, `libs/*.dll`, `*.sqlite3`, `*.redb`, `*.pdb` and
 the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
+
+The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
+same facts as `README.md`. `docs/index.html` holds static fallback download
+links, sizes, version and date for 2026.12.3; `docs/site.js` replaces them
+with the latest GitHub Release at runtime. Bump the fallback values and asset
+links in `docs/index.html` when a release is cut, and keep `docs/index.html`
+in step with user-facing changes.
 
 ## Architecture
 
