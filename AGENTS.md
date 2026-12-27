@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.4; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.5; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -127,7 +127,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2026.12.4; `docs/site.js` replaces them
+links, sizes, version and date for 2026.12.5; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -1639,14 +1639,20 @@ in step with user-facing changes.
 - Automatic updates come from this project's own GitHub repository
   `cronner/nuvio-rust` (`GITHUB_LATEST_RELEASE_URL` in `updater.rs`). At
   startup `ui_native::run()` calls `spawn_update_check`. A newer release shows
-  `UpdateBar` above every page after login (`update-banner-visible`,
+  `UpdateBar` above every page, also the login page (`update-banner-visible`,
   `update-title-text`, `update-banner-status`, `update-progress`) and the
   status plus buttons in Settings → About (`update-status`,
   `update-can-install`). `Opdater` calls `install_app_update`, which downloads
   the release `.exe`, starts the cmd script that waits for this process,
   replaces the exe and restarts it, and quits the app. `Senere` hides the bar
   for this session (`update-dismissed`); the check button in Settings runs
-  `spawn_update_check` again. `NUVIO_DISABLE_UPDATES=1` disables check and
+  `spawn_update_check` again. A failed check is retried every 30 s while
+  the login page is showing (`UPDATE_RETRY_MS`, `update_retry_at_ms` in
+  `tick`), because logged-out users have no Settings card to retry from;
+  a successful check clears the retry. The login card passes
+  `compact: root.height < 680px` to `LoginView` (tight padding and spacing)
+  so the 52 px update bar and the whole login card fit at the 960x620
+  minimum window. `NUVIO_DISABLE_UPDATES=1` disables check and
   install; Settings then says that automatic updates are disabled and hides
   the check button (`update-enabled`). `NUVIO_UPDATE_API_URL` overrides the
   release API for local tests.

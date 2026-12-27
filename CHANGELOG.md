@@ -5,6 +5,17 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.5] - 2026-12-28
+
+### Rettet
+
+- **Opdateringer på login-skærmen**: bjælken med «Opdater» og «Senere» vises
+  nu også på login-skærmen, så du kan se og hente en ny version uden at
+  logge ind først. Login-kortet bliver mere kompakt, når vinduet er lavt, så
+  alt stadig er synligt ved mindste vinduesstørrelse. Fejler tjekket ved
+  opstart (fx uden netforbindelse), prøver appen igen hvert 30. sekund, mens
+  login-skærmen er åben.
+
 ## [2026.12.4] - 2026-12-27
 
 ### Tilføjet

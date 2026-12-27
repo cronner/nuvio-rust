@@ -119,6 +119,12 @@ const PAGE_CONTINUE: i32 = 8;
 const PAGE_CALENDAR: i32 = 9;
 const PAGE_LIVE: i32 = 10;
 
+/// A failed update check (for example offline at startup) is tried again
+/// after this long while the login page is showing, so a logged-out user
+/// still gets the update bar once the network is back. The Settings card
+/// has its own manual check; a successful check clears the retry.
+const UPDATE_RETRY_MS: u64 = 30_000;
+
 /// Live TV: channel logos are fetched only for this many rows at the top of
 /// the visible list per rebuild (favorites always get one), so a playlist
 /// with thousands of channels does not queue thousands of image downloads.
@@ -4040,6 +4046,8 @@ struct Ctl {
     update_progress: f32,
     update_error: Option<String>,
     update_dismissed: bool,
+    // Epoch ms of the next automatic retry after a failed check (0 = none).
+    update_retry_at_ms: u64,
     // detail
     detail: Option<DetailData>,
     detail_req: Option<(String, String)>,
@@ -7161,6 +7169,7 @@ impl Ctl {
             return;
         }
         self.update_checking = true;
+        self.update_retry_at_ms = 0;
         self.update_error = None;
         self.update_dismissed = false;
         self.refresh_update_ui();
@@ -7178,7 +7187,12 @@ impl Ctl {
                 self.update_error = None;
                 self.update_info = Some(info);
             }
-            Err(e) => self.update_error = Some(e),
+            Err(e) => {
+                self.update_error = Some(e);
+                // Try again later while the login page is showing (tick): a
+                // launch without network must not hide the update bar forever.
+                self.update_retry_at_ms = win::epoch_ms().saturating_add(UPDATE_RETRY_MS);
+            }
         }
         self.refresh_update_ui();
     }
@@ -15604,6 +15618,17 @@ impl Ctl {
                 self.rebuild_home();
             }
         }
+        // A failed update check is retried while the login page is showing:
+        // without login there is no Settings card to start a new check from,
+        // so an offline launch would otherwise never show the update bar.
+        if self.page == PAGE_LOGIN
+            && self.update_retry_at_ms != 0
+            && !self.update_checking
+            && !self.update_busy
+            && win::epoch_ms() >= self.update_retry_at_ms
+        {
+            self.spawn_update_check();
+        }
         self.tick_player();
         if self.player_active && self.player_dur > 10.0 && self.play.is_some() {
             self.save_progress(false);
@@ -15934,6 +15959,7 @@ pub fn run() {
         update_progress: 0.0,
         update_error: None,
         update_dismissed: false,
+        update_retry_at_ms: 0,
         home_sections: HashMap::new(),
         home_loading: false,
         home_loaded: false,

@@ -1669,6 +1669,10 @@ component LoginView inherits Rectangle {
     in property <string> status-text;
     in property <string> error-text;
     in property <bool> busy;
+    // Tight spacing when the window is low (for example the 960x620 minimum
+    // window with the update bar above the login page). Set by AppWindow from
+    // the window height, so it does not depend on this view's layout size.
+    in property <bool> compact;
     callback sign-in();
     callback sign-up();
     callback guest();
@@ -1693,9 +1697,9 @@ component LoginView inherits Rectangle {
         VerticalLayout {
             padding-left: 32px;
             padding-right: 32px;
-            padding-top: 26px;
-            padding-bottom: 26px;
-            spacing: 8px;
+            padding-top: root.compact ? 16px : 26px;
+            padding-bottom: root.compact ? 16px : 26px;
+            spacing: root.compact ? 5px : 8px;
             HorizontalLayout {
                 spacing: 12px;
                 Image {
@@ -2478,7 +2482,7 @@ component CalendarView inherits Rectangle {
     }
 }
 
-// Top bar shown on every page after login when a newer GitHub release exists.
+// Top bar shown on every page, also the login page, when a newer GitHub release exists.
 component UpdateBar inherits Rectangle {
     in property <string> title-text;
     in property <string> status-text;
@@ -8517,19 +8521,39 @@ export component AppWindow inherits Window {
         }
     }
 
-    if (root.page == 0) : LoginView {
-        email <=> root.email;
-        password <=> root.password;
-        server-url <=> root.server-url;
-        status-text: root.login-status;
-        error-text: root.login-error;
-        busy: root.login-busy;
-        sign-in => { root.sign-in(); }
-        sign-up => { root.sign-up(); }
-        guest => { root.guest(); }
-        save-server => { root.save-server(); }
-        reset-server => { root.reset-server(); }
-        lang-toggle => { root.lang-toggle(); }
+    if (root.page == 0) : Rectangle {
+        background: Theme.bg;
+        VerticalLayout {
+            spacing: 0px;
+            if (root.update-banner-visible) : UpdateBar {
+                title-text: root.update-title-text;
+                status-text: root.update-banner-status;
+                progress: root.update-progress;
+                busy: root.update-busy;
+                can-install: root.update-can-install;
+                install => { root.update-install(); }
+                dismiss => { root.update-dismiss(); }
+            }
+            LoginView {
+                vertical-stretch: 1;
+                // The full 600 px login card plus its 32 px margin and the
+                // 52 px update bar need about 684 px window height; below
+                // 680 px LoginView tightens its padding and spacing.
+                compact: root.height < 680px;
+                email <=> root.email;
+                password <=> root.password;
+                server-url <=> root.server-url;
+                status-text: root.login-status;
+                error-text: root.login-error;
+                busy: root.login-busy;
+                sign-in => { root.sign-in(); }
+                sign-up => { root.sign-up(); }
+                guest => { root.guest(); }
+                save-server => { root.save-server(); }
+                reset-server => { root.reset-server(); }
+                lang-toggle => { root.lang-toggle(); }
+            }
+        }
     }
 
     if (root.page != 0) : Rectangle {

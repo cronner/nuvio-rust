@@ -279,7 +279,10 @@ Ctrl+F og Ctrl+1…6 kræver Ctrl uden Alt.
 ## Opdateringer
 
 Appen tjekker GitHub-repoet `cronner/nuvio-rust` for en ny release ved opstart.
-Er der en ny version, viser den en bjælke øverst med "Opdater" og "Senere".
+Er der en ny version, viser den en bjælke øverst på alle sider, også
+login-skærmen, med "Opdater" og "Senere". Fejler tjekket (fx uden
+netforbindelse), prøver appen igen hvert 30. sekund, mens login-skærmen
+er åben.
 Om-kortet under Indstillinger → System viser status og knapper. "Opdater" henter den nye exe,
 udskifter den og genstarter appen. Repoet skal være offentligt, og der skal
 være en publiceret GitHub Release. Ved en ny udgivelse skal versionen i
