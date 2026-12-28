@@ -236,11 +236,16 @@ Sådan laver du en release:
 1. Ret versionsnummeret i `Cargo.toml` under `[workspace.package]` efter
    reglen ovenfor.
 2. Skriv ændringerne i `CHANGELOG.md` under `## [<version>]`.
-3. Byg med `cargo build --release -p nuvio-desktop`, og kør de relevante tests.
-4. Commit og push til `main`.
-5. Opret og push tagget `v<version>`. Workflowet bygger og publicerer releasen
+3. Opdatér versionsnummer og downloadlinks i `docs/index.html`, og opdatér
+   versionen og antallet af unit tests i `AGENTS.md`.
+4. Byg med `cargo build --release -p nuvio-desktop` (det opdaterer også
+   `Cargo.lock`), og kør de relevante tests.
+5. Commit og push til `main`.
+6. Opret og push tagget `v<version>`. Workflowet bygger og publicerer releasen
    med `Nuvio-rust-<version>-windows-x64.exe`, `.zip` og
    `Nuvio-rust-<version>-windows-x64-setup.exe`.
+7. Ret filstørrelserne i `docs/index.html` til størrelsen på de publicerede
+   filer, og push.
 
 ## Tastatur og mus
 
