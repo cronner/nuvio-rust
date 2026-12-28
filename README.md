@@ -51,7 +51,9 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   land, aldersgrænse, status og studie/netværk, instruktør/skaber og
   forfattere, cast med billeder, trailere (åbner i standardbrowseren),
   eksterne vurderinger fra MDBList (og TMDB's egen vurdering, når TMDB er
-  slået til) samt "Mere som dette" og filmserien fra TMDB. En linje viser
+  slået til) samt "Mere som dette" og filmserien fra TMDB. "Mere som dette"
+  og filmserien har hver sin fane på detaljesiden sammen med "Overblik", så
+  de store plakatgitre kun vises, når du vælger fanen. En linje viser
   hvor playback fortsætter (fx "Fortsæt S1E4 · 12 min tilbage"), og hvert
   afsnit har en afkrydsningsknap, så enkelte afsnit kan markeres sete.
   Fortsæt-knappen genoptager samme afsnit som linjen. Sæsonen "Ekstra"

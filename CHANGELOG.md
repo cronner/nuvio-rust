@@ -5,6 +5,17 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.6] - 2026-12-28
+
+### Ændret
+
+- **Faner på detaljesiden**: «Overblik» viser beskrivelsen, vurderinger,
+  afsnit (for serier), trailere og cast, mens «Mere som dette» og filmserien
+  nu har hver sin fane. De store plakatgitre fylder derfor ikke længere siden
+  og skubber ikke afsnittene væk; de vises kun, når du selv vælger fanen.
+  Afsnittene står nu også lige under vurderingerne, før trailere og cast, så
+  du hurtigt kan vælge det, du vil se.
+
 ## [2026.12.5] - 2026-12-28
 
 ### Rettet

@@ -1728,6 +1728,17 @@ fn detail_crew_line(meta: &Value, is_series: bool, lang_en: bool) -> String {
     crew.join(" · ")
 }
 
+/// Detail page tab index: `0` is the details tab and `1..` picks one extra
+/// section ("Mere som dette", collection). Unknown or stale picks clamp to a
+/// valid tab so the page never shows an empty tab.
+fn detail_tab_for(index: i32, sections: usize) -> usize {
+    if index <= 0 {
+        0
+    } else {
+        (index as usize).min(sections)
+    }
+}
+
 /// Formats one MDBList rating as a pill label and value.
 fn detail_rating_pill(
     source: &str,
@@ -3453,6 +3464,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_cancel(t("Annuller", "Cancel"));
     l.set_episodes(t("Afsnit", "Episodes"));
     l.set_no_episodes(t("Ingen afsnit fundet.", "No episodes found."));
+    l.set_detail_tab_overview(t("Overblik", "Overview"));
     l.set_detail_cast(t("Medvirkende", "Cast"));
     l.set_detail_trailers(t("Trailere", "Trailers"));
     l.set_ctx_mark_watched(t("Markér som set", "Mark as watched"));
@@ -4054,6 +4066,8 @@ struct Ctl {
     detail_busy: bool,
     detail_status: String,
     detail_season: usize,
+    // Detail page tab: 0 = details, 1.. = detail_grid.sections index + 1.
+    detail_tab: usize,
     detail_episodes: Vec<EpisodeData>,
     episodes_model: Rc<VecModel<EpisodeItem>>,
     episodes_items: Vec<EpisodeItem>,
@@ -8717,6 +8731,8 @@ impl Ctl {
     /// Resets the extra detail sections (facts, ratings, cast, trailers,
     /// similar titles) when another title is opened.
     fn clear_detail_extras(&mut self) {
+        self.detail_tab = 0;
+        self.app.set_detail_tab(0);
         self.detail_cast_entries.clear();
         self.detail_cast_model.set_vec(Vec::new());
         self.detail_grid.clear();
@@ -8953,7 +8969,9 @@ impl Ctl {
             coll_cards,
             coll_urls,
         );
+        self.detail_tab = detail_tab_for(self.detail_tab as i32, self.detail_grid.sections.len());
         self.app.set_detail_extra_sections(self.detail_grid.model());
+        self.app.set_detail_tab(self.detail_tab as i32);
     }
 
     /// Converts TMDB recommendation/collection entries into poster cards.
@@ -9205,6 +9223,17 @@ impl Ctl {
         if changed && shown {
             self.render_detail_season();
         }
+    }
+
+    /// Switches the detail page tab (`0` = the details tab, `1..` = one extra
+    /// section tab). Out-of-range picks clamp to the nearest valid tab.
+    fn pick_detail_tab(&mut self, index: i32) {
+        let tab = detail_tab_for(index, self.detail_grid.sections.len());
+        if tab == self.detail_tab {
+            return;
+        }
+        self.detail_tab = tab;
+        self.app.set_detail_tab(tab as i32);
     }
 
     fn pick_season(&mut self, index: i32) {
@@ -15911,6 +15940,7 @@ pub fn run() {
     app.set_detail_episodes(ModelRc::from(episodes_model.clone()));
     app.set_detail_cast(ModelRc::from(detail_cast_model.clone()));
     app.set_detail_extra_sections(detail_grid.model());
+    app.set_detail_tab(0);
     app.set_stream_items(ModelRc::from(streams_model.clone()));
     app.set_streams_cats(ModelRc::from(streams_cats_model.clone()));
     app.set_home_sections(home_grid.model());
@@ -16045,6 +16075,7 @@ pub fn run() {
         detail_busy: false,
         detail_status: String::new(),
         detail_season: 0,
+        detail_tab: 0,
         detail_episodes: Vec::new(),
         episodes_model,
         episodes_items: Vec::new(),
@@ -16359,6 +16390,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_detail_season_picked(move |index| {
             guard(|| c.borrow_mut().pick_season(index));
+        });
+        let c = ctl.clone();
+        app.on_detail_tab_picked(move |index| {
+            guard(|| c.borrow_mut().pick_detail_tab(index));
         });
         let c = ctl.clone();
         app.on_detail_episode_picked(move |key| {
@@ -18215,7 +18250,7 @@ mod detail_seasons_tests {
 
 #[cfg(test)]
 mod detail_extras_tests {
-    use super::{detail_crew_line, detail_facts_line, detail_rating_pill};
+    use super::{detail_crew_line, detail_facts_line, detail_rating_pill, detail_tab_for};
     use serde_json::json;
 
     #[test]
@@ -18280,6 +18315,16 @@ mod detail_extras_tests {
         );
         assert_eq!(detail_rating_pill("imdb", 11.0, 10.0, false), None);
         assert_eq!(detail_rating_pill("", 5.0, 10.0, false), None);
+    }
+
+    #[test]
+    fn detail_tab_clamps_to_existing_sections() {
+        assert_eq!(detail_tab_for(-3, 2), 0);
+        assert_eq!(detail_tab_for(0, 2), 0);
+        assert_eq!(detail_tab_for(1, 2), 1);
+        assert_eq!(detail_tab_for(2, 2), 2);
+        assert_eq!(detail_tab_for(3, 2), 2);
+        assert_eq!(detail_tab_for(1, 0), 0);
     }
 }
 

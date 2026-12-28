@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.5; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.6; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -61,7 +61,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 248 unit tests
+cargo test --release --workspace --lib     # 256 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -127,7 +127,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2026.12.5; `docs/site.js` replaces them
+links, sizes, version and date for 2026.12.6; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -1271,13 +1271,29 @@ in step with user-facing changes.
   when MDBList has no TMDB row), cast tiles (`castMembers`, photos loaded through
   `image_for` and patched in `on_image`), trailer buttons (`trailers`;
   YouTube keys validated and opened in the default browser through
-  `on_detail_trailer`) and poster sections "Mere som dette"/"Samling"
+  `on_detail_trailer`) and poster grids "Mere som dette"/"Samling"
   (`tmdbSimilar`/`tmdbCollection` rendered through a `CardGrid` stored in
   `Ctl.detail_grid`; cards use `m|<type>|<id>` keys and open the detail page
-  through `on_card_picked`). Without TMDB the page falls back to the fields
-  Cinemeta already returns: `country`, `director`, `writer` (string or
-  array), `cast` (plain names shown as initial tiles without a role) and
-  `trailers` without names (numbered "Trailer 2", "Trailer 3").
+  through `on_card_picked`). The grids are not part of the details flow:
+  `DetailView` shows fixed tabs under the hero whenever `extra-sections` is
+  non-empty — a `ChoiceChip` "Overblik"/"Overview" (`L.detail-tab-overview`)
+  plus one chip per `extra-sections` title ("Mere som dette", collection
+  name). `tab-index` comes from `AppWindow.detail-tab` (`Ctl.detail_tab`);
+  `tab-picked(index)` -> `AppWindow.detail-tab-picked` ->
+  `Ctl::pick_detail_tab`, which clamps with `detail_tab_for(index, sections)`
+  (0 = details, 1.. = section index + 1). Tab 0 shows the details blocks;
+  for series the episode list follows right after the rating pills, before
+  trailers and cast, so the next episode is near the top; another tab
+  shows only that `SectionView` with
+  `show-header: false` (the tab chip names it), so the poster grids appear
+  only when the user picks them. The tab row stays fixed above the ScrollView
+  and `changed tab-index` sets `detail-scroll.content-y = 0px`, so a tab pick
+  starts at the top of the new content. `clear_detail_extras` resets the tab
+  to 0 and `apply_detail_extras` re-clamps it after rebuilding the sections.
+  Without TMDB the page falls back to the fields Cinemeta already returns:
+  `country`, `director`, `writer` (string or array), `cast` (plain names
+  shown as initial tiles without a role) and `trailers` without names
+  (numbered "Trailer 2", "Trailer 3").
   `open_detail` clears the extras with `clear_detail_extras`.
   `apply_detail` passes the parsed seasons through `detail_visible_seasons`:
   season 0 ("Ekstra"/"Specials") is shown only when `DesktopSettings.show_specials`

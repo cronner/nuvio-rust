@@ -369,6 +369,7 @@ export global L {
     // Detail
     in property <string> episodes: "";
     in property <string> no-episodes: "";
+    in property <string> detail-tab-overview: "";
     in property <string> detail-cast: "";
     in property <string> detail-trailers: "";
     // Context menus (right-click)
@@ -1522,6 +1523,9 @@ component SectionView inherits VerticalLayout {
     // Poster width like the official Nuvio desktop grid (176 px). The cards
     // wrap to the next line, so they never grow when the window is maximized.
     in property <length> poster-w: 176px;
+    // The detail page names extra sections in its tab row, so it hides the
+    // heading above the cards.
+    in property <bool> show-header: true;
     callback card-picked(string);
     callback context-action(string, string);
     // Number of poster cards that fit on one row at the current width.
@@ -1531,7 +1535,7 @@ component SectionView inherits VerticalLayout {
     init => { root.cols-changed(root.cols); }
     changed cols => { root.cols-changed(self.cols); }
     spacing: 12px;
-    HorizontalLayout {
+    if (root.show-header) : HorizontalLayout {
         spacing: 10px;
         Text {
             text: root.section.title;
@@ -2796,7 +2800,11 @@ component DetailView inherits Rectangle {
     in property <[RatingItem]> ratings;
     in property <[PersonItem]> cast;
     in property <[TrailerItem]> trailers;
+    // One poster grid per extra tab (TMDB "Mere som dette", collection).
     in property <[Section]> extra-sections;
+    // 0 = the details tab, 1.. = index in extra-sections + 1. The grids are
+    // only shown when the user picks their tab.
+    in property <int> tab-index: 0;
     callback back();
     callback play();
     callback toggle-library();
@@ -2808,8 +2816,12 @@ component DetailView inherits Rectangle {
     callback trailer-picked(string);
     callback card-picked(string);
     callback card-context-action(string, string);
+    callback tab-picked(int);
 
     background: Theme.bg;
+    // The tab row stays fixed above the ScrollView, so a tab pick resets the
+    // scroll position to the top of the newly shown content.
+    changed tab-index => { detail-scroll.content-y = 0px; }
     VerticalLayout {
         spacing: 0px;
         Rectangle {
@@ -2891,7 +2903,32 @@ component DetailView inherits Rectangle {
                 }
             }
         }
-        ScrollView {
+        if (root.extra-sections.length > 0) : Rectangle {
+            background: Theme.bg;
+            HorizontalLayout {
+                padding-left: 32px;
+                padding-right: 32px;
+                padding-top: 12px;
+                padding-bottom: 4px;
+                spacing: 8px;
+                ChoiceChip {
+                    text: L.detail-tab-overview;
+                    active: root.tab-index == 0;
+                    min-w: 96px;
+                    height: Theme.control-compact;
+                    clicked => { root.tab-picked(0); }
+                }
+                for s[idx] in root.extra-sections : ChoiceChip {
+                    text: s.title;
+                    active: root.tab-index == idx + 1;
+                    min-w: 96px;
+                    height: Theme.control-compact;
+                    clicked => { root.tab-picked(idx + 1); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        detail-scroll := ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding-left: 32px;
@@ -2899,205 +2936,212 @@ component DetailView inherits Rectangle {
                 padding-top: 16px;
                 padding-bottom: 24px;
                 spacing: 14px;
-                if (root.status-text != "") : Text {
-                    text: root.status-text;
-                    color: Theme.accent;
-                    font-size: 13px;
-                    horizontal-alignment: left;
-                }
-                if (root.progress-text != "") : Text {
-                    text: root.progress-text;
-                    color: Theme.accent;
-                    font-size: 13px;
-                    font-weight: 600;
-                    horizontal-alignment: left;
-                }
-                Text {
-                    text: root.overview-text;
-                    color: #C6CAD1;
-                    font-size: 14px;
-                    wrap: word-wrap;
-                    horizontal-alignment: left;
-                    width: 100%;
-                    visible: root.overview-text != "";
-                }
-                if (root.facts-text != "") : Text {
-                    text: root.facts-text;
-                    color: #C6CAD1;
-                    font-size: 13px;
-                    height: 18px;
-                    overflow: elide;
-                    horizontal-alignment: left;
-                    width: 100%;
-                }
-                if (root.crew-text != "") : Text {
-                    text: root.crew-text;
-                    color: Theme.muted;
-                    font-size: 13px;
-                    height: 18px;
-                    overflow: elide;
-                    horizontal-alignment: left;
-                    width: 100%;
-                }
-                if (root.ratings.length > 0) : FlexboxLayout {
-                    spacing: 8px;
-                    flex-wrap: FlexboxLayoutWrap.wrap;
-                    for r in root.ratings : Rectangle {
-                        height: 30px;
-                        border-radius: 6px;
-                        background: #1B1B1F;
-                        border-width: 1px;
-                        border-color: rgba(255, 255, 255, 0.08);
-                        HorizontalLayout {
-                            padding-left: 11px;
-                            padding-right: 11px;
-                            spacing: 6px;
-                            Text {
-                                text: r.label;
-                                color: Theme.muted;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: r.value;
-                                color: Theme.text-strong;
-                                font-size: 12px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-                if (root.trailers.length > 0) : VerticalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: L.detail-trailers;
-                        color: Theme.text-strong;
-                        font-size: 17px;
-                        font-weight: 700;
+                if (root.tab-index == 0) : VerticalLayout {
+                    spacing: 14px;
+                    if (root.status-text != "") : Text {
+                        text: root.status-text;
+                        color: Theme.accent;
+                        font-size: 13px;
                         horizontal-alignment: left;
                     }
-                    FlexboxLayout {
+                    if (root.progress-text != "") : Text {
+                        text: root.progress-text;
+                        color: Theme.accent;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: left;
+                    }
+                    Text {
+                        text: root.overview-text;
+                        color: #C6CAD1;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                        horizontal-alignment: left;
+                        width: 100%;
+                        visible: root.overview-text != "";
+                    }
+                    if (root.facts-text != "") : Text {
+                        text: root.facts-text;
+                        color: #C6CAD1;
+                        font-size: 13px;
+                        height: 18px;
+                        overflow: elide;
+                        horizontal-alignment: left;
+                        width: 100%;
+                    }
+                    if (root.crew-text != "") : Text {
+                        text: root.crew-text;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        height: 18px;
+                        overflow: elide;
+                        horizontal-alignment: left;
+                        width: 100%;
+                    }
+                    if (root.ratings.length > 0) : FlexboxLayout {
                         spacing: 8px;
                         flex-wrap: FlexboxLayoutWrap.wrap;
-                        for tr in root.trailers : GhostButton {
-                            text: tr.label;
-                            icon: Ico.play;
-                            has-icon: true;
-                            height: Theme.control-compact;
-                            clicked => { root.trailer-picked(tr.key); }
-                        }
-                    }
-                }
-                if (root.cast.length > 0) : VerticalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: L.detail-cast;
-                        color: Theme.text-strong;
-                        font-size: 17px;
-                        font-weight: 700;
-                        horizontal-alignment: left;
-                    }
-                    FlexboxLayout {
-                        spacing: 12px;
-                        flex-wrap: FlexboxLayoutWrap.wrap;
-                        for p in root.cast : Rectangle {
-                            width: 124px;
-                            height: 172px;
-                            background: transparent;
-                            VerticalLayout {
+                        for r in root.ratings : Rectangle {
+                            height: 30px;
+                            border-radius: 6px;
+                            background: #1B1B1F;
+                            border-width: 1px;
+                            border-color: rgba(255, 255, 255, 0.08);
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
                                 spacing: 6px;
-                                Rectangle {
-                                    width: 124px;
-                                    height: 124px;
-                                    border-radius: 10px;
-                                    clip: true;
-                                    background: #1B1B1F;
-                                    if (p.has-image) : Image {
-                                        source: p.image;
-                                        width: 100%;
-                                        height: 100%;
-                                        image-fit: cover;
-                                    }
-                                    if (!p.has-image) : Text {
-                                        text: p.initial;
-                                        color: Theme.muted;
-                                        font-size: 30px;
-                                        font-weight: 700;
-                                        width: 100%;
-                                        height: 100%;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
+                                Text {
+                                    text: r.label;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
                                 }
                                 Text {
-                                    text: p.name;
+                                    text: r.value;
                                     color: Theme.text-strong;
                                     font-size: 12px;
                                     font-weight: 600;
-                                    overflow: elide;
-                                    width: 100%;
-                                    horizontal-alignment: left;
+                                    vertical-alignment: center;
                                 }
-                                Text {
-                                    text: p.role;
-                                    color: Theme.muted;
-                                    font-size: 11px;
-                                    overflow: elide;
-                                    width: 100%;
-                                    horizontal-alignment: left;
-                                    visible: p.role != "";
+                            }
+                        }
+                    }
+                    if (root.is-series) : VerticalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: L.episodes;
+                            color: Theme.text-strong;
+                            font-size: 21px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        if (root.season-labels.length > 0) : HorizontalLayout {
+                            spacing: 8px;
+                            for s[index] in root.season-labels : ChoiceChip {
+                                text: s;
+                                active: index == root.season-index;
+                                min-w: 96px;
+                                height: Theme.control-compact;
+                                clicked => { root.season-picked(index); }
+                            }
+                        }
+                        if (root.episodes-loading) : HorizontalLayout {
+                            spacing: 10px;
+                            Spinner { size: 16px; }
+                            Text {
+                                text: L.loading;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if (!root.episodes-loading && root.episodes.length == 0) : Text {
+                            text: L.no-episodes;
+                            color: Theme.muted;
+                            font-size: 14px;
+                            horizontal-alignment: left;
+                        }
+                        EpisodesList {
+                            items: root.episodes;
+                            episode-picked(key) => { root.episode-picked(key); }
+                            episode-watched(key) => { root.episode-watched(key); }
+                            episode-context-action(key, action) => { root.episode-context-action(key, action); }
+                        }
+                    }
+                    if (root.trailers.length > 0) : VerticalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: L.detail-trailers;
+                            color: Theme.text-strong;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            for tr in root.trailers : GhostButton {
+                                text: tr.label;
+                                icon: Ico.play;
+                                has-icon: true;
+                                height: Theme.control-compact;
+                                clicked => { root.trailer-picked(tr.key); }
+                            }
+                        }
+                    }
+                    if (root.cast.length > 0) : VerticalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: L.detail-cast;
+                            color: Theme.text-strong;
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                        }
+                        FlexboxLayout {
+                            spacing: 12px;
+                            flex-wrap: FlexboxLayoutWrap.wrap;
+                            for p in root.cast : Rectangle {
+                                width: 124px;
+                                height: 172px;
+                                background: transparent;
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Rectangle {
+                                        width: 124px;
+                                        height: 124px;
+                                        border-radius: 10px;
+                                        clip: true;
+                                        background: #1B1B1F;
+                                        if (p.has-image) : Image {
+                                            source: p.image;
+                                            width: 100%;
+                                            height: 100%;
+                                            image-fit: cover;
+                                        }
+                                        if (!p.has-image) : Text {
+                                            text: p.initial;
+                                            color: Theme.muted;
+                                            font-size: 30px;
+                                            font-weight: 700;
+                                            width: 100%;
+                                            height: 100%;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: p.name;
+                                        color: Theme.text-strong;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                        width: 100%;
+                                        horizontal-alignment: left;
+                                    }
+                                    Text {
+                                        text: p.role;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                        width: 100%;
+                                        horizontal-alignment: left;
+                                        visible: p.role != "";
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                for s in root.extra-sections : SectionView {
-                    section: s;
-                    poster-w: 176px;
-                    card-picked(key) => { root.card-picked(key); }
-                    context-action(k, a) => { root.card-context-action(k, a); }
-                }
-                if (root.is-series) : VerticalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: L.episodes;
-                        color: Theme.text-strong;
-                        font-size: 21px;
-                        font-weight: 700;
-                        horizontal-alignment: left;
-                    }
-                    if (root.season-labels.length > 0) : HorizontalLayout {
-                        spacing: 8px;
-                        for s[index] in root.season-labels : ChoiceChip {
-                            text: s;
-                            active: index == root.season-index;
-                            min-w: 96px;
-                            height: Theme.control-compact;
-                            clicked => { root.season-picked(index); }
-                        }
-                    }
-                    if (root.episodes-loading) : HorizontalLayout {
-                        spacing: 10px;
-                        Spinner { size: 16px; }
-                        Text {
-                            text: L.loading;
-                            color: Theme.muted;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                        }
-                    }
-                    if (!root.episodes-loading && root.episodes.length == 0) : Text {
-                        text: L.no-episodes;
-                        color: Theme.muted;
-                        font-size: 14px;
-                        horizontal-alignment: left;
-                    }
-                    EpisodesList {
-                        items: root.episodes;
-                        episode-picked(key) => { root.episode-picked(key); }
-                        episode-watched(key) => { root.episode-watched(key); }
-                        episode-context-action(key, action) => { root.episode-context-action(key, action); }
+                for s[idx] in root.extra-sections : VerticalLayout {
+                    spacing: 0px;
+                    if (root.tab-index == idx + 1) : SectionView {
+                        section: s;
+                        poster-w: 176px;
+                        show-header: false;
+                        card-picked(key) => { root.card-picked(key); }
+                        context-action(k, a) => { root.card-context-action(k, a); }
                     }
                 }
             }
@@ -8228,6 +8272,7 @@ export component AppWindow inherits Window {
     in property <[PersonItem]> detail-cast;
     in property <[TrailerItem]> detail-trailers;
     in property <[Section]> detail-extra-sections;
+    in property <int> detail-tab;
     // streams
     in property <string> streams-heading;
     in property <string> streams-sub;
@@ -8420,6 +8465,7 @@ export component AppWindow inherits Window {
     callback detail-toggle-library();
     callback detail-toggle-watched();
     callback detail-season-picked(int);
+    callback detail-tab-picked(int);
     callback detail-episode-picked(string);
     callback detail-episode-watched(string);
     callback detail-trailer-picked(string);
@@ -8724,6 +8770,7 @@ export component AppWindow inherits Window {
                 is-series: root.detail-is-series;
                 season-labels: root.detail-seasons;
                 season-index: root.detail-season-index;
+                tab-index: root.detail-tab;
                 episodes: root.detail-episodes;
                 episodes-loading: root.detail-episodes-loading;
                 facts-text: root.detail-facts;
@@ -8737,6 +8784,7 @@ export component AppWindow inherits Window {
                 toggle-library => { root.detail-toggle-library(); }
                 toggle-watched => { root.detail-toggle-watched(); }
                 season-picked(index) => { root.detail-season-picked(index); }
+                tab-picked(index) => { root.detail-tab-picked(index); }
                 episode-picked(key) => { root.detail-episode-picked(key); }
                 episode-watched(key) => { root.detail-episode-watched(key); }
                 episode-context-action(key, action) => { root.episode-context-action(key, action); }
