@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.7; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.8; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -61,7 +61,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 284 unit tests
+cargo test --release --workspace --lib     # 288 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -127,7 +127,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2026.12.7; `docs/site.js` replaces them
+links, sizes, version and date for 2026.12.8; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -1197,6 +1197,17 @@ in step with user-facing changes.
   `sync_state/official_ignored_json` so older official local copies do not
   bring them back; official activity newer than the removal still wins.
   Official `isCompleted` entries without a duration count as finished.
+  Cards for the same title saved under different content ids (for example a
+  `tmdb:` entry from sync and an IMDb `tt` entry from the library/catalog)
+  collapse into one card: `apply_cw_meta_fields` stores the meta `id` in
+  `detail_id`, `cached_tmdb_imdb` fills it from the cached `tmdb_imdb_v2`
+  mapping when `/meta` is not cached yet, and `build_continue_slots` keeps the
+  newest in-progress card per `detail_id` and lets only a newer finished seed
+  replace it. The backend and `ui_native.rs` share `continue_key` for the
+  `cw|…` key. A background progress metadata update that changes the card list
+  emits `home:continue-watching-plan` with `seeds_pending`, and `CwPlanDto`
+  applies both fields so the duplicate card is removed without a manual
+  refresh.
 - `start_continue_watching` in `lib.rs` resolves card meta by id. For a
   `tmdb:<id>` content id (synced from other devices) no addon cache matches,
   so `resolve_tmdb_imdb` maps it to an IMDb id: TMDB API with
@@ -1475,7 +1486,10 @@ in step with user-facing changes.
   `settings-sec-system`. Every sub-page starts with a short comment in the
   `app.slint` source (Danish/English name and what it holds). The next-episode
   switch is `L.next-episode-label` ("Foreslå næste afsnit"/"Suggest next
-  episode") inside the "Næste afsnit" card.
+  episode") inside the "Næste afsnit" card. The Video card's hardware
+  decoding and video output chip groups each have a muted explanation note
+  (`L.video-hwdec-note`, `L.video-output-note`) that says what Automatisk,
+  Sikker, Fra, gpu-next and gpu do.
 - Sidebar (`AppSidebar` in `app.slint`): always the 68 px icon rail
   (`Theme.sidebar-rail`), like the official Nuvio desktop sidebar
   (`refs/nuvio-desktop-ref` `DesktopHoverSidebar`: the content always starts

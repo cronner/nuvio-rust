@@ -149,7 +149,11 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   beskrivelser (dansk/engelsk).
 - **Video**: under Indstillinger → Afspilning vælger du hardwaredekoding
   (automatisk, sikker, fra), videoudgang (automatisk, gpu-next, gpu) og "HDR
-  til skærmen". Video, GPU til video, nattilstand, nedmix og undertekstvalg
+  til skærmen". Under hardwaredekoding står der, hvad valgene gør: Automatisk
+  vælger den bedste metode, Sikker bruger kun kendte, sikre metoder, og Fra
+  afspiller alt i software. Under videoudgang står der, at gpu-next er nyere
+  og giver bedst HDR og farver, mens gpu er ældre og virker på flere
+  grafikkort. Video, GPU til video, nattilstand, nedmix og undertekstvalg
   gælder næste afspilning.
 - **Indstillinger**: indstillingerne er delt op i syv undermenuer i en liste
   til venstre: Udseende og sprog, Afspilning, Undertekster, Afsnit og spring,

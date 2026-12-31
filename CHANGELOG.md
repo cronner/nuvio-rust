@@ -5,6 +5,23 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.8] - 2026-12-31
+
+### Tilføjet
+
+- **Video-forklaringer**: under Indstillinger → Afspilning → Video står der
+  nu en kort forklaring under hardwaredekoding og videoudgang. For
+  hardwaredekoding forklares Automatisk, Sikker (kun kendte, sikre metoder) og
+  Fra (alt i software). For videoudgang forklares gpu-next (nyere med bedst
+  HDR-støtte), gpu (ældre og virker på flere grafikkort) og Automatisk.
+
+### Rettet
+
+- **Fortsæt**: samme serie eller film gemt under to forskellige id'er (fx
+  `tmdb:` og `tt`) vises nu som ét kort i stedet for to ens kort. Det gælder
+  både igangværende afsnit og «Næste»/«Set»-kort, så fx samme afsnit ikke
+  står to gange.
+
 ## [2026.12.7] - 2026-12-31
 
 ### Tilføjet

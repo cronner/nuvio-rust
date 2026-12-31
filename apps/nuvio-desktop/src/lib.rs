@@ -2041,6 +2041,14 @@ fn apply_cw_meta_fields(card: &mut ContinueWatchingCard, meta: &Value) -> Option
     if let Some(name) = meta.get("name").and_then(|v| v.as_str()) {
         card.title = name.to_string();
     }
+    if let Some(id) = meta
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        card.detail_id = id.to_string();
+    }
     card.poster = meta
         .get("poster")
         .and_then(|v| v.as_str())
@@ -2755,16 +2763,115 @@ fn continue_progress_media_type(e: &WatchProgressSyncEntry) -> &str {
     }
 }
 
+/// Identity used to merge Continue cards that describe the same title.
+/// Progress cards switch to the resolved meta id (`detail_id`) once `/meta`
+/// is known, so a `tmdb:` card and an IMDb card for the same show collapse
+/// into one card.
+fn cw_card_identity(card: &ContinueWatchingCard) -> &str {
+    let detail = card.detail_id.trim();
+    if detail.is_empty() {
+        card.content_id.trim()
+    } else {
+        detail
+    }
+}
+
+/// IMDb id for a `tmdb:` content id from the cached TMDB→IMDb mapping.
+/// Lets the first Continue snapshot merge a `tmdb:` card with the same
+/// title's IMDb card before `/meta` is available.
+fn cached_tmdb_imdb(cache: &CacheStore, content_id: &str, content_type: &str) -> Option<String> {
+    let tmdb = tmdb_numeric_id(content_id)?;
+    let kind = if content_type == "movie" {
+        "movie"
+    } else {
+        "tv"
+    };
+    let raw = cache
+        .peek(&format!("tmdb_imdb_v2:{kind}:{tmdb}"))
+        .ok()
+        .flatten()?;
+    let id = String::from_utf8(raw).ok()?;
+    id.starts_with("tt").then_some(id)
+}
+
+/// Shared `cw|…` key for a Continue card. The backend uses it to detect a
+/// changed card list and `ui_native.rs` keys `cw_by_key` with it.
+pub(crate) fn continue_key(
+    content_id: &str,
+    video_id: &str,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> String {
+    format!(
+        "cw|{}|{}|{}|{}",
+        content_id,
+        video_id,
+        season.map(|v| v.to_string()).unwrap_or_default(),
+        episode.map(|v| v.to_string()).unwrap_or_default()
+    )
+}
+
+fn continue_slot_key(card: &ContinueWatchingCard) -> String {
+    continue_key(&card.content_id, &card.video_id, card.season, card.episode)
+}
+
+/// Payload items for `home:continue-watching-plan`.
+fn continue_plan_items(slots: &[(i64, String, ContinueWatchingCard)]) -> Vec<Value> {
+    slots
+        .iter()
+        .enumerate()
+        .map(|(order, (_, _, card))| serde_json::json!({ "order": order, "card": card }))
+        .collect()
+}
+
 /// Orders the Continue slots: in-progress cards plus the resolved Next Up
 /// (max `NEXT_UP_LIMIT`) and finished (max `FINISHED_LIMIT`) seed cards,
-/// newest first with the content id as tie-breaker.
+/// newest first with the content id as tie-breaker. Cards for the same title
+/// under different content ids (for example `tmdb:` and `tt`) merge into one:
+/// the newest in-progress card wins, and a finished seed only replaces it when
+/// the seed is newer.
 fn build_continue_slots(
     progress: &[(i64, String, ContinueWatchingCard)],
     seeds: &[Option<ResolvedSeed>],
 ) -> Vec<(i64, String, ContinueWatchingCard)> {
+    // Keep the newest in-progress card per title identity.
+    let mut progress_cards: Vec<(i64, String, ContinueWatchingCard)> = progress.to_vec();
+    progress_cards.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| (b.2.season, b.2.episode).cmp(&(a.2.season, a.2.episode)))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut seen_progress: HashSet<String> = HashSet::new();
+    progress_cards.retain(|(_, _, card)| seen_progress.insert(cw_card_identity(card).to_string()));
+
+    // Keep the furthest seed card per title identity.
+    let mut seed_cards: Vec<&ResolvedSeed> = seeds.iter().flatten().collect();
+    seed_cards.sort_by(|a, b| {
+        (b.card.season, b.card.episode)
+            .cmp(&(a.card.season, a.card.episode))
+            .then_with(|| b.done.cmp(&a.done))
+            .then_with(|| b.card.seed_at.cmp(&a.card.seed_at))
+            .then_with(|| a.card.content_id.cmp(&b.card.content_id))
+    });
+    let mut seen_seeds: HashSet<String> = HashSet::new();
+    seed_cards.retain(|resolved| seen_seeds.insert(cw_card_identity(&resolved.card).to_string()));
+
+    // An in-progress card keeps the slot and drops the seed card for the same
+    // title unless the finished seed is newer than the in-progress progress.
+    let progress_at: HashMap<String, i64> = progress_cards
+        .iter()
+        .map(|(at, _, card)| (cw_card_identity(card).to_string(), *at))
+        .collect();
     let mut next_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
     let mut finished_cards: Vec<(i64, ContinueWatchingCard)> = Vec::new();
-    for resolved in seeds.iter().flatten() {
+    for resolved in seed_cards {
+        let id = cw_card_identity(&resolved.card);
+        if progress_at
+            .get(id)
+            .is_some_and(|&at| at >= resolved.card.seed_at)
+        {
+            continue;
+        }
         let item = (resolved.sort_at, resolved.card.clone());
         if resolved.done {
             finished_cards.push(item);
@@ -2782,7 +2889,20 @@ fn build_continue_slots(
             .then_with(|| a.1.content_id.cmp(&b.1.content_id))
     });
     finished_cards.truncate(FINISHED_LIMIT);
-    let mut slots: Vec<(i64, String, ContinueWatchingCard)> = progress.to_vec();
+
+    // A newer finished seed replaces the older in-progress card for the same
+    // title once both survived the limits above.
+    let mut suppressed_progress: HashSet<String> = HashSet::new();
+    for (_, card) in next_cards.iter().chain(finished_cards.iter()) {
+        let id = cw_card_identity(card);
+        if progress_at.contains_key(id) {
+            suppressed_progress.insert(id.to_string());
+        }
+    }
+    let mut slots: Vec<(i64, String, ContinueWatchingCard)> = progress_cards
+        .into_iter()
+        .filter(|(_, _, card)| !suppressed_progress.contains(cw_card_identity(card)))
+        .collect();
     for (at, card) in next_cards.into_iter().chain(finished_cards) {
         slots.push((at, card.content_id.clone(), card));
     }
@@ -3463,16 +3583,20 @@ async fn start_continue_watching(
                 // The UI shows its loading text while the title is empty.
                 None => card.title.clear(),
             }
+            if card.detail_id.trim() == card.content_id.trim()
+                && let Some(imdb) =
+                    cached_tmdb_imdb(&cache_store, &card.content_id, &card.content_type)
+            {
+                card.detail_id = imdb;
+            }
+            // Keep the resolved meta id on the job base too, so a failed
+            // background lookup cannot put the raw `tmdb:` id back.
+            let mut base = item.base.clone();
+            base.detail_id = card.detail_id.clone();
             let job = match cached {
                 Some((_, true)) => None,
-                Some((_, false)) => Some(ProgressJob {
-                    base: item.base.clone(),
-                    stale: true,
-                }),
-                None => Some(ProgressJob {
-                    base: item.base.clone(),
-                    stale: false,
-                }),
+                Some((_, false)) => Some(ProgressJob { base, stale: true }),
+                None => Some(ProgressJob { base, stale: false }),
             };
             progress_cards.push((item.entry.last_watched, item.entry.content_id.clone(), card));
             if let Some(job) = job {
@@ -3524,6 +3648,10 @@ async fn start_continue_watching(
         // background jobs fill cards in place (or send one replan when seed
         // results changed the list).
         let slots = build_continue_slots(&progress_cards, &seed_results);
+        let mut last_layout: Vec<String> = slots
+            .iter()
+            .map(|(_, _, card)| continue_slot_key(card))
+            .collect();
         for (order, (_, _, card)) in slots.iter().enumerate() {
             app.emit(
                 "home:continue-watching-item",
@@ -3618,10 +3746,25 @@ async fn start_continue_watching(
                         && progress_cards[idx].2 != card
                     {
                         progress_cards[idx].2 = card.clone();
-                        app.emit(
-                            "home:continue-watching-update",
-                            serde_json::json!({ "gen": run_id, "card": card }),
-                        );
+                        let slots = build_continue_slots(&progress_cards, &seed_results);
+                        let layout: Vec<String> =
+                            slots.iter().map(|(_, _, c)| continue_slot_key(c)).collect();
+                        if layout != last_layout {
+                            last_layout = layout;
+                            app.emit(
+                                "home:continue-watching-plan",
+                                serde_json::json!({
+                                    "gen": run_id,
+                                    "seeds_pending": seeds_left > 0,
+                                    "items": continue_plan_items(&slots),
+                                }),
+                            );
+                        } else {
+                            app.emit(
+                                "home:continue-watching-update",
+                                serde_json::json!({ "gen": run_id, "card": card }),
+                            );
+                        }
                     }
                 }
                 joined = seed_tasks.join_next(), if !seed_tasks.is_empty() => {
@@ -3634,16 +3777,17 @@ async fn start_continue_watching(
                     if seeds_left == 0 {
                         if seeds_changed {
                             let slots = build_continue_slots(&progress_cards, &seed_results);
-                            let items: Vec<Value> = slots
+                            last_layout = slots
                                 .iter()
-                                .enumerate()
-                                .map(|(order, (_, _, card))| {
-                                    serde_json::json!({ "order": order, "card": card })
-                                })
+                                .map(|(_, _, card)| continue_slot_key(card))
                                 .collect();
                             app.emit(
                                 "home:continue-watching-plan",
-                                serde_json::json!({ "gen": run_id, "items": items }),
+                                serde_json::json!({
+                                    "gen": run_id,
+                                    "seeds_pending": false,
+                                    "items": continue_plan_items(&slots),
+                                }),
                             );
                         }
                         app.emit(
@@ -9959,6 +10103,124 @@ mod continue_tests {
         assert_eq!(ids.last(), Some(&"fin01"));
         assert!(!ids.contains(&"tt04"));
         assert!(!ids.contains(&"fin00"));
+    }
+
+    #[test]
+    fn cached_tmdb_mapping_resolves_the_detail_id_early() {
+        let dir = temp_dir("cw-tmdb-map");
+        let cache = CacheStore::open(dir.join("cache.redb")).unwrap();
+        cache
+            .set("tmdb_imdb_v2:tv:273207", b"tt33539520", Some(60))
+            .unwrap();
+        cache.set("tmdb_imdb_v2:movie:99", b"-", Some(60)).unwrap();
+        assert_eq!(
+            cached_tmdb_imdb(&cache, "tmdb:273207", "series").as_deref(),
+            Some("tt33539520")
+        );
+        assert_eq!(cached_tmdb_imdb(&cache, "tmdb:273207", "movie"), None);
+        assert_eq!(cached_tmdb_imdb(&cache, "tmdb:99", "movie"), None);
+        assert_eq!(cached_tmdb_imdb(&cache, "tt33539520", "series"), None);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cw_meta_sets_the_resolved_detail_id() {
+        let mut card = continue_progress_base_card(&episode_entry(
+            "tmdb:273207",
+            1,
+            1,
+            917_000,
+            3_442_000,
+            1_000,
+        ));
+        assert_eq!(card.detail_id, "tmdb:273207");
+        let meta = serde_json::json!({
+            "id": "tt33539520",
+            "name": "Neagley",
+            "poster": "p",
+            "videos": [
+                { "id": "tt33539520:1:1", "season": 1, "episode": 1, "title": "L Train" }
+            ]
+        });
+        apply_cw_meta_cached(&mut card, &meta);
+        assert_eq!(card.detail_id, "tt33539520");
+        assert_eq!(card.title, "Neagley");
+        assert_eq!(card.episode_title.as_deref(), Some("L Train"));
+    }
+
+    fn progress_cw_card(
+        cid: &str,
+        detail_id: &str,
+        season: i32,
+        episode: i32,
+        at: i64,
+    ) -> (i64, String, ContinueWatchingCard) {
+        let mut card = continue_progress_base_card(&episode_entry(
+            cid, season, episode, 917_000, 3_442_000, at,
+        ));
+        card.title = "Neagley".to_string();
+        card.detail_id = detail_id.to_string();
+        (at, cid.to_string(), card)
+    }
+
+    fn next_cw_seed(
+        cid: &str,
+        detail_id: &str,
+        season: i32,
+        episode: i32,
+        sort_at: i64,
+        seed_at: i64,
+    ) -> ResolvedSeed {
+        let mut card =
+            continue_progress_base_card(&episode_entry(cid, season, episode, 0, 0, sort_at));
+        card.detail_id = detail_id.to_string();
+        card.kind = "next".to_string();
+        card.seed_at = seed_at;
+        ResolvedSeed {
+            sort_at,
+            done: false,
+            card,
+        }
+    }
+
+    #[test]
+    fn continue_slots_merge_progress_cards_for_same_title_under_two_ids() {
+        // Same show saved as tmdb: and tt: both resolve to meta id
+        // tt33539520. Only the newest card stays visible.
+        let progress = vec![
+            progress_cw_card("tmdb:273207", "tt33539520", 1, 1, 1_000),
+            progress_cw_card("tt33539520", "tt33539520", 1, 1, 2_000),
+        ];
+        let slots = build_continue_slots(&progress, &[]);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].2.content_id, "tt33539520");
+        assert_eq!(slots[0].2.season, Some(1));
+        assert_eq!(slots[0].2.episode, Some(1));
+        // Different meta ids stay separate even when the title is the same.
+        let other = vec![
+            progress_cw_card("tt1", "tt1", 1, 1, 1_000),
+            progress_cw_card("tt2", "tt2", 1, 1, 2_000),
+        ];
+        assert_eq!(build_continue_slots(&other, &[]).len(), 2);
+    }
+
+    #[test]
+    fn continue_slots_compare_progress_and_seed_across_content_ids() {
+        // Older progress under tmdb: is replaced by a newer finished seed
+        // under the IMDb id (the seed card shows the next episode).
+        let progress = vec![progress_cw_card("tmdb:273207", "tt33539520", 1, 1, 1_000)];
+        let seed = next_cw_seed("tt33539520", "tt33539520", 1, 2, 2_000, 2_000);
+        let slots = build_continue_slots(&progress, &[Some(seed.clone())]);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].2.kind, "next");
+        assert_eq!(slots[0].2.episode, Some(2));
+        // Newer progress keeps the progress card and drops the older seed.
+        let progress = vec![progress_cw_card("tt33539520", "tt33539520", 1, 1, 3_000)];
+        let slots = build_continue_slots(&progress, &[Some(seed)]);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].2.kind, "progress");
+        assert_eq!(slots[0].2.episode, Some(1));
     }
 
     #[test]

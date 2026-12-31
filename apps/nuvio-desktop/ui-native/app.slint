@@ -482,9 +482,11 @@ export global L {
     in property <string> video-hwdec-auto: "";
     in property <string> video-hwdec-safe: "";
     in property <string> video-hwdec-off: "";
+    in property <string> video-hwdec-note: "";
     in property <string> video-output-label: "";
     in property <string> video-output-gpu-next: "";
     in property <string> video-output-gpu: "";
+    in property <string> video-output-note: "";
     in property <string> video-downmix-label: "";
     in property <string> video-downmix-note: "";
     in property <string> video-hdr-label: "";
@@ -4494,6 +4496,14 @@ component SettingsView inherits Rectangle {
                                     }
                                 }
                                 Text {
+                                    text: L.video-hwdec-note;
+                                    color: Theme.muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                                Text {
                                     text: L.video-output-label;
                                     color: Theme.text;
                                     font-size: 13px;
@@ -4520,6 +4530,14 @@ component SettingsView inherits Rectangle {
                                         min-w: 104px;
                                         clicked => { root.video-output-picked("gpu"); }
                                     }
+                                }
+                                Text {
+                                    text: L.video-output-note;
+                                    color: Theme.muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
                                 }
                                 Rectangle {
                                     border-radius: Theme.radius-control;

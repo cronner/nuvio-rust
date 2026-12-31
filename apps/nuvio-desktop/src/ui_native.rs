@@ -532,6 +532,9 @@ struct CwPlanDto {
     #[serde(rename = "gen", default)]
     run_id: u64,
     items: Vec<CwPlanItemDto>,
+    /// True while finished-series seeds are still resolving in the background.
+    #[serde(default)]
+    seeds_pending: bool,
 }
 
 #[derive(Deserialize)]
@@ -3800,9 +3803,17 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_video_hwdec_auto(t("Automatisk", "Automatic"));
     l.set_video_hwdec_safe(t("Sikker", "Safe"));
     l.set_video_hwdec_off(t("Fra", "Off"));
+    l.set_video_hwdec_note(t(
+        "Automatisk vælger den bedste metode. Sikker bruger kun kendte, sikre metoder. Fra afspiller alt i software.",
+        "Automatic picks the best method. Safe uses only known, safe methods. Off plays everything in software.",
+    ));
     l.set_video_output_label(t("Videoudgang", "Video output"));
     l.set_video_output_gpu_next(t("gpu-next", "gpu-next"));
     l.set_video_output_gpu(t("gpu", "gpu"));
+    l.set_video_output_note(t(
+        "gpu-next er nyere og giver bedst HDR og farver. gpu er ældre og virker på flere grafikkort. Automatisk prøver gpu-next først og bruger gpu som reserve.",
+        "gpu-next is newer and gives the best HDR and colors. gpu is older and works on more graphics cards. Automatic tries gpu-next first and falls back to gpu.",
+    ));
     l.set_video_downmix_label(t("Nedmix til stereo", "Downmix to stereo"));
     l.set_video_downmix_note(t(
         "Mixer alle lydspor ned til to kanaler (stereo). Gælder næste afspilning.",
@@ -4589,13 +4600,7 @@ fn section_poster(sec: &SectionDto) -> Option<String> {
 }
 
 fn cw_key(card: &CwCardDto) -> String {
-    format!(
-        "cw|{}|{}|{}|{}",
-        card.content_id,
-        card.video_id,
-        card.season.map(|v| v.to_string()).unwrap_or_default(),
-        card.episode.map(|v| v.to_string()).unwrap_or_default()
-    )
+    crate::continue_key(&card.content_id, &card.video_id, card.season, card.episode)
 }
 
 /// Detail page target for a Continue card: the addon media type
@@ -5581,7 +5586,7 @@ impl Ctl {
         if plan.run_id != self.cw_gen || self.cw_pending {
             return;
         }
-        self.cw_seeds_pending = false;
+        self.cw_seeds_pending = plan.seeds_pending;
         let mut next = BTreeMap::new();
         for item in plan.items {
             next.insert(item.order, item.card);
