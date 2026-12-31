@@ -436,7 +436,7 @@ async fn download_update_to(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Erro durante download: {e}"))?
+        .map_err(|e| format!("Error downloading update: {e}"))?
     {
         if head.len() < 16 {
             let take = (16 - head.len()).min(chunk.len());
@@ -551,7 +551,7 @@ pub async fn download_and_install_update(
 
         Command::new(&appimage_path)
             .spawn()
-            .map_err(|e| format!("Atualizado, mas falhou ao reiniciar AppImage: {e}"))?;
+            .map_err(|e| format!("Updated, but restarting the AppImage failed: {e}"))?;
         Ok(())
     }
 
@@ -623,8 +623,8 @@ pub async fn download_and_install_update(
 
     #[cfg(target_os = "android")]
     {
-        // O APK fica no cache do app porque o instalador do sistema só lê o
-        // arquivo depois que o intent é aceito (FileProvider no manifest).
+        // The APK stays in the app cache because the system installer only reads
+        // the file after the intent is accepted (FileProvider in the manifest).
         let updates_dir = cache_dir.join("updates");
         let apk_path = updates_dir.join("nuvio-update.apk");
         let meta_path = updates_dir.join("nuvio-update.meta");

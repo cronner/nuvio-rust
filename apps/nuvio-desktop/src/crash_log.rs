@@ -83,7 +83,7 @@ pub fn install() {
         previous(info);
     }));
     note(&format!(
-        "sessao iniciada - Nuvio-rust {} ({} {}), pid {} - log em {}",
+        "session started - Nuvio-rust {} ({} {}), pid {} - log at {}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -95,7 +95,7 @@ pub fn install() {
 /// Appends a breadcrumb line. Used around risky native calls (libmpv, overlay).
 pub fn note(context: &str) {
     let thread = std::thread::current();
-    let name = thread.name().unwrap_or("sem-nome");
+    let name = thread.name().unwrap_or("unnamed");
     let entry = format!("[{}] [{name}] {context}\n", timestamp());
     append(&entry);
 }
@@ -105,20 +105,20 @@ fn write_panic(info: &std::panic::PanicHookInfo<'_>) {
         return;
     }
     let thread = std::thread::current();
-    let name = thread.name().unwrap_or("sem-nome");
+    let name = thread.name().unwrap_or("unnamed");
     let location = info
         .location()
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-        .unwrap_or_else(|| "desconhecido".to_string());
+        .unwrap_or_else(|| "unknown".to_string());
     let backtrace = std::backtrace::Backtrace::force_capture();
     let entry = format!(
         "===== {} =====\n\
-         tipo: PANIC\n\
-         versao: {}\n\
-         so: {} / {}\n\
+         kind: PANIC\n\
+         version: {}\n\
+         os: {} / {}\n\
          thread: {name}\n\
-         local: {location}\n\
-         mensagem: {}\n\
+         location: {location}\n\
+         message: {}\n\
          backtrace:\n{backtrace}\n\n",
         timestamp(),
         env!("CARGO_PKG_VERSION"),
@@ -137,7 +137,7 @@ fn panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
     } else if let Some(text) = payload.downcast_ref::<String>() {
         text.clone()
     } else {
-        "<payload nao textual>".to_string()
+        "<non-text payload>".to_string()
     }
 }
 
@@ -161,7 +161,7 @@ fn append(entry: &str) {
 /// `YYYY-MM-DD HH:MM:SS UTC`, computed without a date crate.
 fn timestamp() -> String {
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return "data-desconhecida".to_string();
+        return "unknown-date".to_string();
     };
     let secs = now.as_secs();
     let (year, month, day) = civil_from_days((secs / 86_400) as i64);
@@ -209,16 +209,16 @@ mod tests {
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
         install();
         let log = path();
-        assert_eq!(log, dir.join("nuvio").join(LOG_FILE), "caminho inesperado");
+        assert_eq!(log, dir.join("nuvio").join(LOG_FILE), "unexpected path");
 
-        note("teste de breadcrumb");
-        let panicked = std::panic::catch_unwind(|| panic!("teste de panico do crash_log"));
+        note("breadcrumb test");
+        let panicked = std::panic::catch_unwind(|| panic!("crash_log test panic"));
         assert!(panicked.is_err());
 
-        let contents = fs::read_to_string(&log).expect("crash.log criado");
-        assert!(contents.contains("teste de breadcrumb"), "{contents}");
-        assert!(contents.contains("tipo: PANIC"), "{contents}");
-        assert!(contents.contains("teste de panico do crash_log"), "{contents}");
+        let contents = fs::read_to_string(&log).expect("crash.log created");
+        assert!(contents.contains("breadcrumb test"), "{contents}");
+        assert!(contents.contains("kind: PANIC"), "{contents}");
+        assert!(contents.contains("crash_log test panic"), "{contents}");
         assert!(contents.contains("crash_log.rs:"), "{contents}");
         assert!(contents.contains("UTC"), "{contents}");
         let _ = fs::remove_dir_all(&dir);

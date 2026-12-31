@@ -98,8 +98,8 @@ impl TmdbClient {
         self.get_resource(&format!("collection/{id}"), "").await
     }
 
-    /// GET genérico da API v3, usado pelas pastas de coleção com fontes TMDB
-    /// (lista, coleção, produtora, emissora, pessoa, diretor e discover).
+    /// Generic API v3 GET, used by collection folders with TMDB sources
+    /// (list, collection, production company, network, person, director and discover).
     pub async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
         let mut query: Vec<(String, String)> = vec![
             ("api_key".to_string(), self.api_key.clone()),

@@ -271,8 +271,8 @@ impl SimklClient {
         let mut req = self
             .http
             .request(method, format!("{SIMKL_API_URL}{path}"))
-            // A doc do Simkl exige `app-name` em minúsculas ("short, lowercase
-            // identifier") e aceita o client_id só na query — não nos dois lugares.
+            // The Simkl API docs require `app-name` in lowercase ("short, lowercase
+            // identifier") and accept the client_id in the query only — not in both places.
             .query(&[
                 ("client_id", self.client_id.as_str()),
                 ("app-name", "nuvio-desktop-rust"),
@@ -297,18 +297,18 @@ impl SimklClient {
         if !status.is_success() {
             let text = String::from_utf8_lossy(&bytes);
             let trimmed = text.trim();
-            // Scrobble tem um lock de 20s por usuário: um disparo duplicado
-            // volta como HTTP 400 com `RATE_LIMIT` no corpo. É benigno (igual
-            // ao 409 do /scrobble/stop), então não vira erro na UI.
+            // Scrobble has a 20 s lock per user: a duplicate call comes back as
+            // HTTP 400 with `RATE_LIMIT` in the body. That is benign (same as the
+            // 409 from /scrobble/stop), so it does not become a UI error.
             if status.as_u16() == 400
                 && path.starts_with("/scrobble/")
                 && trimmed.to_ascii_lowercase().contains("rate_limit")
             {
                 return Ok(Value::Null);
             }
-            // O corpo do Simkl traz `error`/`code`/`message` (ex.: max_items,
-            // empty_field, unauthorized_client). Repassar isso é o que permite
-            // diagnosticar o 400 em vez de mostrar só "Simkl".
+            // The Simkl body carries `error`/`code`/`message` (e.g. max_items,
+            // empty_field, unauthorized_client). Passing that on lets the UI
+            // diagnose the 400 instead of only showing "Simkl".
             let body = if trimmed.is_empty() {
                 format!("HTTP {}", status.as_u16())
             } else {
@@ -366,28 +366,28 @@ impl SimklClient {
     }
 
     pub async fn get_all_items(&self, access_token: &str) -> Result<Value> {
-        // Phase 1 do guia de sync: `extended=full_anime_seasons` carrega
-        // `seasons[].episodes[]` (com o mapeamento TVDB dos animes),
-        // `episode_watched_at` adiciona os carimbos usados pelo histórico e
-        // `episode_tvdb_id` permite casar episódios com a TVDB.
+        // Phase 1 of the sync guide: `extended=full_anime_seasons` loads
+        // `seasons[].episodes[]` (with the TVDB mapping for anime),
+        // `episode_watched_at` adds the timestamps used by the history and
+        // `episode_tvdb_id` lets episodes match TVDB.
         const RICH: &[(&str, &str)] = &[
             ("extended", "full_anime_seasons"),
             ("episode_watched_at", "yes"),
             ("episode_tvdb_id", "yes"),
             ("include_all_episodes", "yes"),
         ];
-        // `include_all_episodes=yes` sintetiza episódios de tudo que está
-        // concluído/abandonado e, em bibliotecas grandes, estoura o limite de
-        // episódios por resposta (`400 max_items`). `original` é a variante
-        // leve documentada para esse caso.
+        // `include_all_episodes=yes` synthesizes episodes for everything that is
+        // completed/dropped and, in large libraries, exceeds the limit of
+        // episodes per response (`400 max_items`). `original` is the light
+        // variant documented for that case.
         const LIGHTER: &[(&str, &str)] = &[
             ("extended", "full_anime_seasons"),
             ("episode_watched_at", "yes"),
             ("episode_tvdb_id", "yes"),
             ("include_all_episodes", "original"),
         ];
-        // Último recurso: sem carregar listas de episódios, para a biblioteca
-        // ainda sincronizar (e o usuário continuar vendo o que já assistiu).
+        // Last resort: no episode lists, so the library still syncs
+        // (and the user keeps seeing what they have already watched).
         const MINIMAL: &[(&str, &str)] = &[
             ("extended", "full_anime_seasons"),
             ("episode_tvdb_id", "yes"),
@@ -399,8 +399,8 @@ impl SimklClient {
                 .await
             {
                 Ok(value) => return Ok(value),
-                // 400 é determinístico em parâmetros, mas `max_items` é
-                // resolvido pedindo menos dados; os outros tentam o mesmo.
+                // 400 is deterministic in the parameters, but `max_items` is
+                // solved by asking for less data; the others try the same.
                 Err(err @ IntegrationError::Api { status: 400, .. }) => last_error = Some(err),
                 Err(err) => return Err(err),
             }

@@ -5,6 +5,97 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.7] - 2026-12-31
+
+### Tilføjet
+
+- **Live TV-buffer**: under Indstillinger → Afspilning → Buffer kan du vælge,
+  hvor mange sekunder live-afspilning starter bagud i forhold til live: Fra,
+  5, 10, 15 eller 30 sekunder (standard 10 s). Bufferen fyldes op, før
+  billedet kommer, så udsving i netværket ikke giver hak. Værdien er samtidig
+  forudlæsningen for live-kanalen, så en større værdi giver mere ro, men
+  længere ventetid ved kanalskift. Gælder den indbyggede afspiller og næste
+  kanal.
+- **Skjul musen over video**: musen skjules, når den hviler over videoen et
+  antal sekunder uden bevægelse, mens afspilleren er aktiv, og vises igen, når
+  du flytter musen. Vælg Fra, 1, 2, 3, 4, 5 eller 10 sekunder under
+  Indstillinger → Afspilning → Afspiller. Standard er 4 sekunder.
+- **Gennemsigtighed på kontrolbaren**: kontrolbaren over videoen kan gøres
+  mere eller mindre gennemsigtig. Vælg 0, 10, 20, 30, 40, 50, 60, 70 eller
+  80 % under Indstillinger → Afspilning → Afspiller. Standard er 0 % (helt
+  solid). Åbne menuer og «Ser du stadig?» forbliver synlige.
+- **Størrelse på kontrolbaren**: vælg Kompakt (80 %), Standard (100 %) eller
+  Stor (120 %) under Indstillinger → Afspilning → Afspiller. Hele
+  kontrolbaren skaleres med, inklusive knapper, menuer og højden, og
+  størrelsen følger stadig med, når vinduet skifter størrelse. Standard er
+  100 %, og en stor bar skifter til runde ikonknapper tidligere end en
+  standardbar, så knapperne ikke løber ud over kanten.
+- **Stream-resultater huskes**: en søgning for en film eller et afsnit kører
+  videre i baggrunden, når du forlader siden, og resultatet gemmes i 10
+  minutter. Åbner du den samme film eller det samme afsnit igen, vises listen
+  straks uden at spørge udgiverne igen. Kommer svar senere end 7 sekunder,
+  kommer de stadig ind på listen og i cachen.
+- **Forhåndshent af streams**: når du åbner en detaljeside, hentes streams
+  allerede i baggrunden for filmen eller det afsnit, som Afspil-knappen
+  starter. Ved 90 % af et afsnit hentes næste afsnits streams også, så
+  næste-afsnit-kortet og listen er klar med det samme.
+- **Kilder fra stream-listen**: åbner du Kilder inde i afspilleren, er de
+  streams, du lige valgte fra listen, nu med som kilder, så du kan skifte
+  mellem dem uden en ny søgning.
+
+### Ændret
+
+- **Portugisisk helt ud**: alle portugisiske standardvalg og rester er væk.
+  Lydsprog og undertekstsprog starter nu på dansk, og sprogvælgeren har 77
+  sprog. TMDB-tekst hentes på engelsk, plugin-cachen bruger ikke længere
+  portugisiske URL'er, og den gamle portugisiske standardregex er fjernet.
+  Gemte portugisiske sprogvalg bliver erstattet af dansk ved indlæsning.
+- **Indstillinger ryddet op**: «Udseende» hedder nu «Udseende og sprog».
+  «Nedmix til stereo» ligger under Afspiller. Underknapper til næste afsnit og
+  auto-skip skjules, når hovedknappen er slået fra. Video, GPU, nattilstand,
+  nedmix og undertekstvalg har noten «Gælder næste afspilning». Gemt-status og
+  fejl vises ét sted ved overskriften, versionsnavnet viser ikke længere
+  «(Slint)», og Floppy-noten henviser ikke længere til det forkerte sted.
+- **Stream-listen sorteres og renses**: bedste kvalitet først, derefter
+  foretrukket udgivelsesgruppe, cache/debrid, dansk eller dual lyd, direkte
+  link og større fil. Dubletter med samme torrent-hash eller samme link
+  fjernes.
+- **Magnet-links kan ikke afspilles**: streams med kun et torrent-hash vises
+  stadig på listen, men mærkes «Kan ikke afspilles» i stedet for at give en
+  fejl, når du klikker.
+- **Status på streams-siden**: mens der søges, viser statuslinjen hvilke
+  scrapere der kører, hvor mange der har svaret, og hvor mange der fejlede.
+- **Genindlæs i Kilder-menuen**: vælger du Genindlæs, spørger appen udgiverne
+  igen i stedet for at vise det gemte resultat.
+- **Kontrolbaren på én linje**: når du afspiller video, ligger hele
+  kontrolbaren nu på én linje: afspil og spring, lydstyrke, titel og info,
+  tid eller LIVE-mærket, menuknapper, billedformat og luk. Søgelinjen ligger
+  fortsat som en tynd streg i overkanten. Baren er nu 60 px høj i stedet for
+  148 px, så videoen fylder mere. På vinduer under 1160 px bliver menuknapperne
+  runde ikoner.
+
+### Rettet
+
+- **«Foreslå næste afsnit» virker straks**: slår du den til eller fra i
+  Indstillinger, ændrer kortet, knappen i kontrolbaren og auto-afspilning sig
+  med det samme i den igangværende afspilning.
+- **Næste afsnit-knap**: knappen i kontrolbaren vises ikke længere, når
+  «Foreslå næste afsnit» er slået fra.
+- **Kun én app ad gangen**: starter du Nuvio-rust igen, mens appen kører (fx
+  fra proceslinje-linket eller skrivebordsgenvejen, når vinduet ligger i
+  systembakken), kommer det kørende vindue nu frem i forgrunden. Før fejlede
+  den nye kopi på den låste cache-fil og lukkede uden at vise noget.
+- **Kilder og næste afsnit**: starter næste-afsnit-søgningen, mens Kilder
+  stadig henter, fortsætter Kilder-søgningen uforstyrret, så listen ikke
+  bliver hængende i «indlæser».
+- **Live-buffer ved afvist pause**: hvis mpv afviser at slippe pausen, prøver
+  appen igen ved næste tjek i stedet for at blive stående på pause.
+- **Sprog og henvisninger**: gemte danske sprognavne med store bogstaver (fx
+  «GRÆSK») bliver nu genkendt, og fejler gemningen ved et sprogskift, vises
+  fejlen nu i statuslinjen uden at sproget skifter. Tomme sider på Hjem og i
+  Kalender henviser nu til «Indstillinger → Hjem og kalender», som er det
+  rigtige navn.
+
 ## [2026.12.6] - 2026-12-28
 
 ### Ændret

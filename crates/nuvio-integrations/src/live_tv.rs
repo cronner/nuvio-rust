@@ -1711,11 +1711,11 @@ relative.ts\n";
         assert_eq!(first.desc, "Aftenens – nyheder");
         assert_eq!(first.category, "News");
         assert_eq!(dr1[0].start, now - 3_600_000);
-        assert!(guide.get("DR 1").is_some());
+        assert!(guide.contains_key("DR 1"));
         assert_eq!(guide.get("DR 1").unwrap().len(), 3);
-        assert!(guide.get("DR1 HD").is_some());
-        assert!(guide.get("Empty").is_none());
-        assert!(guide.get("nope").is_some());
+        assert!(guide.contains_key("DR1 HD"));
+        assert!(!guide.contains_key("Empty"));
+        assert!(guide.contains_key("nope"));
     }
 
     #[test]

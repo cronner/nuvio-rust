@@ -54,6 +54,7 @@ mod win {
     pub fn hook_bar_window(_hwnd: Hwnd, _tx: super::UiSender) {}
     pub fn set_bar_height(_h: u32) {}
     pub fn set_bar_shape(_bw: i32, _bh: i32, _panel_w: u32, _strip_h: u32) {}
+    pub fn set_bar_transparency(_percent: u32) {}
     pub fn place_video(_x: i32, _y: i32, _w: u32, _h: u32) {}
     pub fn release_bar() {}
     pub fn hook_banner_window(_hwnd: Hwnd, _tx: super::UiSender) {}
@@ -63,11 +64,16 @@ mod win {
     pub fn hook_child_windows(_parent: Hwnd, _tx: super::UiSender) {}
     pub fn set_player_active(_on: bool) {}
     pub fn set_hold_to_speed(_on: bool) {}
+    pub fn set_cursor_hidden(_hidden: bool) {}
     pub fn set_bar_menu_open(_on: bool) {}
     pub fn set_tray_enabled(_hwnd: Hwnd, on: bool) -> bool { !on }
     pub fn set_close_to_tray(_on: bool) {}
     pub fn set_tray_lang(_en: bool) {}
     pub fn tray_remove(_hwnd: Hwnd) {}
+    pub fn claim_single_instance() -> bool {
+        true
+    }
+    pub fn signal_running_instance() {}
     pub fn hide_main(_hwnd: Hwnd) {}
     pub fn show_and_focus(_hwnd: Hwnd) {}
     pub fn release_subclass() {}
@@ -78,6 +84,9 @@ mod win {
         (0, 0)
     }
     pub fn cursor_on_player(_hwnd: Hwnd, _cursor: (i32, i32)) -> bool {
+        false
+    }
+    pub fn cursor_on_video(_hwnd: Hwnd, _cursor: (i32, i32)) -> bool {
         false
     }
     pub fn main_visible(_hwnd: Hwnd) -> bool {
@@ -233,6 +242,9 @@ const NEXT_EPISODE_THRESHOLD: f64 = 0.99;
 const NEXT_EPISODE_SEARCH_MS: u64 = 3000;
 // Next-episode countdown before the matching stream starts (official: 3 s).
 const NEXT_EPISODE_COUNTDOWN_SECS: u8 = 3;
+// At this part of the episode the next episode's streams are pre-fetched in
+// the background, so the next-episode flow has them at once.
+const NEXT_EPISODE_PREFETCH_THRESHOLD: f64 = 0.90;
 // "Still watching?" prompt: countdown before playback stops (official: 60 s).
 const STILL_WATCHING_COUNTDOWN_SECS: u8 = 60;
 // Next-episode stream events use their own generation range so they never
@@ -1946,14 +1958,14 @@ fn sync_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Vec<T>
     let old_mid = old_len - pre - suf;
     let new_mid = new_len - pre - suf;
     let common = old_mid.min(new_mid);
-    for idx in pre..pre + common {
-        if model.row_data(idx).as_ref() != Some(&items[idx]) {
-            model.set_row_data(idx, items[idx].clone());
+    for (idx, item) in items.iter().enumerate().skip(pre).take(common) {
+        if model.row_data(idx).as_ref() != Some(item) {
+            model.set_row_data(idx, item.clone());
         }
     }
     if new_mid > old_mid {
-        for idx in (pre + common)..(new_len - suf) {
-            model.insert(idx, items[idx].clone());
+        for (idx, item) in items.iter().enumerate().take(new_len - suf).skip(pre + common) {
+            model.insert(idx, item.clone());
         }
     } else if old_mid > new_mid {
         for _ in (pre + new_mid)..(old_len - suf) {
@@ -2008,8 +2020,6 @@ const PLAYBACK_LANGUAGES: &[(&str, &str, &str)] = &[
     ("fra", "French", "Fransk"),
     ("spa", "Spanish", "Spansk"),
     ("es-la", "Spanish (Latin America)", "Spansk (Latinamerika)"),
-    ("por", "Portuguese", "Portugisisk"),
-    ("pt-br", "Portuguese (BR)", "Portugisisk (BR)"),
     ("ita", "Italian", "Italiensk"),
     ("pol", "Polish", "Polsk"),
     ("ces", "Czech", "Tjekkisk"),
@@ -2082,8 +2092,8 @@ const PLAYBACK_LANGUAGES: &[(&str, &str, &str)] = &[
 /// most viewers pick from. Every other language is found by searching for its
 /// name or code.
 const PLAYBACK_COMMON_CODES: &[&str] = &[
-    "dan", "eng", "nor", "swe", "deu", "nld", "fra", "spa", "por", "pt-br", "ita", "pol",
-    "ces", "ell", "tur", "rus", "ara", "hin", "jpn", "kor", "zho", "zh-tw", "vie", "tha",
+    "dan", "eng", "nor", "swe", "deu", "nld", "fra", "spa", "ita", "pol", "ces", "ell", "tur",
+    "rus", "ara", "hin", "jpn", "kor", "zho", "zh-tw", "vie", "tha",
 ];
 
 /// Maps language table entries to picker options with localized names, sorted
@@ -2135,7 +2145,7 @@ fn lang_search_fold(text: &str) -> String {
 /// one search away; with `all` set (the "show all languages" chip) and an
 /// empty query every language is listed. Otherwise every word must appear in
 /// the code, the English name or the Danish name (so both "tysk" and
-/// "german" work), or be an alias of the language ("pob", "hr", "pt-pt").
+/// "german" work), or be an alias of the language ("he", "hr").
 /// The result is sorted by the shown name.
 fn filter_playback_lang_options(
     en: bool,
@@ -2171,38 +2181,40 @@ fn filter_playback_lang_options(
     playback_lang_options_sorted(en, langs)
 }
 
-/// Maps a stored language preference (including older aliases such as `pob`
-/// or `en`, and 2-letter codes such as `hr`) to the matching picker code, so
-/// the right row is marked active. Unknown codes are returned normalized.
-fn playback_lang_selected(raw: &str) -> String {
-    let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+/// Maps a stored language preference (including older aliases such as `en` and
+/// 2-letter codes such as `hr`) to the matching picker code, so the right row
+/// is marked active. Unknown codes are returned normalized.
+pub(crate) fn playback_lang_selected(raw: &str) -> String {
+    let key = raw.trim().to_lowercase().replace('_', "-");
     if key.is_empty() {
         return String::new();
     }
     let key = match key.as_str() {
-        "pt-pt" => "por",
-        "ptb" | "ptbr" => "pt-br",
         "iw" => "heb",
         "zh-hant" => "zh-tw",
         _ => key.as_str(),
     };
     // `subtitle_language_label` knows the aliases and 2-letter codes, so its
     // English label leads to the table entry; Danish names work as typed text.
-    let label = subtitle_language_label(key, true);
+    let label = subtitle_language_label(key, true).to_lowercase();
     if let Some(lang) = PLAYBACK_LANGUAGES
         .iter()
-        .find(|l| l.1.eq_ignore_ascii_case(&label))
+        .find(|l| l.1.to_lowercase() == label)
     {
         return lang.0.to_string();
     }
-    let trimmed = raw.trim();
-    if let Some(lang) = PLAYBACK_LANGUAGES
-        .iter()
-        .find(|l| l.2.eq_ignore_ascii_case(trimmed) || l.1.eq_ignore_ascii_case(trimmed))
-    {
+    let trimmed = raw.trim().to_lowercase();
+    if let Some(lang) = PLAYBACK_LANGUAGES.iter().find(|l| {
+        l.2.to_lowercase() == trimmed || l.1.to_lowercase() == trimmed
+    }) {
         return lang.0.to_string();
     }
     key.to_string()
+}
+
+/// True when `code` is one of the languages in the playback picker.
+pub(crate) fn playback_lang_supported(code: &str) -> bool {
+    PLAYBACK_LANGUAGES.iter().any(|l| l.0 == code)
 }
 
 /// Human-readable text for a playback language preference. Handles empty
@@ -2223,21 +2235,20 @@ fn playback_lang_display(raw: &str, en: bool, empty_label: &str) -> String {
 }
 
 /// Human-readable language name for subtitle rows. Accepts ISO 639-1/2 codes
-/// and the 3-letter codes OpenSubtitles returns (`eng`, `pob`, `deu`, ...).
+/// and the 3-letter codes OpenSubtitles returns (`eng`, `deu`, ...).
 fn subtitle_language_label(raw: &str, en: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let mut key = trimmed.to_ascii_lowercase().replace('_', "-");
+    let mut key = trimmed.to_lowercase().replace('_', "-");
     // Region subtags (en-US, da-DK, es-MX, es-419) name the same language as
-    // their base code. Regional variants with their own label (Portuguese
-    // (BR), Spanish (Latin America), Chinese Simplified/Traditional) and
-    // script subtags such as zh-Hant keep their key.
+    // their base code. Regional variants with their own label (Spanish (Latin
+    // America), Chinese Simplified/Traditional) and script subtags such as
+    // zh-Hant keep their key.
     let region_specific = matches!(
         key.as_str(),
-        "pt-br"
-            | "es-419"
+        "es-419"
             | "es-la"
             | "es-lat"
             | "zh-cn"
@@ -2268,8 +2279,6 @@ fn subtitle_language_label(raw: &str, en: bool) -> String {
         "es-419" | "es-la" | "es-lat" | "spl" => {
             pick(en, "Spanish (Latin America)", "Spansk (Latinamerika)")
         }
-        "pt" | "por" => pick(en, "Portuguese", "Portugisisk"),
-        "pt-br" | "br" | "pob" => pick(en, "Portuguese (BR)", "Portugisisk (BR)"),
         "it" | "ita" => pick(en, "Italian", "Italiensk"),
         "pl" | "pol" => pick(en, "Polish", "Polsk"),
         "cs" | "ces" | "cze" => pick(en, "Czech", "Tjekkisk"),
@@ -2344,7 +2353,7 @@ fn subtitle_language_label(raw: &str, en: bool) -> String {
         _ => {
             // Full language names from addon metadata ("Spanish", "Spansk").
             if let Some(&(_, english, danish)) = PLAYBACK_LANGUAGES.iter().find(|(_, en_name, da_name)| {
-                key.eq_ignore_ascii_case(en_name) || key.eq_ignore_ascii_case(da_name)
+                key == en_name.to_lowercase() || key == da_name.to_lowercase()
             }) {
                 return pick(en, english, danish).to_string();
             }
@@ -2889,7 +2898,9 @@ fn stream_choices(group: &StreamGroupDto) -> Vec<StreamChoice> {
             }
             _ => String::new(),
         };
-        let playable = !url.is_empty();
+        // A magnet link is not a file the player can open; a stream with only
+        // an info hash stays visible but cannot be played.
+        let playable = !url.is_empty() && !url.starts_with("magnet:");
         let name = s
             .name
             .clone()
@@ -2978,6 +2989,127 @@ fn stream_choices(group: &StreamGroupDto) -> Vec<StreamChoice> {
         });
     }
     out
+}
+
+/// Order of a quality bucket in `STREAM_QUALITIES`; unknown buckets sort last.
+fn stream_quality_rank(quality: &str) -> usize {
+    STREAM_QUALITIES
+        .into_iter()
+        .position(|q| q == quality)
+        .unwrap_or(STREAM_QUALITIES.len() - 1)
+}
+
+/// Info hash from a magnet link (`xt=urn:btih:...`).
+fn magnet_info_hash(url: &str) -> Option<&str> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("magnet:") {
+        return None;
+    }
+    let start = lower.find("btih:")? + "btih:".len();
+    let rest = &url[start..];
+    let hash = rest.split('&').next().unwrap_or(rest).trim();
+    (!hash.is_empty()).then_some(hash)
+}
+
+/// Identity of a stream for duplicate removal: the torrent info hash for
+/// magnets, else the link, else provider and name for unplayable entries.
+fn stream_dedup_key(c: &StreamChoice) -> String {
+    let url = c.url.trim();
+    if url.is_empty() {
+        return format!(
+            "name:{}|{}",
+            c.provider.trim().to_lowercase(),
+            c.name.trim().to_lowercase()
+        );
+    }
+    if let Some(hash) = magnet_info_hash(url) {
+        return format!("btih:{}", hash.to_lowercase());
+    }
+    format!("url:{}", url.to_ascii_lowercase())
+}
+
+/// Size in GB from the first "<number> GB/MB" text on the stream; 0 when no
+/// size is shown.
+fn stream_size_gb(text: &str) -> f64 {
+    let words: Vec<String> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for pair in words.windows(2) {
+        let factor = match pair[1].as_str() {
+            "gb" | "gib" => 1.0,
+            "mb" | "mib" => 1.0 / 1024.0,
+            _ => continue,
+        };
+        if let Ok(value) = pair[0].parse::<f64>()
+            && value > 0.0
+            && value < 1000.0
+        {
+            return value * factor;
+        }
+    }
+    0.0
+}
+
+/// Ranking score inside one quality bucket (higher is better): a stream from
+/// the release group now playing, then cached/debrid, Danish or dual audio, a
+/// direct link and a larger file.
+fn stream_score(c: &StreamChoice, prefer_binge: Option<&str>) -> i32 {
+    let mut score = 0;
+    if let Some(group) = prefer_binge.map(str::trim).filter(|g| !g.is_empty())
+        && c.binge_group.as_deref().map(str::trim) == Some(group)
+    {
+        score += 1000;
+    }
+    let text = format!("{} {} {}", c.name, c.detail, c.meta).to_ascii_lowercase();
+    if ["cached", "instant", "debrid", "realdebrid", "alldebrid", "premiumize", "torbox"]
+        .iter()
+        .any(|w| text.contains(w))
+    {
+        score += 300;
+    }
+    // Whole words only, so "individual" does not count as "dual" audio.
+    if text
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "dansk" | "danish" | "dual" | "dubleret"))
+    {
+        score += 200;
+    }
+    let url = c.url.trim().to_ascii_lowercase();
+    if !url.is_empty() && !url.starts_with("magnet:") {
+        score += 100;
+    }
+    let size = stream_size_gb(&text);
+    score += ((size * 10.0).round() as i32).clamp(0, 100);
+    score
+}
+
+/// Sorts streams best first: quality bucket, then score, then the addon's own
+/// order. Equal streams keep the order they arrived in.
+fn sort_stream_choices(streams: &mut [StreamChoice], prefer_binge: Option<&str>) {
+    streams.sort_by(|a, b| {
+        stream_quality_rank(a.quality)
+            .cmp(&stream_quality_rank(b.quality))
+            .then_with(|| stream_score(b, prefer_binge).cmp(&stream_score(a, prefer_binge)))
+            .then_with(|| a.addon_order.cmp(&b.addon_order))
+    });
+}
+
+/// Adds streams that are not in the list yet (same info hash or link), then
+/// sorts the list best first.
+fn extend_stream_choices(
+    list: &mut Vec<StreamChoice>,
+    incoming: Vec<StreamChoice>,
+    prefer_binge: Option<&str>,
+) {
+    let mut seen: HashSet<String> = list.iter().map(stream_dedup_key).collect();
+    for c in incoming {
+        if seen.insert(stream_dedup_key(&c)) {
+            list.push(c);
+        }
+    }
+    sort_stream_choices(list, prefer_binge);
 }
 
 /// Provider key for a source row (the addon id, falling back to its name).
@@ -3134,18 +3266,62 @@ fn has_episode_aired(released: Option<&str>) -> bool {
     (y, m, d) <= today
 }
 
-/// Responsive bar scale: `(k, pad, compact)` from the logical client width,
-/// with the same breakpoints as the official player's layout tiers.
+/// Logical height of the player bar at `bar-k` 1.0 (must match `bar-h` in
+/// `app.slint`: 14 px seek band + 40 px single controls row + 6 px bottom
+/// padding = 60 px).
+const PLAYER_BAR_H: f32 = 60.0;
+
+/// Transparency percentages the Settings chips offer (0 = solid, 80 = faint).
+const CONTROLS_TRANSPARENCY_PRESETS: [u32; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
+
+/// Mouse auto-hide times in seconds the Settings chips offer (0 = off).
+const HIDE_MOUSE_SECS_PRESETS: [u32; 7] = [0, 1, 2, 3, 4, 5, 10];
+
+/// Control bar sizes in percent of the standard bar that the Settings chips
+/// offer (80 = compact, 100 = standard, 120 = large).
+const BAR_SCALE_PRESETS: [u32; 3] = [80, 100, 120];
+
+/// Transparency percent for the player control bar from settings, snapped to
+/// the chips Settings offers.
+fn controls_transparency_value(raw: u32) -> u32 {
+    crate::video_options::snap_to_preset(raw, &CONTROLS_TRANSPARENCY_PRESETS)
+}
+
+/// Control bar size in percent from settings, snapped to the chips Settings
+/// offers.
+fn bar_scale_value(raw: u32) -> u32 {
+    crate::video_options::snap_to_preset(raw, &BAR_SCALE_PRESETS)
+}
+
+/// Mouse auto-hide seconds from settings, snapped to the chips Settings offers.
+fn hide_mouse_secs_value(raw: u32) -> u32 {
+    crate::video_options::snap_to_preset(raw, &HIDE_MOUSE_SECS_PRESETS)
+}
+
+/// Responsive bar scale: `(k, pad, compact)` from the logical client width.
+/// The single-row bar switches to round icon-only menu buttons below 1160 px
+/// so the title keeps room next to the fixed controls.
 fn bar_tier(log_cw: f32) -> (f32, f32, bool) {
     if log_cw >= 1440.0 {
         (1.12, 28.0, false)
-    } else if log_cw >= 1024.0 {
+    } else if log_cw >= 1160.0 {
         (1.0, 24.0, false)
     } else if log_cw >= 900.0 {
-        (0.92, 20.0, false)
+        (0.92, 20.0, true)
     } else {
         (0.86, 14.0, true)
     }
+}
+
+/// Bar tier with the user's control bar size applied. The bar is scaled as a
+/// whole, including the compact breakpoints: the width is divided by the
+/// chosen scale first, so a large bar switches to icon-only buttons at the
+/// same point where a standard bar would on a narrower window, and never
+/// overflows the row.
+fn bar_tier_for(log_cw: f32, scale_pct: u32) -> (f32, f32, bool) {
+    let factor = scale_pct.max(1) as f32 / 100.0;
+    let (k, pad, compact) = bar_tier(log_cw / factor);
+    (k * factor, pad * factor, compact)
 }
 
 /// Width of the left-docked subtitle menu panel (logical pixels): wide
@@ -3199,6 +3375,25 @@ fn player_bar_should_hide(
         return false;
     }
     pointer_left_player || (idle_ms > 4000 && !cursor_over_bar)
+}
+
+/// Auto-hide rule for the mouse pointer over the video. The pointer hides once
+/// it has rested over the video for `hide_secs` seconds without activity
+/// (0 = off), unless a menu or the "Still watching?" prompt is open, something
+/// loads or the bar is dragged. The bar and the next-episode card are not the
+/// video, so the pointer stays visible there.
+fn mouse_should_hide(
+    idle_ms: u64,
+    hide_secs: u32,
+    pointer_on_video: bool,
+    menu_open: bool,
+    loading: bool,
+    dragging: bool,
+) -> bool {
+    if hide_secs == 0 || !pointer_on_video || menu_open || loading || dragging {
+        return false;
+    }
+    idle_ms >= hide_secs as u64 * 1000
 }
 
 fn vstr(v: &Value, keys: &[&str]) -> Option<String> {
@@ -3486,6 +3681,12 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_settings_buffer(t("Buffer", "Buffer"));
     l.set_buffer_size(t("Størrelse", "Size"));
     l.set_buffer_readahead(t("Forudlæsning", "Read-ahead"));
+    l.set_buffer_live(t("Live TV-buffer", "Live TV buffer"));
+    l.set_buffer_live_off(t("Fra", "Off"));
+    l.set_buffer_live_note(t(
+        "Kun for Live TV: hvor mange sekunder afspilningen starter bagud i forhold til live, så udsving i netværket ikke giver hak. Værdien er samtidig forudlæsningen for live-kanalen. «Fra» spiller ved live-kanten med den almindelige forudlæsning. Gælder den indbyggede afspiller og næste kanal.",
+        "Live TV only: how many seconds playback starts behind live so network jitter does not cause stutter. The value is also the read-ahead for the live channel. \"Off\" plays at the live edge with the normal read-ahead. Applies to the built-in player and the next channel.",
+    ));
     l.set_buffer_note(t(
         "Hvor meget video afspilleren henter på forhånd. En større buffer giver mere ro på ustabilt netværk, men bruger mere hukommelse. Til 4K med høj datatakt (remux) anbefales 384 MB eller 768 MB. Gælder næste afspilning.",
         "How much video the player fetches ahead. A larger buffer is steadier on unstable networks but uses more memory. For high-bitrate 4K (remux), 384 MB or 768 MB is recommended. Applies to the next playback.",
@@ -3563,7 +3764,7 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_sub_font_segoe(t("Segoe UI", "Segoe UI"));
     l.set_sub_font_arial(t("Arial", "Arial"));
     l.set_sub_font_verdana(t("Verdana", "Verdana"));
-    l.set_settings_appearance(t("Udseende", "Appearance"));
+    l.set_settings_appearance(t("Udseende og sprog", "Appearance & language"));
     // Settings sub-pages: card titles and rail labels.
     l.set_settings_theme_title(t("Tema", "Theme"));
     l.set_settings_lang_tracks(t("Sprog og spor", "Languages & tracks"));
@@ -3604,8 +3805,24 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_video_output_gpu(t("gpu", "gpu"));
     l.set_video_downmix_label(t("Nedmix til stereo", "Downmix to stereo"));
     l.set_video_downmix_note(t(
-        "Mixer alle lydspor ned til to kanaler (stereo).",
-        "Mixes all audio tracks down to two channels (stereo).",
+        "Mixer alle lydspor ned til to kanaler (stereo). Gælder næste afspilning.",
+        "Mixes all audio tracks down to two channels (stereo). Applies to the next playback.",
+    ));
+    l.set_video_note(t(
+        "Gælder næste afspilning.",
+        "Applies to the next playback.",
+    ));
+    l.set_gpu_note(t(
+        "Gælder næste afspilning.",
+        "Applies to the next playback.",
+    ));
+    l.set_sub_options_note(t(
+        "Gælder næste afspilning.",
+        "Applies to the next playback.",
+    ));
+    l.set_skip_playback_note(t(
+        "Tænder også «Spring over»-knappen i afspilleren. Gælder intro, recap og outro.",
+        "Also turns on the Skip button in the player. Covers intro, recap and outro.",
     ));
     l.set_video_hdr_label(t("HDR til skærmen", "HDR passthrough"));
     l.set_video_hdr_note(t(
@@ -3617,6 +3834,28 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Hold museknappen nede på videoen for at afspille i 2x, mens du holder.",
         "Hold the mouse button on the video to play at 2x while you hold.",
     ));
+    l.set_hide_mouse_label(t("Skjul musen over video", "Hide mouse over video"));
+    l.set_hide_mouse_note(t(
+        "Skjuler musen, når den hviler over videoen. Den vises igen, når du flytter musen.",
+        "Hides the mouse when it rests over the video. It shows again when you move the mouse.",
+    ));
+    l.set_hide_mouse_off(t("Fra", "Off"));
+    l.set_controls_transparency_label(t(
+        "Gennemsigtighed på kontrolbaren",
+        "Control bar transparency",
+    ));
+    l.set_controls_transparency_note(t(
+        "Gør kontrolbaren over videoen mere eller mindre gennemsigtig. 0 % er helt solid, og 80 % er mest gennemsigtig.",
+        "Makes the control bar over the video more or less see-through. 0% is fully solid and 80% is the most transparent.",
+    ));
+    l.set_bar_scale_label(t("Størrelse på kontrolbaren", "Control bar size"));
+    l.set_bar_scale_note(t(
+        "Vælg hvor stor kontrolbaren nederst i afspilleren er. Størrelsen følger med, når vinduet skifter størrelse. Ved Stor bliver menuknapperne runde ikoner, når pladsen bliver trang.",
+        "Choose how big the control bar at the bottom of the player is. It still follows the window size. With Large, the menu buttons turn into round icons when space gets tight.",
+    ));
+    l.set_bar_scale_compact(t("Kompakt", "Compact"));
+    l.set_bar_scale_normal(t("Standard", "Standard"));
+    l.set_bar_scale_large(t("Stor", "Large"));
     l.set_mpv_path_label(t("Sti til mpv (valgfri)", "mpv path (optional)"));
     l.set_mpv_path_placeholder(t(
         "Tom = find mpv automatisk på PATH",
@@ -3624,8 +3863,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
     ));
     l.set_auto_subtitle_label(t("Vælg undertekst automatisk", "Auto-select subtitles"));
     l.set_auto_subtitle_note(t(
-        "Vælg en undertekst ud fra sproget, når videoen starter.",
-        "Choose a subtitle from the preferred language when the video starts.",
+        "Vælg en undertekst ud fra det valgte sprog, når videoen starter. Sproget vælges under Afspilning → Sprog og spor.",
+        "Choose a subtitle from the selected language when the video starts. Pick the language under Playback → Languages & tracks.",
     ));
     l.set_strip_sdh_label(t("Fjern SDH-markeringer", "Strip SDH markers"));
     l.set_strip_sdh_note(t(
@@ -3676,8 +3915,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
     ));
     l.set_night_mode_label(t("Nattilstand (lydniveau)", "Night mode (volume)"));
     l.set_night_mode_note(t(
-        "Jævner forskelle i lydstyrke, så tale og effekter bliver mere lige.",
-        "Evens out volume differences so speech and effects sound more even.",
+        "Jævner forskelle i lydstyrke, så tale og effekter bliver mere lige. Gælder næste afspilning.",
+        "Evens out volume differences so speech and effects sound more even. Applies to the next playback.",
     ));
     l.set_night_off(t("Fra", "Off"));
     l.set_night_low(t("Lav", "Low"));
@@ -3736,8 +3975,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_addons_configurable(t("Kan konfigureres", "Configurable"));
     l.set_settings_floppy(t("Floppy", "Floppy"));
     l.set_settings_floppy_note(t(
-        "Synkroniser set-status og positioner i Fortsæt med din Floppy-server. Brug et app-token fra Floppy under Indstillinger → Tjenester.",
-        "Sync watched state and resume positions with your Floppy server. Use an app token from Floppy under Settings → Services.",
+        "Synkroniser set-status og positioner i Fortsæt med din Floppy-server. Brug et app-token fra din Floppy-server.",
+        "Sync watched state and resume positions with your Floppy server. Use an app token from your Floppy server.",
     ));
     l.set_floppy_url_placeholder(t("https://floppy.eksempel.dk", "https://floppy.example.com"));
     l.set_floppy_token_placeholder(t("App-token (flp_…)", "App token (flp_…)"));
@@ -3949,7 +4188,7 @@ struct Ctl {
     home_loading: bool,
     home_loaded: bool,
     home_status: String,
-    /// Resolved Home layout (Settings → Home), from the backend payload.
+    /// Resolved Home layout (Settings → Home & calendar), from the backend payload.
     home_continue_visible: bool,
     home_continue_index: i32,
     home_all_hidden: bool,
@@ -3998,7 +4237,7 @@ struct Ctl {
     calendar_episode_model: Rc<VecModel<CalendarEpisodeItem>>,
     calendar_items: Vec<CalendarEpisodeItem>,
     calendar_urls: Vec<Option<String>>,
-    /// Indstillinger → Kalender: include in-progress/Continue series and
+    /// Indstillinger → Hjem og kalender: include in-progress/Continue series and
     /// Library series. Saved in `DesktopSettings`.
     calendar_include_watching: bool,
     calendar_include_library: bool,
@@ -4194,6 +4433,9 @@ struct Ctl {
     pref_remember_audio_delay: bool,
     pref_hold_to_speed: bool,
     pref_hold_speed_value: f64,
+    pref_hide_mouse_secs: u32,
+    pref_controls_transparency: u32,
+    pref_bar_scale: u32,
     hold_speed_active: bool,
     hold_prev_speed: Option<f64>,
     search_focus_tick: i32,
@@ -4226,11 +4468,17 @@ struct Ctl {
     bar_hover_seen: bool,
     last_activity_seen: u64,
     last_cursor_pos: (i32, i32),
+    /// Start of the current still rest of the pointer over the video (0 =
+    /// no rest). Drives the mouse auto-hide independently of the bar timer.
+    mouse_rest_since: u64,
     last_bar_geom: (i32, i32, u32, u32),
     last_pos_secs: u64,
     last_dur_secs: u64,
     // next episode button + card
     next_ep: Option<PlayTarget>,
+    /// True once the next episode's streams were pre-fetched for this
+    /// episode (one background search per next-episode target).
+    next_prefetched: bool,
     next_thumb_url: Option<String>,
     next_released: Option<String>,
     next_aired: bool,
@@ -5173,8 +5421,8 @@ impl Ctl {
         if empty {
             let body = if self.home_all_hidden {
                 self.t(
-                    "Alt på Hjem er skjult. Slå sektioner til under Indstillinger → Hjem.",
-                    "Everything on Home is hidden. Turn sections on in Settings → Home.",
+                    "Alt på Hjem er skjult. Slå sektioner til under Indstillinger → Hjem og kalender.",
+                    "Everything on Home is hidden. Turn sections on in Settings → Home & calendar.",
                 )
             } else if self.has_enabled_addons {
                 self.t("Ingen indhold fundet. Tjek dine addons.", "No content found. Check your addons.")
@@ -5703,8 +5951,8 @@ impl Ctl {
             self.calendar_error.clone()
         } else if !self.calendar_include_watching && !self.calendar_include_library {
             self.t(
-                "Både Igangværende og Bibliotek er slået fra. Slå mindst én til under Indstillinger → Kalender.",
-                "Both In progress and Library are turned off. Turn at least one on in Settings → Calendar.",
+                "Både Igangværende og Bibliotek er slået fra. Slå mindst én til under Indstillinger → Hjem og kalender.",
+                "Both In progress and Library are turned off. Turn at least one on in Settings → Home & calendar.",
             )
         } else if self.calendar_target_count == 0 {
             match (self.calendar_include_watching, self.calendar_include_library) {
@@ -6987,6 +7235,7 @@ impl Ctl {
             headers_opt.clone(),
             None,
             false,
+            true,
             None,
             self.main_hwnd,
             video_w,
@@ -8091,10 +8340,7 @@ impl Ctl {
         }
         let subtitle = sec.addon_name.clone();
         let raw_title = sec.title.clone();
-        let (base_raw, type_label) = if let Some(base) = raw_title
-            .strip_suffix(" - Filmes")
-            .or_else(|| raw_title.strip_suffix(" - Movies"))
-        {
+        let (base_raw, type_label) = if let Some(base) = raw_title.strip_suffix(" - Movies") {
             (base, Some(self.t("Film", "Movies")))
         } else if let Some(base) = raw_title.strip_suffix(" - Series") {
             (base, Some(self.t("Serier", "Series")))
@@ -8726,6 +8972,35 @@ impl Ctl {
         self.detail_meta = Some(meta.clone());
         self.show_detail_seasons(None);
         self.apply_detail_extras(id, meta, is_series);
+        self.prefetch_detail_play_target();
+    }
+
+    /// Pre-fetches the streams the Play button would start on the open detail
+    /// page (the movie, or the episode Play would pick), so the stream list
+    /// opens at once. The backend skips it when the result is already cached.
+    fn prefetch_detail_play_target(&self) {
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        if d.is_series {
+            if let Some(ep) = self.detail_play_episode(d) {
+                self.prefetch_streams(
+                    &d.media_type,
+                    &ep.id,
+                    d.tmdb_id.as_deref(),
+                    Some(ep.season),
+                    Some(ep.episode),
+                );
+            }
+        } else {
+            self.prefetch_streams(
+                &d.media_type,
+                &d.play_id,
+                d.tmdb_id.as_deref(),
+                None,
+                None,
+            );
+        }
     }
 
     /// Resets the extra detail sections (facts, ratings, cast, trailers,
@@ -8821,9 +9096,11 @@ impl Ctl {
                 .map(str::trim)
                 .unwrap_or("");
             let role = match raw_role {
-                "Criador" => self.t("Skaber", "Creator"),
-                "Diretor" => self.t("Instruktør", "Director"),
-                "Roteirista" => self.t("Forfatter", "Writer"),
+                "Creator" => self.t("Skaber", "Creator"),
+                "Director" => self.t("Instruktør", "Director"),
+                "Writer" => self.t("Forfatter", "Writer"),
+                "Producer" => self.t("Producent", "Producer"),
+                "Executive Producer" => self.t("Udførende producer", "Executive Producer"),
                 other => other.to_string(),
             };
             let photo = p
@@ -9270,49 +9547,51 @@ impl Ctl {
         self.open_streams(target);
     }
 
+    /// Episode the Play button starts: the newest in-progress episode first
+    /// (so the button agrees with the "Fortsæt …" line), else the first
+    /// unwatched episode from the shown season, else the first episode.
+    fn detail_play_episode(&self, d: &DetailData) -> Option<EpisodeData> {
+        if let Some((Some((s, e)), _)) = self.detail_resume_target(d)
+            && let Some(ep) = d
+                .seasons
+                .iter()
+                .flat_map(|season| season.episodes.iter())
+                .find(|ep| ep.season == s && ep.episode == e)
+                .cloned()
+        {
+            return Some(ep);
+        }
+        let mut chosen: Option<EpisodeData> = None;
+        let start_idx = self.detail_season.min(d.seasons.len().saturating_sub(1));
+        let order: Vec<usize> = (0..d.seasons.len())
+            .map(|i| (start_idx + i) % d.seasons.len().max(1))
+            .collect();
+        'outer: for si in order {
+            if let Some(season) = d.seasons.get(si) {
+                for ep in &season.episodes {
+                    let wk = crate::watched_key(&d.content_id, Some(ep.season), Some(ep.episode));
+                    if !self.watched.contains(&wk) {
+                        chosen = Some(ep.clone());
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        chosen.or_else(|| {
+            d.seasons
+                .iter()
+                .flat_map(|s| s.episodes.iter())
+                .next()
+                .cloned()
+        })
+    }
+
     fn detail_play(&mut self) {
         let Some(d) = self.detail.clone() else {
             return;
         };
         if d.is_series {
-            // Resume the newest in-progress episode first so the play button
-            // agrees with the "Fortsæt …" line on the detail page.
-            if let Some((Some((s, e)), _)) = self.detail_resume_target(&d)
-                && let Some(ep) = d
-                    .seasons
-                    .iter()
-                    .flat_map(|season| season.episodes.iter())
-                    .find(|ep| ep.season == s && ep.episode == e)
-                    .cloned()
-            {
-                self.start_episode(&ep);
-                return;
-            }
-            let mut chosen: Option<EpisodeData> = None;
-            let start_idx = self.detail_season.min(d.seasons.len().saturating_sub(1));
-            let order: Vec<usize> = (0..d.seasons.len())
-                .map(|i| (start_idx + i) % d.seasons.len().max(1))
-                .collect();
-            'outer: for si in order {
-                if let Some(season) = d.seasons.get(si) {
-                    for ep in &season.episodes {
-                        let wk = crate::watched_key(&d.content_id, Some(ep.season), Some(ep.episode));
-                        if !self.watched.contains(&wk) {
-                            chosen = Some(ep.clone());
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-            if chosen.is_none() {
-                chosen = d
-                    .seasons
-                    .iter()
-                    .flat_map(|s| s.episodes.iter())
-                    .next()
-                    .cloned();
-            }
-            match chosen {
+            match self.detail_play_episode(&d) {
                 Some(ep) => self.start_episode(&ep),
                 None => {
                     self.detail_status = self.t("Ingen afsnit fundet.", "No episodes found.");
@@ -9727,6 +10006,25 @@ impl Ctl {
         self.spawn_streams_search(target, search_gen);
     }
 
+    /// Starts a background stream search for the title/episode the user is
+    /// likely to play, so the stream cache holds the answer. No UI events are
+    /// sent; the backend skips it when the result is cached or already coming.
+    fn prefetch_streams(
+        &self,
+        media_type: &str,
+        id: &str,
+        tmdb_id: Option<&str>,
+        season: Option<i32>,
+        episode: Option<i32>,
+    ) {
+        let state = crate::bridge::state_ref();
+        let (media_type, id) = (media_type.to_string(), id.to_string());
+        let tmdb_id = tmdb_id.map(str::to_string);
+        self.rt.spawn(async move {
+            crate::prefetch_stream_search(state, media_type, id, tmdb_id, season, episode);
+        });
+    }
+
     /// Starts the backend stream search for `target` under `search_gen`.
     fn spawn_streams_search(&mut self, target: PlayTarget, search_gen: u64) {
         let app = crate::bridge::app_handle();
@@ -9743,6 +10041,7 @@ impl Ctl {
                     season: target.season,
                     episode: target.episode,
                     search_gen,
+                    refresh: false,
                 },
             )
             .await
@@ -9907,7 +10206,11 @@ impl Ctl {
         };
         // Next-episode search: collect candidates for the card flow.
         if group.search_gen == self.next_search_gen && self.next_searching {
-            self.next_candidates.extend(stream_choices(&group));
+            extend_stream_choices(
+                &mut self.next_candidates,
+                stream_choices(&group),
+                self.current_binge_group.as_deref(),
+            );
             if self.pick_next_stream().is_some() {
                 self.decide_next_episode(false);
             }
@@ -9916,8 +10219,11 @@ impl Ctl {
         // In-player Sources search (the menu can be closed while it runs; the
         // results stay ready in the models until the player closes).
         if group.search_gen == self.sources_gen && self.player_active {
-            self.sources_streams.extend(stream_choices(&group));
-            self.sources_streams.sort_by_key(|s| s.addon_order);
+            extend_stream_choices(
+                &mut self.sources_streams,
+                stream_choices(&group),
+                self.current_binge_group.as_deref(),
+            );
             self.sources_status.clear();
             // Rows are patched in place; the scroll position is left alone
             // while addons still answer, so the list stays still and a user
@@ -9928,8 +10234,11 @@ impl Ctl {
         if group.search_gen != self.streams_gen || self.page != PAGE_STREAMS {
             return;
         }
-        self.streams.extend(stream_choices(&group));
-        self.streams.sort_by_key(|s| s.addon_order);
+        extend_stream_choices(
+            &mut self.streams,
+            stream_choices(&group),
+            self.current_binge_group.as_deref(),
+        );
         self.streams_dirty = true;
     }
 
@@ -9947,15 +10256,31 @@ impl Ctl {
                     .collect()
             })
             .unwrap_or_default();
-        if names.is_empty() {
-            self.streams_status.clear();
-        } else {
-            self.streams_status = format!(
+        let count = |key: &str| payload.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        let (total, answered, failed) = (count("total"), count("answered"), count("failed"));
+        let mut parts: Vec<String> = Vec::new();
+        if !names.is_empty() {
+            parts.push(format!(
                 "{}: {}",
                 self.t("Scrapere", "Scrapers"),
                 names.join(", ")
-            );
+            ));
         }
+        if total > 0 {
+            parts.push(if self.lang_en {
+                format!("{answered} of {total} replies")
+            } else {
+                format!("{answered} af {total} svar")
+            });
+            if failed > 0 {
+                parts.push(if self.lang_en {
+                    format!("{failed} failed")
+                } else {
+                    format!("{failed} fejl")
+                });
+            }
+        }
+        self.streams_status = parts.join(" · ");
         self.app.set_streams_status(shared(&self.streams_status));
     }
 
@@ -10074,7 +10399,7 @@ impl Ctl {
         self.bar
             .set_sources_context(shared(&source_context_label(&target)));
         if self.sources_streams.is_empty() && !self.sources_loading {
-            self.start_sources_search();
+            self.start_sources_search(false);
         } else {
             self.rebuild_sources_model();
             // `changed menu` places the list in the open frame. The delayed
@@ -10085,6 +10410,33 @@ impl Ctl {
                 self.request_sources_scroll();
             }
         }
+    }
+
+    /// Keeps the stream list already loaded for this episode as the in-player
+    /// Sources list when playback starts from the stream page, so the Sources
+    /// menu opens at once. Any other list is cleared as before.
+    fn adopt_streams_as_sources(&mut self, target: &PlayTarget) {
+        let same_target = self.streams_ctx.as_ref().is_some_and(|ctx| {
+            ctx.play_id == target.play_id
+                && ctx.season == target.season
+                && ctx.episode == target.episode
+        });
+        if !same_target || self.streams.is_empty() {
+            self.reset_sources_state();
+            return;
+        }
+        let old_gen = self.sources_gen;
+        self.sources_gen = self.sources_gen.wrapping_add(1);
+        crate::cancel_stream_search(old_gen);
+        self.sources_streams = self.streams.clone();
+        self.sources_filter.clear();
+        self.sources_loading = false;
+        self.sources_status.clear();
+        self.sources_scroll_row = -1;
+        self.bar.set_sources_loading(false);
+        self.bar.set_sources_status(shared(""));
+        self.bar.set_sources_scroll_row(-1);
+        self.rebuild_sources_model();
     }
 
     /// Stops a running Sources search and clears its list (when closing the
@@ -10107,7 +10459,8 @@ impl Ctl {
 
     /// Asks every supporting addon/scraper for sources for the episode or
     /// movie now playing (official `openSourcesPanel` -> `loadSources`).
-    fn start_sources_search(&mut self) {
+    /// `refresh` (Genindlæs) ignores the cache and queries the providers again.
+    fn start_sources_search(&mut self, refresh: bool) {
         let Some(target) = self.play_target.clone() else {
             return;
         };
@@ -10140,6 +10493,7 @@ impl Ctl {
                     season: target.season,
                     episode: target.episode,
                     search_gen,
+                    refresh,
                 },
             )
             .await
@@ -10478,7 +10832,7 @@ impl Ctl {
         model_rc(items)
     }
 
-    /// Label for the picture fit button in the title row.
+    /// Label for the picture fit button in the control row.
     fn resize_mode_text(&self) -> String {
         resize_mode_label(&self.player_resize_mode, self.lang_en).to_string()
     }
@@ -10620,6 +10974,7 @@ impl Ctl {
             choice.headers.clone(),
             start,
             false,
+            false,
             None,
             self.main_hwnd,
             video_w,
@@ -10627,9 +10982,10 @@ impl Ctl {
         );
         match res {
             Ok(mode) if mode.starts_with("embedded") => {
-                // The Sources menu is rebuilt for the new episode/source; stop
-                // any old in-player search and clear its list.
-                self.reset_sources_state();
+                // The Sources menu is rebuilt for the new episode/source. The
+                // stream list just used stays as the sources when it is for
+                // this same episode; otherwise the old list is cleared.
+                self.adopt_streams_as_sources(&target);
                 self.play_target = Some(target.clone());
                 self.active_source = Some(choice.clone());
                 self.bar
@@ -10968,6 +11324,8 @@ impl Ctl {
             }
         }
         if !self.player_active {
+            self.mouse_rest_since = 0;
+            win::set_cursor_hidden(false);
             return;
         }
         // Search timeout and countdown keep running while another window is
@@ -11023,6 +11381,8 @@ impl Ctl {
         if !win::main_visible(self.main_hwnd) {
             self.hide_player_bar();
             self.hide_banner();
+            self.mouse_rest_since = 0;
+            win::set_cursor_hidden(false);
             return;
         }
         let active = win::app_is_active(self.main_hwnd);
@@ -11034,6 +11394,8 @@ impl Ctl {
         {
             self.hide_player_bar();
             self.hide_banner();
+            self.mouse_rest_since = 0;
+            win::set_cursor_hidden(false);
             return;
         }
         // Real mouse movement over the player counts as activity: sample the
@@ -11052,6 +11414,7 @@ impl Ctl {
             && cursor.1 >= oy
             && cursor.1 < oy + ch as i32;
         let pointer_on_player = in_client && win::cursor_on_player(self.main_hwnd, cursor);
+        let pointer_on_video = in_client && win::cursor_on_video(self.main_hwnd, cursor);
         let cursor_activity = player_cursor_activity(cursor_moved, pointer_on_player);
         if active {
             self.update_banner();
@@ -11065,12 +11428,16 @@ impl Ctl {
                 && self.still_watching_left.is_none()
             {
                 self.hide_player_bar();
+                self.mouse_rest_since = 0;
+                win::set_cursor_hidden(false);
                 return;
             }
             if !self.bar_visible
                 && !cursor_activity
                 && self.still_watching_left.is_none()
             {
+                self.mouse_rest_since = 0;
+                win::set_cursor_hidden(false);
                 return;
             }
         }
@@ -11141,6 +11508,44 @@ impl Ctl {
             // the "Still watching?" prompt is shown regardless of focus.
             self.show_bar();
         }
+        // Hide the mouse pointer after it has rested still over the video for
+        // the configured number of seconds (`hide_mouse_secs`).
+        // `mouse_rest_since` counts only while the pointer really rests over
+        // the active picture: moving the mouse, leaving the video, an open
+        // menu, loading or a drag resets it, so a slow start or a closed menu
+        // never makes the pointer vanish at once. Key presses do not count as
+        // pointer movement; the bar shows on them while the pointer stays
+        // hidden.
+        let menu_open = self.player_menu != 0 || self.still_watching_left.is_some();
+        let dragging = self.bar.get_dragging() || win::size_drag_active();
+        let now_ms = win::epoch_ms();
+        let can_rest = active
+            && has_geom
+            && pointer_on_video
+            && !menu_open
+            && !self.player_loading
+            && !dragging;
+        if can_rest {
+            if self.mouse_rest_since == 0 || cursor_moved {
+                self.mouse_rest_since = now_ms;
+            }
+        } else {
+            self.mouse_rest_since = 0;
+        }
+        let rest_ms = if self.mouse_rest_since == 0 {
+            0
+        } else {
+            now_ms.saturating_sub(self.mouse_rest_since)
+        };
+        let hide_cursor = mouse_should_hide(
+            rest_ms,
+            self.pref_hide_mouse_secs,
+            pointer_on_video,
+            menu_open,
+            self.player_loading,
+            dragging,
+        );
+        win::set_cursor_hidden(hide_cursor);
         let pos_secs = self.player_pos.max(0.0) as u64;
         let dur_secs = self.player_dur.max(0.0) as u64;
         if pos_secs != self.last_pos_secs || dur_secs != self.last_dur_secs {
@@ -11191,14 +11596,14 @@ impl Ctl {
     /// left-docked panel and above the bottom controls (see `video_area`).
     fn video_rect(&self, cw: u32, ch: u32) -> (i32, i32, u32, u32) {
         let scale = self.app.window().scale_factor().max(0.5);
-        let (k, _, _) = bar_tier(cw as f32 / scale);
+        let (k, _, _) = bar_tier_for(cw as f32 / scale, self.pref_bar_scale);
         let panel = self.player_menu == 2 && self.still_watching_left.is_none();
         let panel_px = if panel {
             (subtitle_panel_w(cw.max(200) as f32 / scale, k) * scale).round() as u32
         } else {
             0
         };
-        let strip_px = (148.0 * k * scale).round() as u32;
+        let strip_px = (PLAYER_BAR_H * k * scale).round() as u32;
         video_area(cw as i32, ch as i32, panel_px as i32, strip_px as i32)
     }
 
@@ -11217,10 +11622,10 @@ impl Ctl {
         let menu_open = self.player_menu != 0 || self.still_watching_left.is_some();
         // Responsive bar like the official player's layout breakpoints: the bar
         // spans the video width, controls grow on big windows and shrink (with
-        // icon-only buttons in a compact row) on narrow windows so nothing gets
-        // clipped. The centered transport controls need room beside the volume
-        // and menu groups, so the compact tier starts below 900 logical px.
-        let (k, pad, compact) = bar_tier(cw as f32 / scale);
+        // icon-only menu buttons) on narrow windows so the single-row layout
+        // keeps room for the title and nothing gets clipped. The compact tier
+        // starts below 1160 logical px.
+        let (k, pad, compact) = bar_tier_for(cw as f32 / scale, self.pref_bar_scale);
         let w = cw.max(200);
         let panel_w = subtitle_panel_w(w as f32 / scale, k);
         let base_h = if self.still_watching_left.is_some() {
@@ -11228,7 +11633,7 @@ impl Ctl {
         } else if menu_open {
             if self.player_menu == 4 { 660.0 } else { 600.0 }
         } else {
-            148.0
+            PLAYER_BAR_H
         };
         // The subtitle menu window covers the player from the top edge so the
         // language and subtitle lists get all the room above the bar. Only
@@ -11252,8 +11657,8 @@ impl Ctl {
         // window stays full-size (full-width bottom controls), only the
         // panel and the bottom controls are part of its window region and
         // the video surface moves into the cut-out (`video_rect`). Panel
-        // width 0 restores the plain rectangular window. 148 px is the
-        // normal bar height (bar-h = 148px * bar-k in app.slint). Applied on
+        // width 0 restores the plain rectangular window. 60 px is the
+        // normal bar height (bar-h = 60px * bar-k in app.slint). Applied on
         // every call, not only when the physical geometry changes: a DPI
         // move can change k/scale (and with them the panel and strip pixels)
         // while the physical size stays the same.
@@ -11267,8 +11672,12 @@ impl Ctl {
             w as i32,
             h as i32,
             panel_px,
-            (148.0 * k * scale).round() as u32,
+            (PLAYER_BAR_H * k * scale).round() as u32,
         );
+        // Bar window transparency (see `bar_transparency_percent`): menus
+        // and the "Still watching?" prompt stay opaque so they are easy to
+        // read; the plain control bar blends with the video behind it.
+        win::set_bar_transparency(self.bar_transparency_percent());
         if force || geom != self.last_bar_geom {
             self.last_bar_geom = geom;
             self.bar.window().set_size(PhysicalSize::new(w, h));
@@ -11310,6 +11719,7 @@ impl Ctl {
     /// asked in the background (e.g. playback started from "Fortsæt").
     fn init_next_episode(&mut self, target: &PlayTarget) {
         self.next_ep = None;
+        self.next_prefetched = false;
         self.next_thumb_url = None;
         self.next_released = None;
         self.next_aired = true;
@@ -11387,11 +11797,13 @@ impl Ctl {
         self.banner.set_thumb(img);
         self.next_thumb_url = thumb;
         self.next_ep = Some(target);
+        self.next_prefetched = false;
         self.next_aired = has_episode_aired(released.as_deref());
         self.next_released = released;
         self.next_dismissed = false;
         self.cancel_next_flow(true);
-        self.bar.set_has_next(self.next_aired);
+        self.bar
+            .set_has_next(self.banner_enabled && self.next_aired);
         self.update_banner();
     }
 
@@ -11689,7 +12101,9 @@ impl Ctl {
         self.next_searching = true;
         self.next_search_gen = self.next_search_gen.wrapping_add(1);
         let search_gen = self.next_search_gen;
-        crate::begin_stream_search(search_gen);
+        // Keep an in-flight Sources search alive: the next-episode card must
+        // not leave the Sources menu loading forever.
+        crate::begin_stream_search_keeping(search_gen, &[self.sources_gen]);
         self.next_search_deadline = win::epoch_ms() + NEXT_EPISODE_SEARCH_MS;
         self.refresh_banner_status();
         self.update_banner();
@@ -11707,6 +12121,7 @@ impl Ctl {
                     season: target.season,
                     episode: target.episode,
                     search_gen,
+                    refresh: false,
                 },
             )
             .await
@@ -11782,6 +12197,25 @@ impl Ctl {
                     self.player_pos >= self.player_dur - threshold_secs as f64
                 });
         let flow = self.next_searching || self.next_countdown.is_some();
+        // Warm the next episode's streams near the end, so the next-episode
+        // search (card or stream list) finds them in the cache.
+        if self.player_active
+            && !self.next_prefetched
+            && !self.player_paused
+            && self.next_aired
+            && self.player_dur > 60.0
+            && self.player_pos / self.player_dur >= NEXT_EPISODE_PREFETCH_THRESHOLD
+            && let Some(next) = self.next_ep.clone()
+        {
+            self.next_prefetched = true;
+            self.prefetch_streams(
+                &next.media_type,
+                &next.play_id,
+                next.tmdb_id.as_deref(),
+                next.season,
+                next.episode,
+            );
+        }
         // Auto-play: start the next-episode flow once when the threshold is
         // reached. Without a stream from the same binge group the flow stops
         // and the card stays up for a manual choice (see decide_next_episode).
@@ -11848,7 +12282,7 @@ impl Ctl {
             return;
         }
         let scale = self.app.window().scale_factor().max(0.5);
-        let (k, pad, _compact) = bar_tier(cw as f32 / scale);
+        let (k, pad, _compact) = bar_tier_for(cw as f32 / scale, self.pref_bar_scale);
         let bh_log = if self.banner.get_has_status() {
             BANNER_H_STATUS
         } else {
@@ -11857,7 +12291,7 @@ impl Ctl {
         let bw = (BANNER_W * k * scale).round() as u32;
         let bh = (bh_log * k * scale).round() as u32;
         let gap = (12.0 * k * scale).round() as i32;
-        let bar_h = (148.0 * k * scale).round() as i32;
+        let bar_h = (PLAYER_BAR_H * k * scale).round() as i32;
         let x = ox + cw as i32 - bw as i32 - (pad * scale).round() as i32;
         let y = oy + ch as i32 - bar_h - bh as i32 - gap;
         let rect = (x, y, bw, bh);
@@ -11888,8 +12322,9 @@ impl Ctl {
         self.show_bar();
     }
 
-    /// Maximizes or restores the video window (double-click on the player bar's
-    /// title row). Leaves fullscreen first when needed.
+    /// Maximizes or restores the video window (double-click on the free area
+    /// of the player bar's control row, `row-ta`). Leaves fullscreen first
+    /// when needed.
     fn toggle_maximize(&mut self) {
         let maximized = self.app.window().is_maximized();
         if self.app.window().is_fullscreen() {
@@ -12235,6 +12670,10 @@ impl Ctl {
         self.pref_remember_audio_delay = s.remember_audio_delay;
         self.pref_hold_to_speed = s.hold_to_speed_enabled;
         self.pref_hold_speed_value = s.hold_to_speed_value;
+        self.pref_hide_mouse_secs = hide_mouse_secs_value(s.hide_mouse_secs);
+        self.pref_controls_transparency = controls_transparency_value(s.controls_transparency);
+        self.pref_bar_scale = bar_scale_value(s.bar_scale);
+        win::set_bar_transparency(self.bar_transparency_percent());
         win::set_hold_to_speed(s.hold_to_speed_enabled && self.live_play.is_none());
     }
 
@@ -12579,7 +13018,7 @@ impl Ctl {
                 self.show_bar();
             }
             BarAct::SourcesReload => {
-                self.start_sources_search();
+                self.start_sources_search(true);
                 self.show_bar();
             }
             BarAct::AudioPicked(id) => {
@@ -12805,6 +13244,7 @@ impl Ctl {
         self.floppy_finish_playback();
         self.tracking_finish_playback();
         let _ = crate::player_stop_native();
+        win::set_cursor_hidden(false);
         win::release_subclass();
         win::release_bar();
         win::set_player_active(false);
@@ -12927,11 +13367,13 @@ impl Ctl {
         self.app.set_readahead_secs(
             crate::video_options::snap_readahead_secs(settings.playback.readahead_secs) as i32,
         );
+        self.app.set_live_buffer_secs(
+            crate::video_options::snap_live_buffer_secs(settings.playback.live_buffer_secs) as i32,
+        );
         let desc_lang = crate::effective_description_lang(&settings);
         self.app.set_description_lang(shared(desc_lang));
         self.apply_pref_lang_props(&settings);
         self.app.set_settings_mpv_path(shared(&settings.mpv_path));
-        self.app.set_settings_playback_status(shared(""));
         self.app.set_auto_subtitle_select(settings.auto_subtitle_select);
         self.app.set_subtitle_strip_sdh(settings.subtitle_strip_sdh);
         self.app.set_next_episode_enabled(settings.next_episode_enabled);
@@ -13001,6 +13443,20 @@ impl Ctl {
         win::set_hold_to_speed(settings.hold_to_speed_enabled);
         self.pref_hold_to_speed = settings.hold_to_speed_enabled;
         self.pref_hold_speed_value = settings.hold_to_speed_value;
+        let hide_mouse = hide_mouse_secs_value(settings.hide_mouse_secs);
+        self.app.set_hide_mouse_secs(shared(&hide_mouse.to_string()));
+        self.pref_hide_mouse_secs = hide_mouse;
+        let transparency = controls_transparency_value(settings.controls_transparency);
+        self.app
+            .set_controls_transparency(shared(&transparency.to_string()));
+        self.pref_controls_transparency = transparency;
+        let bar_scale = bar_scale_value(settings.bar_scale);
+        self.app.set_bar_scale(shared(&bar_scale.to_string()));
+        self.pref_bar_scale = bar_scale;
+        if self.player_active {
+            self.layout_bar(true, None);
+        }
+        win::set_bar_transparency(self.bar_transparency_percent());
         let theme = crate::normalize_ui_theme(&settings.theme);
         self.app.set_ui_theme(shared(theme));
         self.app.set_amoled_black(settings.amoled_black);
@@ -13013,7 +13469,6 @@ impl Ctl {
         self.app.set_settings_server_url(shared(&server_url));
         self.app.set_settings_tmdb_key(shared(&settings.tmdb_api_key));
         self.app.set_settings_mdblist_key(shared(&settings.services.mdblist_key));
-        self.app.set_services_status(shared(""));
         let account_server = match server_cfg.as_ref() {
             Some(c) => {
                 let raw = c
@@ -13039,7 +13494,7 @@ impl Ctl {
         self.refresh_home_layout_settings();
         self.fill_floppy_settings(&settings);
         self.fill_tracking_settings(&settings);
-        let version = format!("Nuvio-rust {} (Slint)", env!("CARGO_PKG_VERSION"));
+        let version = format!("Nuvio-rust {}", env!("CARGO_PKG_VERSION"));
         self.app.set_version_text(shared(&version));
         self.refresh_update_ui();
     }
@@ -14054,12 +14509,17 @@ impl Ctl {
 
     fn pick_lang(&mut self, code: &str) {
         let en = code == "en";
-        self.lang_en = en;
-        self.apply_all_labels();
         let state = crate::bridge::app_state();
         let mut settings = crate::load_settings_inner(&state.kv);
         settings.app_language = if en { "en".to_string() } else { "da".to_string() };
-        let _ = crate::save_settings(state, settings, None);
+        if let Err(e) = crate::save_settings(state, settings, None) {
+            // Keep the current language when the new one could not be saved.
+            let msg = self.err(&e);
+            self.app.set_settings_status(shared(&msg));
+            return;
+        }
+        self.lang_en = en;
+        self.apply_all_labels();
         self.rebuild_home();
         self.rebuild_cw();
         self.rebuild_calendar();
@@ -14081,6 +14541,9 @@ impl Ctl {
         self.render_login_error();
         self.render_login_status();
         self.fill_settings();
+        // fill_settings clears the status line, so show the save result after it.
+        let status = self.t("Gemt.", "Saved.");
+        self.app.set_settings_status(shared(&status));
         if self.detail.is_some() {
             self.refresh_detail_flags();
         }
@@ -14172,6 +14635,13 @@ impl Ctl {
         }
     }
 
+    fn pick_live_buffer(&mut self, secs: i32) {
+        let secs = crate::video_options::snap_live_buffer_secs(secs.max(0) as u32);
+        if self.save_playback_edit(|playback| playback.live_buffer_secs = secs) {
+            self.app.set_live_buffer_secs(secs as i32);
+        }
+    }
+
     fn pick_video_hwdec(&mut self, key: &str) {
         let key = crate::video_options::normalize_hwdec(key).to_string();
         if self.save_playback_edit(|playback| playback.hwdec = key.clone()) {
@@ -14211,6 +14681,70 @@ impl Ctl {
             self.pref_hold_to_speed = value;
             win::set_hold_to_speed(value && self.live_play.is_none());
             self.app.set_hold_to_speed(value);
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_hide_mouse_secs(&mut self, key: &str) {
+        let raw: u32 = match key.trim() {
+            "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            "4" => 4,
+            "5" => 5,
+            "10" => 10,
+            _ => 0,
+        };
+        let secs = hide_mouse_secs_value(raw);
+        if self.save_playback_pref_edit(|s| s.hide_mouse_secs = secs) {
+            self.pref_hide_mouse_secs = secs;
+            self.app.set_hide_mouse_secs(shared(&secs.to_string()));
+            self.mark_playback_saved();
+        }
+    }
+
+    /// Transparency percent the bar window should use right now: menus and
+    /// the "Still watching?" prompt stay opaque so they are easy to read.
+    fn bar_transparency_percent(&self) -> u32 {
+        if self.player_menu != 0 || self.still_watching_left.is_some() {
+            0
+        } else {
+            self.pref_controls_transparency
+        }
+    }
+
+    fn pick_controls_transparency(&mut self, key: &str) {
+        let pct = controls_transparency_value(match key.trim() {
+            "10" => 10,
+            "20" => 20,
+            "30" => 30,
+            "40" => 40,
+            "50" => 50,
+            "60" => 60,
+            "70" => 70,
+            "80" => 80,
+            _ => 0,
+        });
+        if self.save_playback_pref_edit(|s| s.controls_transparency = pct) {
+            self.pref_controls_transparency = pct;
+            self.app.set_controls_transparency(shared(&pct.to_string()));
+            win::set_bar_transparency(self.bar_transparency_percent());
+            self.mark_playback_saved();
+        }
+    }
+
+    fn pick_bar_scale(&mut self, key: &str) {
+        let pct = bar_scale_value(match key.trim() {
+            "80" => 80,
+            "120" => 120,
+            _ => 100,
+        });
+        if self.save_playback_pref_edit(|s| s.bar_scale = pct) {
+            self.pref_bar_scale = pct;
+            self.app.set_bar_scale(shared(&pct.to_string()));
+            if self.player_active {
+                self.layout_bar(true, None);
+            }
             self.mark_playback_saved();
         }
     }
@@ -14482,8 +15016,8 @@ impl Ctl {
         self.run_home_layout_result(res);
     }
 
-    /// Saves one playback-related setting and leaves an error message in the
-    /// playback card when saving fails.
+    /// Saves one playback-related setting and shows an error next to the
+    /// Settings heading when saving fails.
     fn save_playback_pref_edit(&mut self, edit: impl FnOnce(&mut crate::DesktopSettings)) -> bool {
         let state = crate::bridge::app_state();
         let mut settings = crate::load_settings_inner(&state.kv);
@@ -14492,7 +15026,7 @@ impl Ctl {
             Ok(()) => true,
             Err(e) => {
                 let msg = self.err(&e);
-                self.app.set_settings_playback_status(shared(&msg));
+                self.app.set_settings_status(shared(&msg));
                 false
             }
         }
@@ -14500,7 +15034,7 @@ impl Ctl {
 
     fn mark_playback_saved(&mut self) {
         let msg = self.t("Gemt.", "Saved.");
-        self.app.set_settings_playback_status(shared(&msg));
+        self.app.set_settings_status(shared(&msg));
     }
 
     /// Pushes the four playback language preferences with human-readable
@@ -14707,6 +15241,16 @@ impl Ctl {
         let value = !crate::load_settings_inner(&state.kv).next_episode_enabled;
         if self.save_playback_pref_edit(|s| s.next_episode_enabled = value) {
             self.app.set_next_episode_enabled(value);
+            self.banner_enabled = value;
+            if !value {
+                self.cancel_next_flow(true);
+                self.hide_banner();
+                self.bar.set_has_next(false);
+            } else {
+                self.bar
+                    .set_has_next(self.next_ep.is_some() && self.next_aired);
+                self.update_banner();
+            }
             self.mark_playback_saved();
         }
     }
@@ -14843,13 +15387,6 @@ impl Ctl {
             || settings.services.mdblist_enabled != !mdblist.is_empty();
         settings.tmdb_api_key = tmdb.clone();
         settings.services.tmdb_enabled = !tmdb.is_empty();
-        // The inherited default was Portuguese; keep TMDB text in English.
-        if !tmdb.is_empty()
-            && (settings.services.tmdb_language.trim().is_empty()
-                || settings.services.tmdb_language == "pt-BR")
-        {
-            settings.services.tmdb_language = "en-US".to_string();
-        }
         settings.services.mdblist_key = mdblist.clone();
         settings.services.mdblist_enabled = !mdblist.is_empty();
         let cleared = tmdb.is_empty() && mdblist.is_empty();
@@ -14870,7 +15407,7 @@ impl Ctl {
             }
             Err(e) => self.err(&e),
         };
-        self.app.set_services_status(shared(&msg));
+        self.app.set_settings_status(shared(&msg));
         if changed && self.page == PAGE_DETAIL {
             self.reload_detail_meta();
         }
@@ -15687,6 +16224,13 @@ pub fn request_exit(_code: i32) {
 }
 
 pub fn run() {
+    // Only one copy runs at a time. A second start (for example the pinned
+    // taskbar link while the window is hidden in the system tray) asks the
+    // running copy to show its window and exits before it opens the database.
+    if !win::claim_single_instance() {
+        win::signal_running_instance();
+        return;
+    }
     crate::crash_log::install();
     let _ = tracing_subscriber::fmt::try_init();
     // Dark native popup menus; must run before any window is created.
@@ -15760,6 +16304,11 @@ pub fn run() {
     apply_theme_global(&app, start_theme, settings.amoled_black);
     app.set_ui_theme(shared(start_theme));
     app.set_amoled_black(settings.amoled_black);
+    app.set_hide_mouse_secs(shared(&hide_mouse_secs_value(settings.hide_mouse_secs).to_string()));
+    app.set_controls_transparency(shared(
+        &controls_transparency_value(settings.controls_transparency).to_string(),
+    ));
+    app.set_bar_scale(shared(&bar_scale_value(settings.bar_scale).to_string()));
     win::set_hold_to_speed(settings.hold_to_speed_enabled);
 
     {
@@ -16174,6 +16723,9 @@ pub fn run() {
         pref_remember_audio_delay: true,
         pref_hold_to_speed: true,
         pref_hold_speed_value: 2.0,
+        pref_hide_mouse_secs: hide_mouse_secs_value(settings.hide_mouse_secs),
+        pref_controls_transparency: controls_transparency_value(settings.controls_transparency),
+        pref_bar_scale: bar_scale_value(settings.bar_scale),
         hold_speed_active: false,
         hold_prev_speed: None,
         search_focus_tick: 0,
@@ -16197,10 +16749,12 @@ pub fn run() {
         inactive_bar: false,
         last_activity_seen: 0,
         last_cursor_pos: (0, 0),
+        mouse_rest_since: 0,
         last_bar_geom: (0, 0, 0, 0),
         last_pos_secs: 0,
         last_dur_secs: 0,
         next_ep: None,
+        next_prefetched: false,
         next_thumb_url: None,
         next_released: None,
         next_aired: true,
@@ -16456,6 +17010,10 @@ pub fn run() {
             guard(|| c.borrow_mut().pick_readahead(secs));
         });
         let c = ctl.clone();
+        app.on_live_buffer_picked(move |secs| {
+            guard(|| c.borrow_mut().pick_live_buffer(secs));
+        });
+        let c = ctl.clone();
         app.on_tray_enabled_toggle(move || {
             guard(|| c.borrow_mut().toggle_tray_enabled());
         });
@@ -16590,6 +17148,18 @@ pub fn run() {
         let c = ctl.clone();
         app.on_hold_to_speed_toggle(move || {
             guard(|| c.borrow_mut().toggle_hold_to_speed());
+        });
+        let c = ctl.clone();
+        app.on_hide_mouse_secs_picked(move |key| {
+            guard(|| c.borrow_mut().pick_hide_mouse_secs(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_controls_transparency_picked(move |key| {
+            guard(|| c.borrow_mut().pick_controls_transparency(key.as_str()));
+        });
+        let c = ctl.clone();
+        app.on_bar_scale_picked(move |key| {
+            guard(|| c.borrow_mut().pick_bar_scale(key.as_str()));
         });
         let c = ctl.clone();
         app.on_ui_theme_picked(move |key| {
@@ -16796,6 +17366,7 @@ pub fn run() {
     UI_TIMER.with(|slot| {
         slot.borrow_mut().take();
     });
+    win::set_cursor_hidden(false);
     win::tray_remove(hwnd);
 }
 
@@ -17288,12 +17859,11 @@ mod subtitle_label_tests {
         assert_eq!(subtitle_group_key("dansk"), "danish");
         assert_eq!(subtitle_group_key("eng"), "english");
         assert_eq!(subtitle_group_key("en"), "english");
-        assert_eq!(subtitle_group_key("pob"), "portuguese (br)");
+        assert_eq!(subtitle_group_key("fra"), "french");
         assert_eq!(subtitle_group_key("en-US"), "english");
         assert_eq!(subtitle_group_key("da-DK"), "danish");
         assert_eq!(subtitle_group_key("es-MX"), "spanish");
         assert_eq!(subtitle_group_key("Spanish"), "spanish");
-        assert_eq!(subtitle_group_key("pt-BR"), "portuguese (br)");
         assert_eq!(subtitle_group_key("zh-Hant"), "chinese (traditional)");
         assert_eq!(subtitle_group_key("und"), "__unknown__");
         assert_eq!(subtitle_group_key("unknown"), "__unknown__");
@@ -17302,7 +17872,7 @@ mod subtitle_label_tests {
 
     #[test]
     fn subtitle_group_rank_puts_danish_english_first_and_unknown_last() {
-        let mut keys = vec![
+        let mut keys = [
             ("german", "Tysk"),
             ("__unknown__", "Ukendt"),
             ("french", "Fransk"),
@@ -17322,7 +17892,7 @@ mod subtitle_label_tests {
         assert_eq!(subtitle_language_label("eng", false), "Engelsk");
         assert_eq!(subtitle_language_label("eng", true), "English");
         assert_eq!(subtitle_language_label("dan", false), "Dansk");
-        assert_eq!(subtitle_language_label("pob", false), "Portugisisk (BR)");
+        assert_eq!(subtitle_language_label("fra", false), "Fransk");
         assert_eq!(subtitle_language_label("spl", true), "Spanish (Latin America)");
         assert_eq!(subtitle_language_label("zht", false), "Kinesisk (traditionelt)");
         assert_eq!(subtitle_language_label("zhc", true), "Chinese (Cantonese)");
@@ -17341,6 +17911,7 @@ mod subtitle_label_tests {
         assert_eq!(subtitle_language_label("da-DK", false), "Dansk");
         assert_eq!(subtitle_language_label("es-MX", false), "Spansk");
         assert_eq!(subtitle_language_label("Spanish", false), "Spansk");
+        assert_eq!(subtitle_language_label("GRÆSK", false), "Græsk");
         assert_eq!(subtitle_language_label("xyz", false), "XYZ");
         assert_eq!(subtitle_language_label("  ", false), "");
     }
@@ -17358,7 +17929,7 @@ mod playback_lang_tests {
     fn lang_options_cover_all_languages_sorted_by_localized_name() {
         let options = playback_lang_options(false);
         assert_eq!(options.len(), PLAYBACK_LANGUAGES.len());
-        assert!(options.len() >= 75);
+        assert_eq!(PLAYBACK_LANGUAGES.len(), 77);
         assert_eq!(options[0].name.as_str(), "Afrikaans");
         for pair in options.windows(2) {
             let a = pair[0].name.to_lowercase();
@@ -17367,16 +17938,16 @@ mod playback_lang_tests {
         }
         let hr = options.iter().find(|o| o.code.as_str() == "hrv").unwrap();
         assert_eq!(hr.name.as_str(), "Kroatisk");
-        let pt = options
+        let es = options
             .iter()
-            .find(|o| o.code.as_str() == "pt-br")
+            .find(|o| o.code.as_str() == "es-la")
             .unwrap();
-        assert_eq!(pt.name.as_str(), "Portugisisk (BR)");
+        assert_eq!(es.name.as_str(), "Spansk (Latinamerika)");
         let en = playback_lang_options(true);
         let hr_en = en.iter().find(|o| o.code.as_str() == "hrv").unwrap();
         assert_eq!(hr_en.name.as_str(), "Croatian");
-        let pt_en = en.iter().find(|o| o.code.as_str() == "pt-br").unwrap();
-        assert_eq!(pt_en.name.as_str(), "Portuguese (BR)");
+        let es_en = en.iter().find(|o| o.code.as_str() == "es-la").unwrap();
+        assert_eq!(es_en.name.as_str(), "Spanish (Latin America)");
     }
 
     #[test]
@@ -17390,11 +17961,7 @@ mod playback_lang_tests {
 
     #[test]
     fn stored_aliases_select_the_matching_picker_code() {
-        assert_eq!(playback_lang_selected(" ptx "), "ptx");
-        assert_eq!(playback_lang_selected("POB"), "pt-br");
-        assert_eq!(playback_lang_selected("pt_br"), "pt-br");
-        assert_eq!(playback_lang_selected("ptb"), "pt-br");
-        assert_eq!(playback_lang_selected("pt-pt"), "por");
+        assert_eq!(playback_lang_selected(" zzz "), "zzz");
         assert_eq!(playback_lang_selected("en"), "eng");
         assert_eq!(playback_lang_selected("da"), "dan");
         assert_eq!(playback_lang_selected("nb"), "nor");
@@ -17402,8 +17969,6 @@ mod playback_lang_tests {
         assert_eq!(playback_lang_selected("chi-tw"), "zh-tw");
         assert_eq!(playback_lang_selected("zh-hant"), "zh-tw");
         assert_eq!(playback_lang_selected("yue"), "zhc");
-        assert_eq!(playback_lang_selected("por"), "por");
-        assert_eq!(playback_lang_selected("pt"), "por");
         assert_eq!(playback_lang_selected("hr"), "hrv");
         assert_eq!(playback_lang_selected("sk"), "slk");
         assert_eq!(playback_lang_selected("fa"), "fas");
@@ -17414,6 +17979,8 @@ mod playback_lang_tests {
         assert_eq!(playback_lang_selected("iw"), "heb");
         assert_eq!(playback_lang_selected("Tysk"), "deu");
         assert_eq!(playback_lang_selected("Kroatisk"), "hrv");
+        assert_eq!(playback_lang_selected("GRÆSK"), "ell");
+        assert_eq!(playback_lang_selected("RUMÆNSK"), "ron");
         assert_eq!(playback_lang_selected("  "), "");
     }
 
@@ -17428,7 +17995,7 @@ mod playback_lang_tests {
         let common = codes("  ", "", false);
         assert_eq!(common.len(), PLAYBACK_COMMON_CODES.len());
         assert!(common.len() < PLAYBACK_LANGUAGES.len());
-        for code in ["dan", "eng", "deu", "por", "pt-br", "jpn"] {
+        for code in ["dan", "eng", "deu", "spa", "jpn"] {
             assert!(common.contains(&code.to_string()), "{code} should be common");
         }
         assert!(!common.contains(&"zul".to_string()));
@@ -17459,13 +18026,9 @@ mod playback_lang_tests {
         assert_eq!(codes("graesk"), vec!["ell"]);
         // English name finds the Danish-named entry.
         assert_eq!(codes("german"), vec!["deu"]);
-        // Older code and 2-letter code find the same language.
-        assert_eq!(codes("pob"), vec!["pt-br"]);
+        // Older alias and 2-letter code find the same language.
+        assert_eq!(codes("iw"), vec!["heb"]);
         assert_eq!(codes("hr"), vec!["hrv"]);
-        // "pt" matches both Portuguese choices.
-        let pt = codes("pt");
-        assert!(pt.contains(&"por".to_string()));
-        assert!(pt.contains(&"pt-br".to_string()));
         // Every word must match: "kinesisk traditionelt" finds one Chinese row.
         assert_eq!(codes("kinesisk traditionelt"), vec!["zh-tw"]);
         assert!(codes("zzzz").is_empty());
@@ -17479,12 +18042,12 @@ mod playback_lang_tests {
         );
         assert_eq!(playback_lang_display("  ; ", false, "Ingen"), "Ingen");
         assert_eq!(
-            playback_lang_display("por", false, "Automatisk"),
-            "Portugisisk"
+            playback_lang_display("es-la", false, "Automatisk"),
+            "Spansk (Latinamerika)"
         );
         assert_eq!(
-            playback_lang_display("pt-br", true, "Automatic"),
-            "Portuguese (BR)"
+            playback_lang_display("zh-tw", true, "Automatic"),
+            "Chinese (Traditional)"
         );
         assert_eq!(
             playback_lang_display("en, ja", false, "Automatisk"),
@@ -17495,20 +18058,12 @@ mod playback_lang_tests {
             "Kinesisk (traditionelt)"
         );
         assert_eq!(
-            playback_lang_display("pt-pt", false, "Automatisk"),
-            "Portugisisk"
-        );
-        assert_eq!(
-            playback_lang_display("ptb", true, "Automatic"),
-            "Portuguese (BR)"
-        );
-        assert_eq!(
             playback_lang_display("iw", false, "Automatisk"),
             "Hebraisk"
         );
         assert_eq!(
-            playback_lang_display("portuguese", false, "Automatisk"),
-            "Portugisisk"
+            playback_lang_display("spanish", false, "Automatisk"),
+            "Spansk"
         );
         assert_eq!(playback_lang_display("xx", false, "Automatisk"), "XX");
     }
@@ -17960,7 +18515,10 @@ mod stream_display_tests {
 
 #[cfg(test)]
 mod player_bar_tests {
-    use super::{player_bar_should_hide, player_cursor_activity, subtitle_panel_w, video_area};
+    use super::{
+        mouse_should_hide, player_bar_should_hide, player_cursor_activity, subtitle_panel_w,
+        video_area,
+    };
 
     #[test]
     fn cursor_activity_requires_movement_on_the_player() {
@@ -17994,6 +18552,20 @@ mod player_bar_tests {
     }
 
     #[test]
+    fn mouse_hides_after_the_configured_idle_time_over_the_video() {
+        // Args: idle_ms, hide_secs, pointer_on_video, menu_open, loading,
+        // dragging.
+        assert!(!mouse_should_hide(3999, 4, true, false, false, false));
+        assert!(mouse_should_hide(4000, 4, true, false, false, false));
+        assert!(!mouse_should_hide(12000, 0, true, false, false, false));
+        assert!(!mouse_should_hide(12000, 4, false, false, false, false));
+        assert!(!mouse_should_hide(12000, 4, true, true, false, false));
+        assert!(!mouse_should_hide(12000, 4, true, false, true, false));
+        assert!(!mouse_should_hide(12000, 4, true, false, false, true));
+        assert!(mouse_should_hide(1000, 1, true, false, false, false));
+    }
+
+    #[test]
     fn subtitle_panel_docks_left_and_never_exceeds_the_window() {
         // 640 px rail scaled like the bar tier and capped at 52 % of the
         // window width: at 1280 px (k = 1.0) the panel is 640 px and the
@@ -18007,14 +18579,88 @@ mod player_bar_tests {
 
     #[test]
     fn video_area_fills_the_space_next_to_the_subtitle_panel() {
+        let strip = super::PLAYER_BAR_H.round() as i32;
         // Menu closed: the video fills the client area.
-        assert_eq!(video_area(1280, 800, 0, 148), (0, 0, 1280, 800));
+        assert_eq!(video_area(1280, 800, 0, strip), (0, 0, 1280, 800));
         assert_eq!(video_area(1280, 800, 640, 0), (0, 0, 1280, 800));
-        // Subtitle menu open: right of the 640 px panel and above the 148 px
-        // bottom bar.
-        assert_eq!(video_area(1280, 800, 640, 148), (640, 0, 640, 652));
+        // Subtitle menu open: right of the 640 px panel and above the bottom
+        // bar strip.
+        assert_eq!(
+            video_area(1280, 800, 640, strip),
+            (640, 0, 640, 800 - strip as u32)
+        );
         // Tiny windows keep a 16 px video area.
         assert_eq!(video_area(100, 80, 90, 70), (84, 0, 16, 16));
+    }
+
+    #[test]
+    fn player_bar_height_matches_the_slint_bar() {
+        // PLAYER_BAR_H drives the Win32 bar window, the video strip and the
+        // banner position; the Slint PlayerBar must use the same logical
+        // height or the bar and the strip stop lining up. The responsive tiers
+        // scale it with bar-k.
+        let h = super::PLAYER_BAR_H.round() as i32;
+        let slint = include_str!("../ui-native/app.slint");
+        for needle in [
+            format!("height: {h}px;"),
+            format!("win-h: {h}px;"),
+            format!("bar-h: {h}px * root.bar-k;"),
+        ] {
+            assert!(slint.contains(&needle), "app.slint is missing `{needle}`");
+        }
+        assert_eq!(super::bar_tier(1280.0).0, 1.0);
+        assert_eq!(super::bar_tier(1920.0).0, 1.12);
+        assert!(super::bar_tier(1159.0).2);
+        assert!(!super::bar_tier(1160.0).2);
+        assert!(super::bar_tier(900.0).2);
+    }
+
+    #[test]
+    fn controls_transparency_snaps_to_the_setting_chips() {
+        assert_eq!(super::controls_transparency_value(0), 0);
+        assert_eq!(super::controls_transparency_value(40), 40);
+        assert_eq!(super::controls_transparency_value(37), 40);
+        assert_eq!(super::controls_transparency_value(80), 80);
+        assert_eq!(super::controls_transparency_value(100), 80);
+    }
+
+    #[test]
+    fn bar_scale_snaps_to_the_setting_chips() {
+        assert_eq!(super::bar_scale_value(80), 80);
+        assert_eq!(super::bar_scale_value(100), 100);
+        assert_eq!(super::bar_scale_value(120), 120);
+        assert_eq!(super::bar_scale_value(95), 100);
+        assert_eq!(super::bar_scale_value(200), 120);
+    }
+
+    #[test]
+    fn bar_scale_scales_the_tier_and_its_breakpoints() {
+        // Standard size is the plain responsive tier.
+        assert_eq!(super::bar_tier_for(1280.0, 100), super::bar_tier(1280.0));
+        // Large bar: a 1440 px window behaves like a 1200 px window scaled
+        // up 1.2x (standard tier, k = 1.2) and stays out of the compact tier.
+        let (k, pad, compact) = super::bar_tier_for(1440.0, 120);
+        assert!((k - 1.2).abs() < 0.001);
+        assert!((pad - 28.8).abs() < 0.001);
+        assert!(!compact);
+        // Large bar turns compact earlier than standard: 1350 px is compact
+        // at 120 % (1125 px effective) but not at 100 %.
+        assert!(super::bar_tier_for(1350.0, 120).2);
+        assert!(!super::bar_tier_for(1350.0, 100).2);
+        // Compact bar: 1280 px is treated like 1600 px (large tier) scaled
+        // down 0.8x, so it keeps the labelled buttons.
+        let (k, _pad, compact) = super::bar_tier_for(1280.0, 80);
+        assert!((k - 0.896).abs() < 0.001);
+        assert!(!compact);
+    }
+
+    #[test]
+    fn hide_mouse_seconds_snap_to_the_setting_chips() {
+        assert_eq!(super::hide_mouse_secs_value(0), 0);
+        assert_eq!(super::hide_mouse_secs_value(4), 4);
+        assert_eq!(super::hide_mouse_secs_value(6), 5);
+        assert_eq!(super::hide_mouse_secs_value(8), 10);
+        assert_eq!(super::hide_mouse_secs_value(99), 10);
     }
 }
 
@@ -18429,15 +19075,15 @@ mod live_guide_tests {
         );
         // ... and one that runs past the end is cut at the end.
         let (x, w) =
-            Ctl::live_guide_block_span(end - 30 * 60_000, end + 3600_000, origin, end).unwrap();
+            Ctl::live_guide_block_span(end - 30 * 60_000, end + 3_600_000, origin, end).unwrap();
         assert_eq!((x, w), (Ctl::live_guide_px(end, origin) - 90.0, 90.0));
         // Outside the span, empty, or too thin for a block: no block.
         assert_eq!(
-            Ctl::live_guide_block_span(origin - 3600_000, origin, origin, end),
+            Ctl::live_guide_block_span(origin - 3_600_000, origin, origin, end),
             None
         );
         assert_eq!(
-            Ctl::live_guide_block_span(end, end + 3600_000, origin, end),
+            Ctl::live_guide_block_span(end, end + 3_600_000, origin, end),
             None
         );
         assert_eq!(
@@ -18470,15 +19116,15 @@ mod live_guide_tests {
         guide.insert(
             "kanal.dk".into(),
             vec![
-                prog(0, 3600_000, "Morgen"),
-                prog(3600_000, 7200_000, "  "),
-                prog(7200_000, 10_800_000, "Aften"),
+                prog(0, 3_600_000, "Morgen"),
+                prog(3_600_000, 7_200_000, "  "),
+                prog(7_200_000, 10_800_000, "Aften"),
             ],
         );
         let (now, next) = Ctl::live_now_next(&guide, &ch, 1000);
         assert_eq!(now.map(|p| p.title.as_str()), Some("Morgen"));
         assert_eq!(next.map(|p| p.title.as_str()), Some("Aften"));
-        let (now, next) = Ctl::live_now_next(&guide, &ch, 3600_000);
+        let (now, next) = Ctl::live_now_next(&guide, &ch, 3_600_000);
         assert!(now.is_none());
         assert_eq!(next.map(|p| p.title.as_str()), Some("Aften"));
     }
@@ -18486,12 +19132,166 @@ mod live_guide_tests {
     #[test]
     fn guide_origin_is_local_midnight() {
         let now = win::epoch_ms() as i64;
-        for ms in [now, now - 5 * 3600_000, now + 30 * 3600_000] {
+        for ms in [now, now - 5 * 3_600_000, now + 30 * 3_600_000] {
             let midnight = Ctl::live_local_midnight(ms);
             assert!(midnight <= ms);
-            assert!(ms - midnight < 25 * 3600_000);
+            assert!(ms - midnight < 25 * 3_600_000);
             assert_eq!(win::local_clock_at(midnight), Some((0, 0)));
-            assert_eq!(Ctl::live_local_midnight(midnight + 3600_000), midnight);
+            assert_eq!(Ctl::live_local_midnight(midnight + 3_600_000), midnight);
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_rank_tests {
+    use super::{
+        StreamChoice, StreamDto, StreamGroupDto, extend_stream_choices, magnet_info_hash,
+        sort_stream_choices, stream_choices, stream_dedup_key, stream_quality_rank, stream_score,
+        stream_size_gb,
+    };
+
+    fn choice(
+        addon: &str,
+        quality: &'static str,
+        name: &str,
+        detail: &str,
+        url: &str,
+    ) -> StreamChoice {
+        StreamChoice {
+            addon_id: addon.to_string(),
+            addon_order: 0,
+            provider: "Alpha".to_string(),
+            name: name.to_string(),
+            detail: detail.to_string(),
+            meta: String::new(),
+            quality,
+            playable: !url.is_empty() && !url.starts_with("magnet:"),
+            url: url.to_string(),
+            headers: None,
+            binge_group: None,
+            sub_hash: None,
+            sub_size: None,
+            sub_filename: None,
+        }
+    }
+
+    #[test]
+    fn magnet_only_stream_is_listed_but_not_playable() {
+        let group = StreamGroupDto {
+            search_gen: 1,
+            order: 0,
+            addon_id: "a".to_string(),
+            addon_name: "Alpha".to_string(),
+            streams: vec![
+                StreamDto {
+                    name: Some("Torrent".to_string()),
+                    title: None,
+                    description: None,
+                    url: None,
+                    info_hash: Some("ABCDEF".to_string()),
+                    behavior_hints: None,
+                },
+                StreamDto {
+                    name: Some("Direkte".to_string()),
+                    title: None,
+                    description: None,
+                    url: Some("https://a/1".to_string()),
+                    info_hash: None,
+                    behavior_hints: None,
+                },
+            ],
+        };
+        let list = stream_choices(&group);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].playable);
+        assert_eq!(list[0].url, "magnet:?xt=urn:btih:ABCDEF");
+        assert!(list[1].playable);
+    }
+
+    #[test]
+    fn sizes_are_read_from_gb_and_mb_text() {
+        assert!((stream_size_gb("📦 2.74 GB · 🇬🇧 English") - 2.74).abs() < 1e-9);
+        assert!((stream_size_gb("1.5 GiB") - 1.5).abs() < 1e-9);
+        assert!((stream_size_gb("700 MB") - 700.0 / 1024.0).abs() < 1e-9);
+        assert_eq!(stream_size_gb("1080p web-dl"), 0.0);
+        assert_eq!(stream_size_gb("1500 GB"), 0.0);
+    }
+
+    #[test]
+    fn dedup_key_uses_hash_then_url_then_name() {
+        let m1 = choice("a", "1080p", "One", "", "magnet:?xt=urn:btih:AbCdEf&dn=one");
+        let m2 = choice("b", "1080p", "Two", "", "magnet:?xt=urn:btih:abcdef");
+        assert_eq!(magnet_info_hash(&m1.url), Some("AbCdEf"));
+        assert_eq!(stream_dedup_key(&m1), "btih:abcdef");
+        assert_eq!(stream_dedup_key(&m2), "btih:abcdef");
+        let u1 = choice("a", "1080p", "One", "", "https://CDN/a");
+        let u2 = choice("b", "1080p", "Two", "", "https://cdn/a");
+        assert_eq!(stream_dedup_key(&u1), stream_dedup_key(&u2));
+        let n1 = choice("a", "1080p", "Uden link", "", "");
+        let n2 = choice("b", "1080p", "uden link", "", "");
+        assert_eq!(stream_dedup_key(&n1), "name:alpha|uden link");
+        assert_eq!(stream_dedup_key(&n1), stream_dedup_key(&n2));
+    }
+
+    #[test]
+    fn score_prefers_binge_then_cached_danish_direct_and_size() {
+        let plain = choice("a", "1080p", "Film", "", "https://a/1");
+        let mut cached = choice("a", "1080p", "Film", "[Cached]", "https://a/2");
+        cached.binge_group = Some("grp-1".to_string());
+        let dansk = choice("a", "1080p", "Film", "Dansk tale", "https://a/3");
+        assert!(stream_score(&cached, Some("grp-1")) > stream_score(&cached, Some("grp-2")));
+        assert!(stream_score(&cached, Some("grp-1")) > stream_score(&dansk, Some("grp-1")));
+        assert!(stream_score(&dansk, None) > stream_score(&plain, None));
+        let big = choice("a", "1080p", "Film 20 GB", "", "https://a/4");
+        let small = choice("a", "1080p", "Film 2 GB", "", "https://a/5");
+        assert!(stream_score(&big, None) > stream_score(&small, None));
+        let magnet = choice("a", "1080p", "Film", "", "magnet:?xt=urn:btih:aa");
+        assert!(stream_score(&plain, None) > stream_score(&magnet, None));
+        // Whole words only: "individual" must not count as "dual" audio.
+        let individual = choice("a", "1080p", "Individual", "", "https://a/6");
+        assert_eq!(stream_score(&individual, None), stream_score(&plain, None));
+    }
+
+    #[test]
+    fn sorting_puts_best_quality_first_and_keeps_addon_order_on_ties() {
+        let mut s0 = choice("a", "720p", "A", "", "https://a/1");
+        let mut s1 = choice("a", "4K", "B", "", "https://a/2");
+        let mut s2 = choice("a", "1080p", "C", "", "https://a/3");
+        let mut s3 = choice("a", "1080p", "D", "", "https://a/4");
+        s0.addon_order = 3;
+        s1.addon_order = 0;
+        s2.addon_order = 2;
+        s3.addon_order = 1;
+        let mut list = vec![s0, s1, s2, s3];
+        sort_stream_choices(&mut list, None);
+        assert_eq!(
+            list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["B", "D", "C", "A"]
+        );
+        assert!(stream_quality_rank("4K") < stream_quality_rank("1080p"));
+        assert_eq!(
+            stream_quality_rank("ukendt"),
+            stream_quality_rank("other")
+        );
+    }
+
+    #[test]
+    fn extend_skips_duplicates_and_sorts_new_streams_in() {
+        let mut list = vec![choice("a", "1080p", "One", "", "https://a/1")];
+        extend_stream_choices(
+            &mut list,
+            vec![
+                choice("b", "1080p", "Kopi", "", "https://A/1"),
+                choice("b", "720p", "Lavere", "", "https://b/2"),
+                choice("b", "4K", "Bedste", "", "https://b/3"),
+                choice("c", "1080p", "Magnet", "", "magnet:?xt=urn:btih:ff"),
+                choice("c", "1080p", "Magnet kopi", "", "magnet:?xt=urn:btih:FF"),
+            ],
+            None,
+        );
+        assert_eq!(
+            list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["Bedste", "One", "Magnet", "Lavere"]
+        );
     }
 }

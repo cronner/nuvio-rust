@@ -243,7 +243,7 @@ mod tests {
         ns.put_bool("hardware_decoding", true).unwrap();
         ns.put_int("volume", 85).unwrap();
         ns.put_float("speed", 1.25).unwrap();
-        let set: BTreeSet<String> = ["pt-BR", "en"].into_iter().map(str::to_string).collect();
+        let set: BTreeSet<String> = ["en-US", "en"].into_iter().map(str::to_string).collect();
         ns.put_string_set("sub_langs", &set).unwrap();
 
         assert_eq!(ns.get_bool("hardware_decoding").unwrap(), Some(true));

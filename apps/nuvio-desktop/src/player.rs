@@ -1136,6 +1136,138 @@ fn apply_resize_mode(api: &MpvApi, handle: *mut c_void, mode: &str) -> Result<()
     mpv_set_prop(api, handle, "panscan", panscan)
 }
 
+/// Buffer seconds the live prefill accepts above the target before it lets
+/// playback start.
+const LIVE_PREFILL_MARGIN: f64 = 0.05;
+/// Cache must reach this many seconds once before a stalled cache counts as a
+/// failed prefill. Below it the stream is still connecting.
+const LIVE_PREFILL_STALL_FLOOR: f64 = 0.5;
+/// Give up when the cache has not grown for this long.
+const LIVE_PREFILL_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+/// Give up this many seconds after the target when the cache never reaches it.
+const LIVE_PREFILL_TIMEOUT_EXTRA: f64 = 8.0;
+
+/// What the event thread must send to mpv for one live-buffer prefill tick.
+#[derive(Debug, PartialEq)]
+enum LivePrefillAction {
+    /// Still filling; call again on the next tick.
+    Wait,
+    /// The target is in the cache: send `pause no` and log the success when
+    /// mpv accepts it (the attempt then ends).
+    Release { started_ms: u128, cache_secs: f64 },
+    /// The file ended, the timeout passed or the cache stopped growing: send
+    /// `pause no` and start playback (an ended file ends the attempt even if
+    /// mpv rejects the call).
+    GiveUp { reason: &'static str, cache_secs: f64 },
+}
+
+/// Live-buffer prefill: mpv stays paused until the demuxer cache holds the
+/// chosen number of seconds, so playback starts behind live and can absorb
+/// network jitter. The event thread calls `tick` on every wakeup.
+struct LivePrefill {
+    target_secs: f64,
+    active: bool,
+    started: std::time::Instant,
+    best_cache: f64,
+    last_growth: std::time::Instant,
+    error_logged: bool,
+}
+
+impl LivePrefill {
+    fn new(target_secs: u32, now: std::time::Instant) -> Self {
+        let target_secs = target_secs as f64;
+        Self {
+            target_secs,
+            active: target_secs > 0.0,
+            started: now,
+            best_cache: 0.0,
+            last_growth: now,
+            error_logged: false,
+        }
+    }
+
+    /// True while the caller should show loading instead of pause.
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn tick(
+        &mut self,
+        now: std::time::Instant,
+        cache_secs: f64,
+        ended: bool,
+    ) -> LivePrefillAction {
+        if !self.active {
+            return LivePrefillAction::Wait;
+        }
+        // An ended stream wins over a reached target, so a rejected
+        // `pause no` cannot keep retrying after the file is over.
+        if ended {
+            return LivePrefillAction::GiveUp {
+                reason: "ended",
+                cache_secs,
+            };
+        }
+        if cache_secs >= self.target_secs + LIVE_PREFILL_MARGIN {
+            return LivePrefillAction::Release {
+                started_ms: now.duration_since(self.started).as_millis(),
+                cache_secs,
+            };
+        }
+        if cache_secs > self.best_cache + LIVE_PREFILL_MARGIN {
+            self.best_cache = cache_secs;
+            self.last_growth = now;
+        }
+        // The caller only stops the attempt when mpv accepts `pause no` (or
+        // the file ended), so the state stays active until then.
+        if self.best_cache >= LIVE_PREFILL_STALL_FLOOR
+            && now.duration_since(self.last_growth) >= LIVE_PREFILL_STALL
+        {
+            return LivePrefillAction::GiveUp {
+                reason: "stalled",
+                cache_secs,
+            };
+        }
+        let deadline = self.target_secs + LIVE_PREFILL_TIMEOUT_EXTRA;
+        if now.duration_since(self.started) >= std::time::Duration::from_secs_f64(deadline) {
+            return LivePrefillAction::GiveUp {
+                reason: "timeout",
+                cache_secs,
+            };
+        }
+        LivePrefillAction::Wait
+    }
+
+    /// Returns true when this is the first rejected `pause no` call.
+    fn note_start_error(&mut self) -> bool {
+        if self.error_logged {
+            false
+        } else {
+            self.error_logged = true;
+            true
+        }
+    }
+
+    /// `pause no` was accepted: the prefill attempt is over.
+    fn finish(&mut self) {
+        self.active = false;
+    }
+
+    fn release_log(&self, action: &LivePrefillAction) -> String {
+        match action {
+            LivePrefillAction::Release { started_ms, cache_secs } => format!(
+                "player: live-buffer {:.0}s klar efter {} ms (cache {:.1}s)",
+                self.target_secs, started_ms, cache_secs
+            ),
+            LivePrefillAction::GiveUp { reason, cache_secs } => format!(
+                "player: live-buffer {:.0}s ikke naaet ({reason}, cache {:.1}s) - starter afspilningen",
+                self.target_secs, cache_secs
+            ),
+            LivePrefillAction::Wait => String::new(),
+        }
+    }
+}
+
 impl EmbeddedPlayer {
     pub fn new() -> Self {
         Self {
@@ -1156,6 +1288,8 @@ impl EmbeddedPlayer {
         audio_url: Option<&str>,
         audio_device: Option<&str>,
         resize_mode: &str,
+        // Live-buffer i sekunder bagud (0 = spil ved live-kanten). Kun live.
+        live_delay_secs: u32,
     ) -> Result<bool, String> {
         self.stop();
 
@@ -1182,7 +1316,14 @@ impl EmbeddedPlayer {
         let parent_id = surface.parent_id();
         let api = MpvApi::load()?;
 
-        let handle = create_and_init_mpv(&api, &wid, headers.as_ref(), start_secs, options)?;
+        let handle = create_and_init_mpv(
+            &api,
+            &wid,
+            headers.as_ref(),
+            start_secs,
+            options,
+            live_delay_secs,
+        )?;
         // A pinned audio output from the player's Audio menu. Only device
         // names mpv lists right now are applied; a removed device falls back
         // to auto (follow the Windows default device).
@@ -1213,8 +1354,8 @@ impl EmbeddedPlayer {
             ));
         }
         mpv_cmd(&api, handle, &["loadfile", url, "replace"])?;
-        // Áudio de outra fonte (vídeo 4K de um provedor + áudio pt-BR de outro):
-        // o mpv toca a trilha do segundo arquivo/stream junto do vídeo.
+        // Audio from another source (4K video from one provider + audio from another):
+        // mpv plays the track of the second file/stream together with the video.
         if let Some(audio) = audio_url.map(str::trim).filter(|value| !value.is_empty()) {
             mpv_cmd(&api, handle, &["audio-add", audio, "select"])?;
         }
@@ -1348,13 +1489,16 @@ impl EmbeddedPlayer {
                 std::time::Duration::from_millis(200);
             let mut last_media_playing: Option<bool> = None;
             let mut last_media_update: Option<std::time::Instant> = None;
-            let mut cached = CachedPlayerState::default();
-            cached.position_secs = start_position(start_secs);
+            let mut cached = CachedPlayerState {
+                position_secs: start_position(start_secs),
+                ..Default::default()
+            };
             let mut last_emit = std::time::Instant::now()
                 .checked_sub(CONTINUOUS_EMIT_INTERVAL)
                 .unwrap_or_else(std::time::Instant::now);
             let mut pending_continuous = false;
             let mut upscale_done = false;
+            let mut prefill = LivePrefill::new(live_delay_secs, std::time::Instant::now());
             #[cfg(target_os = "windows")]
             let mut audio_watch = audio_output_watch::AudioOutputWatch::new();
             #[cfg(target_os = "windows")]
@@ -1371,6 +1515,10 @@ impl EmbeddedPlayer {
                             .as_secs_f64()
                             .max(0.005)
                     }
+                } else if prefill.is_active() {
+                    // Live-bufferen fyldes op: vaagn jævnligt for at slippe
+                    // afspilningen eller opgive, hvis cachen går i stå.
+                    0.2
                 } else {
                     // A finite timeout lets the event thread check for a new
                     // Windows default audio device while playback is idle.
@@ -1507,6 +1655,44 @@ impl EmbeddedPlayer {
                     }
                 }
 
+                if prefill.is_active() {
+                    let now = std::time::Instant::now();
+                    let ended = ended_clone.load(Ordering::Relaxed);
+                    let action = prefill.tick(now, cached.demux_cache, ended);
+                    // Et afvist pause-kald proeves igen ved naeste tick, saa
+                    // afspilleren ikke kan blive staaende paa pausen.
+                    match action {
+                        LivePrefillAction::Wait => {}
+                        LivePrefillAction::Release { .. } => {
+                            match mpv_set_prop_async(&api_evt, h_ptr, "pause", "no") {
+                                Ok(()) => {
+                                    prefill.finish();
+                                    crate::crash_log::note(&prefill.release_log(&action));
+                                }
+                                Err(error) => {
+                                    if prefill.note_start_error() {
+                                        crate::crash_log::note(&format!(
+                                            "player: live-buffer kunne ikke starte afspilningen: {error} - proever igen"
+                                        ));
+                                    }
+                                }
+                            }
+                            dirty_discrete = true;
+                        }
+                        LivePrefillAction::GiveUp { .. } => {
+                            if prefill.note_start_error() {
+                                crate::crash_log::note(&prefill.release_log(&action));
+                            }
+                            let unpaused = ended
+                                || mpv_set_prop_async(&api_evt, h_ptr, "pause", "no").is_ok();
+                            if unpaused {
+                                prefill.finish();
+                            }
+                            dirty_discrete = true;
+                        }
+                    }
+                }
+
                 let should_emit = if dirty_discrete {
                     true
                 } else if dirty_continuous || pending_continuous {
@@ -1525,7 +1711,14 @@ impl EmbeddedPlayer {
                     pending_continuous = false;
                     let ff = first_clone.load(Ordering::Relaxed);
                     let ended = ended_clone.load(Ordering::Relaxed);
-                    let payload = cached.build_payload(ff, ended);
+                    let mut payload = cached.build_payload(ff, ended);
+                    if prefill.is_active() {
+                        // Bufferen fyldes op foer start: vis indlaesning, ikke
+                        // pause, saa knappen ikke staar som "afspil" i mellemtiden.
+                        payload.paused = false;
+                        payload.buffering = false;
+                        payload.loading = true;
+                    }
                     // The overlay only exists on Linux; skip the JS string on
                     // Windows/macOS where it would be built and thrown away.
                     #[cfg(target_os = "linux")]
@@ -1944,7 +2137,7 @@ fn ensure_c_lc_numeric() {
             && let Ok(setlocale) = libc
                 .get::<unsafe extern "C" fn(c_int, *const c_char) -> *const c_char>(b"setlocale\0")
         {
-            // GTK initializes LC_NUMERIC from user locale (e.g. pt_BR.UTF-8), causing libmpv's mpv_create() to return NULL.
+            // GTK initializes LC_NUMERIC from the user locale (e.g. de_DE.UTF-8), causing libmpv's mpv_create() to return NULL.
             const LC_NUMERIC: c_int = 1;
             setlocale(LC_NUMERIC, c"C".as_ptr().cast());
         }
@@ -1967,8 +2160,12 @@ fn create_and_init_mpv(
     headers: Option<&HashMap<String, String>>,
     start_secs: Option<f64>,
     options: &crate::video_options::VideoOptions,
+    live_delay_secs: u32,
 ) -> Result<*mut c_void, String> {
     ensure_c_lc_numeric();
+    // Live-buffer: mpv starter paa pause, og cachen fyldes til det valgte
+    // antal sekunder, foer afspilningen slippes (se prefill i play()).
+    let start_paused = live_delay_secs > 0;
 
     #[cfg(target_os = "linux")]
     let base: &[(&str, &str, &str)] = &[
@@ -2013,6 +2210,11 @@ fn create_and_init_mpv(
         let _ = mpv_set_opt(api, handle, "cursor-autohide", "no");
         let _ = mpv_set_opt(api, handle, "keep-open", "yes");
         let _ = mpv_set_opt(api, handle, "idle", "yes");
+        // Live-buffer: start paa pause, saa cachen kan fyldes op, foer
+        // afspilningen slippes (se prefill i play()).
+        if start_paused {
+            let _ = mpv_set_opt(api, handle, "pause", "yes");
+        }
         let _ = mpv_set_opt(api, handle, "vo", vo);
         let _ = mpv_set_opt(api, handle, "force-window", "immediate");
         let _ = mpv_set_opt(api, handle, "gpu-context", gpu_ctx);
@@ -2035,7 +2237,14 @@ fn create_and_init_mpv(
         // Netvaerks-optionerne giver desuden en doed forbindelse en fast frist,
         // og mpv genoptager korte afbrydelser selv. Et afvist option skrives i
         // crash.log i stedet for at forsvinde.
-        let mut player_options = options.buffer_options().to_vec();
+        // En live-kanal med live-buffer faar forudlaesningen sat til den
+        // valgte forsinkelse i stedet for readahead_secs (se
+        // live_buffer_options), saa cachen fyldes praecist til forsinkelsen.
+        let mut player_options = if start_paused {
+            options.live_buffer_options().to_vec()
+        } else {
+            options.buffer_options().to_vec()
+        };
         player_options.push(("network-timeout", "20".to_string()));
         player_options.push((
             "stream-lavf-o",
@@ -2089,8 +2298,13 @@ fn create_and_init_mpv(
         }
         let rc = unsafe { (api.initialize)(handle) };
         if rc >= 0 {
+            let live_note = if start_paused {
+                format!(" (live-buffer {live_delay_secs}s)")
+            } else {
+                String::new()
+            };
             crate::crash_log::note(&format!(
-                "player: mpv klar (vo={vo}, hwdec={hwdec}): buffer {}MiB frem/{}MiB tilbage, forudlæsning {}s",
+                "player: mpv klar (vo={vo}, hwdec={hwdec}): buffer {}MiB frem/{}MiB tilbage, forudlæsning {}s{live_note}",
                 options.cache_mb,
                 options.demuxer_max_back_mb(),
                 options.readahead_secs,
@@ -2190,15 +2404,15 @@ fn mpv_set_opt_string_array(
     }
 }
 
-/// Fontes com esta altura ou mais já têm detalhe de sobra: `scale`/`cscale` nelas
-/// só gastam GPU e CPU sem recuperar nada.
+/// Sources at this height or higher already have enough detail: `scale`/`cscale`
+/// on them only cost GPU and CPU without recovering anything.
 const UPSCALE_MAX_SOURCE_HEIGHT: i64 = 1080;
 
 #[derive(Debug, PartialEq, Eq)]
 enum UpscaleDecision {
-    /// A altura ainda não é conhecida (propriedade zerada antes do primeiro frame).
+    /// The height is not known yet (property zero before the first frame).
     Wait,
-    /// Fonte 1080p ou maior: aplicar o filtro só custaria GPU/CPU.
+    /// Source 1080p or higher: applying the filter would only cost GPU/CPU.
     Skip,
     Apply,
 }
@@ -2213,7 +2427,7 @@ fn upscale_decision(height: i64) -> UpscaleDecision {
     }
 }
 
-/// Aplica o upscaler quando a altura real da fonte é conhecida — nunca antes.
+/// Applies the upscaler when the real height of the source is known — never before.
 fn apply_upscale_for_height(
     api: &MpvApi,
     handle: *mut c_void,
@@ -2974,8 +3188,10 @@ mod player_tests {
         assert_eq!(start_position(Some(2248.9)), 2248.9);
         assert_eq!(start_position(Some(2.0)), 0.0);
         assert_eq!(start_position(None), 0.0);
-        let mut state = CachedPlayerState::default();
-        state.position_secs = start_position(Some(2248.9));
+        let mut state = CachedPlayerState {
+            position_secs: start_position(Some(2248.9)),
+            ..Default::default()
+        };
         let payload = state.build_payload(false, false);
         assert!(payload.loading);
         assert_eq!(payload.position_secs, 2248.9);
@@ -3121,5 +3337,115 @@ mod audio_follow_tests {
             follow.tick(switch + AUDIO_FOLLOW_SETTLE, "no", true, false),
             AudioFollowAction::None
         );
+    }
+}
+
+#[cfg(test)]
+mod live_prefill_tests {
+    use super::{LivePrefill, LivePrefillAction};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn zero_target_is_inactive_and_does_nothing() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(0, t0);
+        assert!(!prefill.is_active());
+        assert_eq!(prefill.tick(t0 + Duration::from_secs(5), 12.0, false), LivePrefillAction::Wait);
+        assert!(!prefill.is_active());
+    }
+
+    #[test]
+    fn reaches_target_and_releases_with_timing() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(10, t0);
+        assert!(prefill.is_active());
+        // 10.04 s is still short of target + 0.05 s.
+        let early = prefill.tick(t0 + Duration::from_millis(900), 10.04, false);
+        assert_eq!(early, LivePrefillAction::Wait);
+        let ready = prefill.tick(t0 + Duration::from_millis(1157), 10.06, false);
+        assert_eq!(
+            ready,
+            LivePrefillAction::Release { started_ms: 1157, cache_secs: 10.06 }
+        );
+        assert_eq!(
+            prefill.release_log(&ready),
+            "player: live-buffer 10s klar efter 1157 ms (cache 10.1s)"
+        );
+        // A rejected `pause no` retries on the next tick: the attempt stays
+        // active until the caller stops it with finish() once mpv accepts.
+        assert!(prefill.is_active());
+        assert_eq!(
+            prefill.tick(t0 + Duration::from_secs(2), 10.06, false),
+            LivePrefillAction::Release { started_ms: 2000, cache_secs: 10.06 }
+        );
+        prefill.finish();
+        // Once released the prefill stays quiet.
+        assert!(!prefill.is_active());
+        assert_eq!(prefill.tick(t0 + Duration::from_secs(3), 9.0, false), LivePrefillAction::Wait);
+    }
+
+    #[test]
+    fn gives_up_when_the_cache_stops_growing() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(10, t0);
+        let grew = t0 + Duration::from_secs(1);
+        assert_eq!(prefill.tick(grew, 1.0, false), LivePrefillAction::Wait);
+        assert_eq!(prefill.tick(grew + Duration::from_millis(2900), 1.0, false), LivePrefillAction::Wait);
+        let stall = prefill.tick(grew + Duration::from_secs(3), 1.0, false);
+        assert_eq!(stall, LivePrefillAction::GiveUp { reason: "stalled", cache_secs: 1.0 });
+        assert!(prefill.is_active(), "stays active until mpv accepts pause no");
+        assert_eq!(
+            prefill.release_log(&stall),
+            "player: live-buffer 10s ikke naaet (stalled, cache 1.0s) - starter afspilningen"
+        );
+        prefill.finish();
+        assert!(!prefill.is_active());
+    }
+
+    #[test]
+    fn small_cache_does_not_count_as_stalled() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(10, t0);
+        // Below the 0.5 s floor the stream is still connecting.
+        assert_eq!(prefill.tick(t0 + Duration::from_secs(4), 0.4, false), LivePrefillAction::Wait);
+        assert_eq!(prefill.tick(t0 + Duration::from_secs(12), 0.4, false), LivePrefillAction::Wait);
+    }
+
+    #[test]
+    fn gives_up_when_the_timeout_passes() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(10, t0);
+        // Cache keeps growing slowly, so the stall rule never fires.
+        assert_eq!(prefill.tick(t0 + Duration::from_secs(17), 9.0, false), LivePrefillAction::Wait);
+        let late = prefill.tick(t0 + Duration::from_secs(18), 9.0, false);
+        assert_eq!(late, LivePrefillAction::GiveUp { reason: "timeout", cache_secs: 9.0 });
+        assert_eq!(
+            prefill.release_log(&late),
+            "player: live-buffer 10s ikke naaet (timeout, cache 9.0s) - starter afspilningen"
+        );
+    }
+
+    #[test]
+    fn gives_up_when_the_file_ends() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(10, t0);
+        let ended = prefill.tick(t0 + Duration::from_millis(300), 0.0, true);
+        assert_eq!(ended, LivePrefillAction::GiveUp { reason: "ended", cache_secs: 0.0 });
+        // A stream that ends after the target is met gives up instead of
+        // retrying the release forever.
+        let mut prefill = LivePrefill::new(10, t0);
+        let ended_at_target = prefill.tick(t0 + Duration::from_secs(1), 12.0, true);
+        assert_eq!(
+            ended_at_target,
+            LivePrefillAction::GiveUp { reason: "ended", cache_secs: 12.0 }
+        );
+    }
+
+    #[test]
+    fn start_error_is_logged_once() {
+        let t0 = Instant::now();
+        let mut prefill = LivePrefill::new(10, t0);
+        assert!(prefill.note_start_error());
+        assert!(!prefill.note_start_error());
     }
 }

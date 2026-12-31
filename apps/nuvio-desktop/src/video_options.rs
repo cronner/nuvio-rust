@@ -5,8 +5,12 @@ use std::path::{Path, PathBuf};
 /// 192 MB og opefter dækker 4K; 384/768 MB dækker 4K-remux med høj datatakt.
 pub const CACHE_MB_PRESETS: [u32; 5] = [36, 96, 192, 384, 768];
 pub const READAHEAD_SECS_PRESETS: [u32; 4] = [10, 20, 30, 60];
+/// Live-buffer i sekunder bagud i forhold til live (0 = Fra). Værdien snappes
+/// til listen som de øvrige buffer-valg.
+pub const LIVE_BUFFER_SECS_PRESETS: [u32; 5] = [0, 5, 10, 15, 30];
 pub const DEFAULT_CACHE_MB: u32 = 192;
 pub const DEFAULT_READAHEAD_SECS: u32 = 30;
+pub const DEFAULT_LIVE_BUFFER_SECS: u32 = 10;
 
 /// Lægger en gemt værdi på den nærmeste gyldige bufferstørrelse.
 pub fn snap_cache_mb(value: u32) -> u32 {
@@ -16,6 +20,11 @@ pub fn snap_cache_mb(value: u32) -> u32 {
 /// Lægger en gemt værdi på det nærmeste gyldige forudlæsning i sekunder.
 pub fn snap_readahead_secs(value: u32) -> u32 {
     snap_to_preset(value, &READAHEAD_SECS_PRESETS)
+}
+
+/// Lægger en gemt værdi på det nærmeste gyldige live-buffer i sekunder.
+pub fn snap_live_buffer_secs(value: u32) -> u32 {
+    snap_to_preset(value, &LIVE_BUFFER_SECS_PRESETS)
 }
 
 /// Gyldige valg for hardware decoding i Indstillinger.
@@ -46,7 +55,8 @@ pub fn normalize_hold_speed(value: f64) -> f64 {
     }
 }
 
-fn snap_to_preset(value: u32, presets: &[u32]) -> u32 {
+/// Lægger `value` på det nærmeste tal i `presets` (det første ved lige afstand).
+pub(crate) fn snap_to_preset(value: u32, presets: &[u32]) -> u32 {
     presets
         .iter()
         .copied()
@@ -72,6 +82,10 @@ pub struct PlaybackOptions {
     /// (lokale filer) og `cache-secs` (netværk, hvor cache-secs ellers
     /// overstyrer readahead-secs). Snappes til `READAHEAD_SECS_PRESETS`.
     pub readahead_secs: u32,
+    /// Live TV: hvor mange sekunder afspilningen starter bagud i forhold til
+    /// live, så netværksudsving ikke giver hak. 0 = Fra (spil ved live-kanten).
+    /// Snappes til `LIVE_BUFFER_SECS_PRESETS`.
+    pub live_buffer_secs: u32,
     /// Hardware decoding: "auto" (standardkæden), "safe" eller "off".
     pub hwdec: String,
     /// Video output: "auto", "gpu-next" eller "gpu".
@@ -95,6 +109,7 @@ impl Default for PlaybackOptions {
             gpu_adapter: String::new(),
             cache_mb: DEFAULT_CACHE_MB,
             readahead_secs: DEFAULT_READAHEAD_SECS,
+            live_buffer_secs: DEFAULT_LIVE_BUFFER_SECS,
             hwdec: "auto".into(),
             video_output: "auto".into(),
             downmix: false,
@@ -103,8 +118,8 @@ impl Default for PlaybackOptions {
     }
 }
 
-/// Filtros de ampliação que o player integrado só aplica depois de conhecer a
-/// altura real da fonte (ver `player::apply_upscale_for_height`).
+/// Upscale filters that the built-in player only applies after it knows the
+/// real height of the source (see `player::apply_upscale_for_height`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpscalePlan {
     pub scaler: &'static str,
@@ -119,6 +134,8 @@ pub struct VideoOptions {
     pub gpu_adapter: Option<String>,
     pub cache_mb: u32,
     pub readahead_secs: u32,
+    /// Live-buffer i sekunder bagud (0 = ingen). Kun live-afspilning.
+    pub live_buffer_secs: u32,
     /// Eksplicit video output fra Indstillinger (None = standardkæden).
     pub vo: Option<String>,
     /// Eksplicit hardware decoding ("no" eller "auto-safe"), None = standard.
@@ -157,32 +174,25 @@ fn normalize_lang_token(raw: &str) -> String {
 
 fn expand_single_lang_token(token: &str) -> Vec<String> {
     let expanded: &[&str] = match token {
-        "pt-br" | "ptbr" | "ptb" | "pob" | "portugues-br" | "portugues-brasil"
-        | "portuguese-br" | "portuguese-brazil" | "brasil" | "brazil" | "brazilian"
-        | "dublado" => &["pt-br", "ptb", "pob", "por", "pt"],
-        "pt-pt" | "portugues-pt" | "portuguese-pt" | "portugal" => &["pt-pt", "por", "pt"],
-        "pt" | "por" | "portugues" | "portuguese" => {
-            &["pt-br", "ptb", "pob", "por", "pt", "pt-pt"]
-        }
         "en-us" => &["en-us", "en", "eng"],
         "en-gb" => &["en-gb", "en", "eng"],
-        "en" | "eng" | "english" | "ingles" => &["en", "eng"],
-        "ja" | "jp" | "jpn" | "japanese" | "japones" => &["jpn", "ja", "jp"],
+        "en" | "eng" | "english" => &["en", "eng"],
+        "ja" | "jp" | "jpn" | "japanese" => &["jpn", "ja", "jp"],
         "es-la" | "es-419" | "latino" => &["es-la", "es-419", "spa", "es"],
         "es-es" | "castellano" => &["es-es", "spa", "es"],
-        "es" | "spa" | "spanish" | "espanhol" | "espanol" => {
+        "es" | "spa" | "spanish" | "espanol" => {
             &["es-la", "es-419", "spa", "es", "es-es"]
         }
-        "fr" | "fre" | "fra" | "french" | "frances" => &["fra", "fre", "fr"],
-        "de" | "ger" | "deu" | "german" | "alemao" => &["deu", "ger", "de"],
-        "it" | "ita" | "italian" | "italiano" => &["ita", "it"],
-        "ko" | "kor" | "korean" | "coreano" => &["kor", "ko"],
+        "fr" | "fre" | "fra" | "french" => &["fra", "fre", "fr"],
+        "de" | "ger" | "deu" | "german" => &["deu", "ger", "de"],
+        "it" | "ita" | "italian" => &["ita", "it"],
+        "ko" | "kor" | "korean" => &["kor", "ko"],
         "zh-cn" => &["zh-cn", "zho", "chi", "zh"],
         "zh-tw" => &["zh-tw", "zho", "chi", "zh"],
-        "zh" | "zho" | "chi" | "chinese" | "chines" => &["zho", "chi", "zh"],
+        "zh" | "zho" | "chi" | "chinese" => &["zho", "chi", "zh"],
         "zhc" | "yue" | "cantonese" => &["yue", "zhc", "zho", "chi", "zh"],
         "azb" => &["azb", "aze", "az"],
-        "ru" | "rus" | "russian" | "russo" => &["rus", "ru"],
+        "ru" | "rus" | "russian" => &["rus", "ru"],
         _ => {
             let mut list = vec![token.to_string()];
             if let Some((base, _)) = token.split_once('-')
@@ -196,7 +206,7 @@ fn expand_single_lang_token(token: &str) -> Vec<String> {
     expanded.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Expands a user language preference (e.g. `"pt-br"`, `"por"`, `"pt-br, eng"`)
+/// Expands a user language preference (e.g. `"es-la"`, `"spa"`, `"es-la, eng"`)
 /// into a deduplicated comma-separated mpv `alang`/`slang` priority list.
 pub fn expand_mpv_lang_list(pref: &str) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
@@ -235,16 +245,33 @@ impl VideoOptions {
     /// Fælles buffer-optioner til både den indlejrede og den eksterne mpv:
     /// frem-buffer, tilbage-buffer, forudlæsning for lokale filer og forudlæsning for
     /// netværksstreams (`cache-secs` overstyrer `demuxer-readahead-secs`, når
-    /// cachen er aktiv).
+    /// cachen er aktiv). Bruges til VOD og til den eksterne mpv.
     pub fn buffer_options(&self) -> [(&'static str, String); 4] {
+        self.buffer_options_with_readahead(self.readahead_secs)
+    }
+
+    /// Buffer-optioner til en live-kanal i den indlejrede afspiller. Når
+    /// live-bufferen er slået til (0 = Fra), er forudlæsningen det valgte
+    /// antal sekunder i stedet for `readahead_secs`, så cachen fyldes
+    /// præcist til forsinkelsen og ikke længere frem.
+    pub fn live_buffer_options(&self) -> [(&'static str, String); 4] {
+        let readahead_secs = if self.live_buffer_secs > 0 {
+            self.live_buffer_secs
+        } else {
+            self.readahead_secs
+        };
+        self.buffer_options_with_readahead(readahead_secs)
+    }
+
+    fn buffer_options_with_readahead(&self, readahead_secs: u32) -> [(&'static str, String); 4] {
         [
             ("demuxer-max-bytes", format!("{}MiB", self.cache_mb)),
             (
                 "demuxer-max-back-bytes",
                 format!("{}MiB", self.demuxer_max_back_mb()),
             ),
-            ("demuxer-readahead-secs", self.readahead_secs.to_string()),
-            ("cache-secs", self.readahead_secs.to_string()),
+            ("demuxer-readahead-secs", readahead_secs.to_string()),
+            ("cache-secs", readahead_secs.to_string()),
         ]
     }
 }
@@ -252,10 +279,10 @@ impl VideoOptions {
 impl PlaybackOptions {
     pub fn prepare(&self, anime: bool, cache: &Path) -> Result<VideoOptions, String> {
         let mut options = Vec::new();
-        // A ampliação fica fora de `options`: `scale`/`cscale` também custam GPU e CPU
-        // em fontes 1080p ou maiores, onde não há detalhe a recuperar. O player integrado
-        // aplica o filtro quando a altura da fonte é conhecida; o mpv externo recebe tudo
-        // de uma vez em `launch_mpv_external`.
+        // Upscaling stays out of `options`: `scale`/`cscale` also cost GPU and CPU
+        // on sources at 1080p or higher, where there is no detail to recover. The
+        // built-in player applies the filter when the source height is known; the
+        // external mpv gets everything at once in `launch_mpv_external`.
         let upscale = if self.upscale == "always" || (self.upscale == "anime" && anime) {
             Some(UpscalePlan {
                 scaler: match self.upscale_mode.as_str() {
@@ -306,6 +333,7 @@ impl PlaybackOptions {
         };
         let cache_mb = snap_cache_mb(self.cache_mb);
         let readahead_secs = snap_readahead_secs(self.readahead_secs);
+        let live_buffer_secs = snap_live_buffer_secs(self.live_buffer_secs);
         if self.downmix {
             options.extend([
                 ("audio-channels", "stereo"),
@@ -329,6 +357,7 @@ impl PlaybackOptions {
             gpu_adapter,
             cache_mb,
             readahead_secs,
+            live_buffer_secs,
             vo,
             hwdec,
         })
@@ -338,9 +367,9 @@ impl PlaybackOptions {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CACHE_MB, DEFAULT_READAHEAD_SECS, PlaybackOptions, expand_mpv_lang_list,
-        normalize_hwdec, normalize_hold_speed, normalize_video_output, snap_cache_mb,
-        snap_readahead_secs,
+        DEFAULT_CACHE_MB, DEFAULT_LIVE_BUFFER_SECS, DEFAULT_READAHEAD_SECS, PlaybackOptions,
+        expand_mpv_lang_list, normalize_hwdec, normalize_hold_speed, normalize_video_output,
+        snap_cache_mb, snap_live_buffer_secs, snap_readahead_secs,
     };
     use std::path::Path;
 
@@ -394,10 +423,21 @@ mod tests {
         let defaults = PlaybackOptions::default();
         assert_eq!(defaults.cache_mb, DEFAULT_CACHE_MB);
         assert_eq!(defaults.readahead_secs, DEFAULT_READAHEAD_SECS);
+        assert_eq!(defaults.live_buffer_secs, DEFAULT_LIVE_BUFFER_SECS);
 
         let prepared = defaults.prepare(false, Path::new(".")).expect("prepare");
         assert_eq!(prepared.cache_mb, 192);
         assert_eq!(prepared.readahead_secs, 30);
+        assert_eq!(prepared.live_buffer_secs, 10);
+        assert_eq!(
+            prepared.live_buffer_options(),
+            [
+                ("demuxer-max-bytes", "192MiB".to_string()),
+                ("demuxer-max-back-bytes", "48MiB".to_string()),
+                ("demuxer-readahead-secs", "10".to_string()),
+                ("cache-secs", "10".to_string()),
+            ]
+        );
         assert_eq!(
             prepared.buffer_options(),
             [
@@ -407,6 +447,59 @@ mod tests {
                 ("cache-secs", "30".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn live_buffer_snaps_to_the_ui_presets_and_sets_the_live_delay() {
+        assert_eq!(snap_live_buffer_secs(0), 0);
+        assert_eq!(snap_live_buffer_secs(2), 0);
+        assert_eq!(snap_live_buffer_secs(3), 5);
+        assert_eq!(snap_live_buffer_secs(7), 5);
+        assert_eq!(snap_live_buffer_secs(12), 10);
+        assert_eq!(snap_live_buffer_secs(14), 15);
+        assert_eq!(snap_live_buffer_secs(27), 30);
+        assert_eq!(snap_live_buffer_secs(999), 30);
+
+        // Fra = ingen forsinkelse.
+        let off = PlaybackOptions {
+            live_buffer_secs: 0,
+            ..Default::default()
+        }
+        .prepare(false, Path::new("."))
+        .expect("prepare");
+        assert_eq!(off.live_buffer_secs, 0);
+        // Fra bruger den almindelige forudlæsning til live også.
+        assert_eq!(
+            off.live_buffer_options()[2],
+            ("demuxer-readahead-secs", "30".to_string())
+        );
+        assert_eq!(off.live_buffer_options()[3], ("cache-secs", "30".to_string()));
+
+        // Live-bufferen har sin egen cache-secs og er ikke bundet af
+        // forudlæsningen, som kun gælder film og serier.
+        let live30 = PlaybackOptions {
+            readahead_secs: 10,
+            live_buffer_secs: 30,
+            ..Default::default()
+        }
+        .prepare(false, Path::new("."))
+        .expect("prepare");
+        assert_eq!(live30.live_buffer_secs, 30);
+        assert_eq!(live30.readahead_secs, 10);
+        // VOD og ekstern mpv beholder forudlæsningen; live bruger live-bufferen.
+        assert_eq!(live30.buffer_options()[3], ("cache-secs", "10".to_string()));
+        assert_eq!(
+            live30.live_buffer_options()[2],
+            ("demuxer-readahead-secs", "30".to_string())
+        );
+        assert_eq!(
+            live30.live_buffer_options()[3],
+            ("cache-secs", "30".to_string())
+        );
+
+        // Gamle indstillinger uden feltet får standarden (10 s).
+        let legacy: PlaybackOptions = serde_json::from_str(r#"{"upscale":"off"}"#).unwrap();
+        assert_eq!(legacy.live_buffer_secs, DEFAULT_LIVE_BUFFER_SECS);
     }
 
     #[test]
@@ -550,26 +643,18 @@ mod tests {
     }
 
     #[test]
-    fn expands_pt_br_and_por_equivalently_for_mpv() {
+    fn expands_spanish_variants_for_mpv() {
         assert_eq!(
-            expand_mpv_lang_list("pt-br").as_deref(),
-            Some("pt-br,ptb,pob,por,pt")
+            expand_mpv_lang_list("es-la").as_deref(),
+            Some("es-la,es-419,spa,es")
         );
         assert_eq!(
-            expand_mpv_lang_list("pt br").as_deref(),
-            Some("pt-br,ptb,pob,por,pt")
+            expand_mpv_lang_list("es 419").as_deref(),
+            Some("es-la,es-419,spa,es")
         );
         assert_eq!(
-            expand_mpv_lang_list("pt_BR").as_deref(),
-            Some("pt-br,ptb,pob,por,pt")
-        );
-        assert_eq!(
-            expand_mpv_lang_list("por").as_deref(),
-            Some("pt-br,ptb,pob,por,pt,pt-pt")
-        );
-        assert_eq!(
-            expand_mpv_lang_list("Portuguese").as_deref(),
-            Some("pt-br,ptb,pob,por,pt,pt-pt")
+            expand_mpv_lang_list("Spanish").as_deref(),
+            Some("es-la,es-419,spa,es,es-es")
         );
     }
 
@@ -577,8 +662,8 @@ mod tests {
     fn expands_multiple_languages_and_ignores_empty() {
         assert_eq!(expand_mpv_lang_list("   "), None);
         assert_eq!(
-            expand_mpv_lang_list("pt-br, eng").as_deref(),
-            Some("pt-br,ptb,pob,por,pt,en,eng")
+            expand_mpv_lang_list("es-la, eng").as_deref(),
+            Some("es-la,es-419,spa,es,en,eng")
         );
         assert_eq!(
             expand_mpv_lang_list("ja").as_deref(),

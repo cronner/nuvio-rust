@@ -1155,7 +1155,6 @@ pub async fn prefetch_tmdb_for_plugins(
     }
     let endpoint = if media_type == "movie" { "movie" } else { "tv" };
     let mut urls = vec![
-        format!("https://api.themoviedb.org/3/{endpoint}/{clean_id}?api_key={key}&language=pt-BR"),
         format!("https://api.themoviedb.org/3/{endpoint}/{clean_id}?api_key={key}"),
         format!("https://api.themoviedb.org/3/{endpoint}/{clean_id}/external_ids?api_key={key}"),
     ];
@@ -1163,7 +1162,7 @@ pub async fn prefetch_tmdb_for_plugins(
         && let Some(s) = season
     {
         urls.push(format!(
-            "https://api.themoviedb.org/3/tv/{clean_id}/season/{s}?api_key={key}&language=pt-BR"
+            "https://api.themoviedb.org/3/tv/{clean_id}/season/{s}?api_key={key}"
         ));
     }
 
@@ -1402,12 +1401,12 @@ mod tests {
     #[test]
     fn canonicalizes_tmdb_urls_ignoring_api_key() {
         let (k1, u1) = canonical_tmdb_cache_key(
-            "https://api.themoviedb.org/3/tv/1429?api_key=AAA&language=pt-BR",
+            "https://api.themoviedb.org/3/tv/1429?api_key=AAA&language=en-US",
             "FALLBACK",
         )
         .unwrap();
         let (k2, _) = canonical_tmdb_cache_key(
-            "https://api.themoviedb.org/3/tv/1429?language=pt-BR&api_key=BBB",
+            "https://api.themoviedb.org/3/tv/1429?language=en-US&api_key=BBB",
             "FALLBACK",
         )
         .unwrap();
@@ -1415,7 +1414,7 @@ mod tests {
         assert!(u1.contains("api_key=AAA"));
 
         let (_, u3) = canonical_tmdb_cache_key(
-            "https://api.themoviedb.org/3/tv/1429?language=pt-BR",
+            "https://api.themoviedb.org/3/tv/1429?language=en-US",
             "INJECTED",
         )
         .unwrap();
@@ -1427,8 +1426,8 @@ mod tests {
         let code = r#"
             function onSettings() {
                 return [
-                    { type: 'select', key: 'quality', label: 'Qualidade', defaultValue: '1080p', options: [{ label: '1080p', value: '1080p' }] },
-                    { type: 'toggle', key: 'autoFallback', label: 'Usar melhor qualidade', defaultValue: true }
+                    { type: 'select', key: 'quality', label: 'Quality', defaultValue: '1080p', options: [{ label: '1080p', value: '1080p' }] },
+                    { type: 'toggle', key: 'autoFallback', label: 'Prefer higher quality', defaultValue: true }
                 ];
             }
             function getStreams() {
@@ -1497,7 +1496,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_tmdb_leader_releases_waiters() {
-        let cache_key = "/tv/999001?language=pt-BR".to_string();
+        let cache_key = "/tv/999001?language=en-US".to_string();
         let slot = Arc::new(AsyncInFlightSlot::new());
         TMDB_INFLIGHT
             .lock()

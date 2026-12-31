@@ -216,7 +216,7 @@ pub(crate) fn effective_description_lang(settings: &DesktopSettings) -> &'static
     }
 }
 
-/// Junta o idioma preferido e o secundário numa única lista de prioridade do mpv.
+/// Combines the preferred and secondary language into one mpv priority list.
 fn join_lang_prefs(primary: &str, secondary: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for value in [primary, secondary] {
@@ -228,7 +228,7 @@ fn join_lang_prefs(primary: &str, secondary: &str) -> String {
     parts.join(",")
 }
 
-/// Modo noturno do NuvioMobile → filtro de normalização de volume do mpv.
+/// NuvioMobile night mode → mpv volume normalization filter.
 fn night_mode_filter(mode: &str) -> Option<&'static str> {
     match mode.trim().to_lowercase().as_str() {
         "low" => Some("dynaudnorm=f=200:g=9"),
@@ -238,7 +238,7 @@ fn night_mode_filter(mode: &str) -> Option<&'static str> {
     }
 }
 
-/// Opções do mpv a partir dos ajustes salvos, usadas pelo player integrado e pelo externo.
+/// mpv options from the saved settings, used by the built-in and external player.
 fn video_options_for(
     settings: &DesktopSettings,
     anime: bool,
@@ -271,9 +271,6 @@ fn default_streams_bg_mode() -> String {
 fn default_last_stream_cache_hours() -> u32 {
     24
 }
-fn default_stream_select_regex() -> String {
-    "(?i)(TorBox)?.*(1080p|FHD|720p|480p).*(BluRay|WEB-DL|WEBRip).*(Dublado|Dual|PT-BR|PTBR).*(Dolby Atmos|Atmos|Dolby Vision|DoVi|HDR10\\+?|HDR)?".to_string()
-}
 fn default_fallback_source_count() -> u32 {
     2
 }
@@ -284,13 +281,20 @@ fn default_dns_provider() -> String {
     "cloudflare".to_string()
 }
 fn default_pref_audio() -> String {
-    "por".to_string()
+    "dan".to_string()
 }
 fn default_pref_sub() -> String {
-    "pt-br".to_string()
+    "dan".to_string()
 }
 fn default_hold_speed() -> f64 {
     2.0
+}
+/// Default time in seconds before the mouse pointer hides over the video.
+fn default_hide_mouse_secs() -> u32 {
+    4
+}
+fn default_bar_scale() -> u32 {
+    100
 }
 fn default_introdb_url() -> String {
     skip::DEFAULT_INTRODB_URL.to_string()
@@ -495,8 +499,8 @@ struct DesktopSettings {
     /// the addon order after these.
     #[serde(default)]
     home_section_order: Vec<String>,
-    /// Catálogo usado no hero (chave `addon_id:tipo:id_catalogo`).
-    /// Vazio ou "auto" = primeira linha da Home.
+    /// Catalog used in the hero (`addon_id:type:catalog_id`).
+    /// Empty or "auto" = first Home row.
     #[serde(default)]
     home_hero_source: String,
     #[serde(default = "default_cw_style")]
@@ -519,18 +523,13 @@ struct DesktopSettings {
     show_addon_logo: bool,
     #[serde(default = "default_true_val")]
     show_file_size_badge: bool,
-    /// Reproduzir automaticamente a última stream funcional deste filme/episódio.
+    /// Automatically play the last working stream for this movie/episode.
     #[serde(default)]
     reuse_last_stream: bool,
-    /// Validade do cache da última stream, em horas.
+    /// How long the last-stream cache is valid, in hours.
     #[serde(default = "default_last_stream_cache_hours")]
     last_stream_cache_hours: u32,
-    /// Escolher automaticamente a stream que casa com `stream_select_regex`.
-    #[serde(default)]
-    auto_select_stream: bool,
-    #[serde(default = "default_stream_select_regex")]
-    stream_select_regex: String,
-    /// Tentar a próxima fonte correspondente quando a atual falha ou não inicia.
+    /// Try the next matching source when the current one fails or does not start.
     #[serde(default = "default_true_val")]
     fallback_next_source: bool,
     #[serde(default = "default_fallback_source_count")]
@@ -541,19 +540,19 @@ struct DesktopSettings {
     preferred_audio_lang: String,
     #[serde(default = "default_pref_sub")]
     preferred_sub_lang: String,
-    /// Segunda prioridade de idioma de áudio (NuvioMobile: SecondaryAudioLanguage).
+    /// Second audio language priority (NuvioMobile: SecondaryAudioLanguage).
     #[serde(default)]
     secondary_preferred_audio_lang: String,
-    /// Segunda prioridade de idioma de legenda (SecondarySubtitleLanguage).
+    /// Second subtitle language priority (SecondarySubtitleLanguage).
     #[serde(default)]
     secondary_preferred_sub_lang: String,
-    /// Selecionar legenda automaticamente ao abrir o vídeo.
+    /// Automatically pick a subtitle when the video opens.
     #[serde(default = "default_true_val")]
     auto_subtitle_select: bool,
-    /// Remover marcações SDH das legendas (libass `sub-filter-sdh`).
+    /// Remove SDH markers from subtitles (libass `sub-filter-sdh`).
     #[serde(default)]
     subtitle_strip_sdh: bool,
-    /// Normalização de volume (modo noturno): off | low | medium | high.
+    /// Volume normalization (night mode): off | low | medium | high.
     #[serde(default)]
     night_mode: String,
     /// Skip segments (IntroDB): master switch, auto-skip per segment type and
@@ -576,6 +575,21 @@ struct DesktopSettings {
     hold_to_speed_enabled: bool,
     #[serde(default = "default_hold_speed")]
     hold_to_speed_value: f64,
+    /// Hide the mouse pointer over the video after this many seconds without
+    /// movement (0 = never). Default 4 s; see `mouse_should_hide` in
+    /// `ui_native.rs`.
+    #[serde(default = "default_hide_mouse_secs")]
+    hide_mouse_secs: u32,
+    /// Transparency of the player control bar in percent (0 = solid, 80 =
+    /// faint). The Win32 layer fades the bar window over the video; menus
+    /// stay opaque. See `controls_transparency_value` in `ui_native.rs`.
+    #[serde(default)]
+    controls_transparency: u32,
+    /// Size of the player control bar in percent (80 = compact, 100 =
+    /// standard, 120 = large). Scales the whole bar; see `bar_scale_value`
+    /// in `ui_native.rs`.
+    #[serde(default = "default_bar_scale")]
+    bar_scale: u32,
     #[serde(default = "default_true_val")]
     pause_overlay_enabled: bool,
     #[serde(default = "default_true_val")]
@@ -628,16 +642,16 @@ struct DesktopSettings {
     progress_source: String,
     #[serde(default = "default_subtitle_style")]
     subtitle_style: SubtitleStylePayload,
-    /// Ordem das seções da tela de detalhes (MetaScreenSectionKey do NuvioMobile).
+    /// Order of the sections on the detail page (NuvioMobile MetaScreenSectionKey).
     #[serde(default)]
     detail_sections: Vec<String>,
-    /// Seções ocultas na tela de detalhes.
+    /// Hidden sections on the detail page.
     #[serde(default)]
     detail_hidden_sections: Vec<String>,
-    /// "horizontal" (cartões) ou "list" (lista) para os episódios.
+    /// "horizontal" (cards) or "list" for the episodes.
     #[serde(default = "default_episode_card_style")]
     episode_card_style: String,
-    /// "mobile" (igual Android / NuvioMobile) ou "classic" (clássico desktop).
+    /// "mobile" (same as Android / NuvioMobile) or "classic" (classic desktop).
     #[serde(default = "default_library_style")]
     library_style: String,
     /// Show season 0 ("Ekstra"/"Specials") under Afsnit on the detail page.
@@ -682,8 +696,6 @@ impl Default for DesktopSettings {
             show_file_size_badge: true,
             reuse_last_stream: false,
             last_stream_cache_hours: default_last_stream_cache_hours(),
-            auto_select_stream: false,
-            stream_select_regex: default_stream_select_regex(),
             fallback_next_source: true,
             fallback_source_count: default_fallback_source_count(),
             source_start_timeout_secs: default_source_start_timeout_secs(),
@@ -703,6 +715,9 @@ impl Default for DesktopSettings {
             introdb_api_key: String::new(),
             hold_to_speed_enabled: true,
             hold_to_speed_value: 2.0,
+            hide_mouse_secs: default_hide_mouse_secs(),
+            controls_transparency: 0,
+            bar_scale: default_bar_scale(),
             pause_overlay_enabled: true,
             next_episode_enabled: true,
             auto_play_next_episode: true,
@@ -1642,8 +1657,8 @@ async fn start_home_catalogs(
     let hidden_sections = settings.home_hidden_sections;
     let preferred_order = settings.home_section_order;
 
-    // Ajustes → Layout → Home layout: escolhe quais catálogos aparecem e em que
-    // ordem. A chave é a mesma usada em `CatalogSection::key` (`addon:tipo:catalogo`).
+    // Settings → Layout → Home layout: picks which catalogs appear and in what
+    // order. The key is the same as in `CatalogSection::key` (`addon:type:catalog`).
     let mut candidates: Vec<(String, AddonManifest, String, String, String)> = Vec::new();
     for addon in addons.into_iter().filter(|a| a.enabled) {
         for cat in &addon.manifest.catalogs {
@@ -1664,7 +1679,7 @@ async fn start_home_catalogs(
             ));
         }
     }
-    // `sort_by_key` é estável: catálogos não listados ficam na ordem dos addons.
+    // `sort_by_key` is stable: catalogs not listed keep the addon order.
     candidates.sort_by_key(|(key, ..)| {
         preferred_order
             .iter()
@@ -1723,7 +1738,7 @@ async fn start_home_catalogs(
         initial_cached_sections = cached.sections.clone();
         let age_secs = now_unix_secs().saturating_sub(cached.updated_at_secs);
         crash_log::note(&format!(
-            "home: cache hit ({} secoes, idade {}s) em {} ms",
+            "home: cache hit ({} sections, age {}s) in {} ms",
             cached.sections.len(),
             age_secs,
             setup_started.elapsed().as_millis()
@@ -1738,7 +1753,7 @@ async fn start_home_catalogs(
         }
     } else {
         crash_log::note(&format!(
-            "home: {total} catalogos de {enabled_addons} addons preparados em {} ms",
+            "home: {total} catalogs from {enabled_addons} addons ready in {} ms",
             setup_started.elapsed().as_millis()
         ));
     }
@@ -1806,11 +1821,11 @@ async fn start_home_catalogs(
                             items,
                         };
                         crash_log::note(&format!(
-                            "home: \"{}\" [{}] {} itens em {elapsed} ms{}",
+                            "home: \"{}\" [{}] {} items in {elapsed} ms{}",
                             title,
                             manifest.name,
                             sec.items.len(),
-                            if changed { "" } else { " (sem alteracoes)" }
+                            if changed { "" } else { " (no changes)" }
                         ));
                         if changed {
                             app_clone.emit("home:section", &sec);
@@ -1826,7 +1841,7 @@ async fn start_home_catalogs(
                     }
                     Err(err) => {
                         crash_log::note(&format!(
-                            "home: \"{}\" [{}] falhou em {elapsed} ms: {err}",
+                            "home: \"{}\" [{}] failed in {elapsed} ms: {err}",
                             title, manifest.name
                         ));
                         cached_map.get(&order).cloned()
@@ -1856,7 +1871,7 @@ async fn start_home_catalogs(
             );
         }
         crash_log::note(&format!(
-            "home: lote concluido em {} ms ({total} catalogos)",
+            "home: batch finished in {} ms ({total} catalogs)",
             batch_started.elapsed().as_millis()
         ));
         app.emit("home:done", total);
@@ -3303,8 +3318,8 @@ async fn start_continue_watching(
         }
     }
 
-    // Sem sessão, offline ou com a nuvem indisponível, o progresso local mantém
-    // "Continuar Assistindo" funcionando em vez de esconder a fileira.
+    // Without a session, offline or with the cloud unavailable, local progress
+    // keeps "Continue Watching" working instead of hiding the row.
     if !fetched_cloud {
         entries = load_local_progress_inner(&state.kv).into_values().collect();
     }
@@ -4409,7 +4424,7 @@ async fn install_app_update(
     updater::download_and_install_update(&app, &state.paths.cache_dir, &asset_url, asset_size)
         .await?;
     state.player.stop();
-    // No Android quem assume é o instalador do sistema, aberto por cima do app.
+    // On Android the system installer takes over, opened on top of the app.
     #[cfg(not(target_os = "android"))]
     app.exit(0);
     Ok(())
@@ -4437,20 +4452,27 @@ impl Drop for StreamSearchGuard {
 static STREAM_SEARCHES: LazyLock<Mutex<HashMap<u64, Arc<CancelToken>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Registers a stream search and cancels any older search that is still running.
+/// Registers a stream search and cancels any older search that is still running,
+/// except the searches listed in `keep` (they keep listening while they run).
 /// The UI calls this synchronously before spawning the backend task, so request
 /// order decides which search wins.
-pub(crate) fn begin_stream_search(search_gen: u64) {
+pub(crate) fn begin_stream_search_keeping(search_gen: u64, keep: &[u64]) {
     let cancel = Arc::new(CancelToken::new());
     let mut active = STREAM_SEARCHES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for (other_gen, other) in &*active {
-        if *other_gen != search_gen {
+        if *other_gen != search_gen && !keep.contains(other_gen) {
             other.cancel();
         }
     }
     active.insert(search_gen, cancel);
+}
+
+/// Registers a stream search and cancels every other search that is still
+/// running.
+pub(crate) fn begin_stream_search(search_gen: u64) {
+    begin_stream_search_keeping(search_gen, &[]);
 }
 
 fn take_stream_search(search_gen: u64) -> (Arc<CancelToken>, StreamSearchGuard) {
@@ -4491,24 +4513,242 @@ struct StreamSearchRequest {
     season: Option<i32>,
     episode: Option<i32>,
     search_gen: u64,
+    /// Ignore the stream cache and ask the providers again ("Genindlæs").
+    refresh: bool,
 }
 
-/// Progressively fetches streams from every supporting addon and active JS scraper in parallel,
-/// emitting `streams:addon` as each provider responds and `streams:active_scrapers` while scrapers run.
-async fn start_stream_search(
+/// One stream result per title and episode: the key of a stream job.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StreamJobKey {
+    media_type: String,
+    id: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+}
+
+impl StreamJobKey {
+    fn new(media_type: &str, id: &str, season: Option<i32>, episode: Option<i32>) -> Self {
+        Self {
+            media_type: media_type.to_string(),
+            id: id.to_string(),
+            season,
+            episode,
+        }
+    }
+}
+
+/// One provider's streams inside a job (and in the result cache).
+#[derive(Clone)]
+struct CachedStreamGroup {
+    order: usize,
+    addon_id: String,
+    addon_name: String,
+    addon_logo: Option<String>,
+    streams: Vec<AddonStream>,
+}
+
+/// A UI search listening to a job: its generation, where events go, and the
+/// token that ends the listening without stopping the job itself.
+struct StreamSubscriber {
+    search_gen: u64,
     app: AppHandle,
-    state: State<'_, AppState>,
-    req: StreamSearchRequest,
-) -> Result<ProgressiveStartAck, String> {
-    let StreamSearchRequest {
-        media_type,
-        id,
-        tmdb_id,
-        season,
-        episode,
-        search_gen,
-    } = req;
-    let (search_cancel, search_guard) = take_stream_search(search_gen);
+    cancel: Arc<CancelToken>,
+    _guard: StreamSearchGuard,
+}
+
+struct StreamJobState {
+    groups: Vec<CachedStreamGroup>,
+    subs: Vec<StreamSubscriber>,
+    total: usize,
+    ok: usize,
+    finished: usize,
+    scrape_names: Vec<String>,
+    /// `streams:done` was sent to the listeners.
+    done: bool,
+    /// Every provider has answered.
+    complete: bool,
+}
+
+/// A stream search that outlives the page: providers keep answering after the
+/// UI has its first answer, and the result stays cached for a short while.
+struct StreamJob {
+    created: std::time::Instant,
+    cancel: Arc<CancelToken>,
+    state: Mutex<StreamJobState>,
+}
+
+/// How long a finished stream result is reused without asking again.
+const STREAM_CACHE_TTL_MS: u64 = 10 * 60 * 1000;
+/// Most results kept in the stream cache.
+const STREAM_CACHE_MAX: usize = 24;
+/// How long the UI waits for all providers before it gets `streams:done`
+/// with what has arrived; late answers still reach the list and the cache.
+const STREAM_PROVIDER_WAIT_MS: u64 = 7000;
+/// Most background (pre-fetch) searches that may run at the same time.
+const STREAM_PREFETCH_MAX: usize = 3;
+
+static STREAM_JOBS: LazyLock<Mutex<HashMap<StreamJobKey, Arc<StreamJob>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Status payload base for `streams:active_scrapers`: running scrapers and
+/// how many providers have answered or failed.
+fn stream_job_status_base(st: &StreamJobState, done: bool) -> Value {
+    let failed = if done {
+        st.total.saturating_sub(st.ok)
+    } else {
+        st.finished.saturating_sub(st.ok)
+    };
+    serde_json::json!({
+        "names": st.scrape_names,
+        "total": st.total,
+        "answered": st.ok,
+        "failed": failed,
+    })
+}
+
+/// Sends an event with the same payload to every listener, with the
+/// listener's own search generation in `gen`. Listeners the UI cancelled are
+/// dropped.
+fn stream_job_broadcast(st: &mut StreamJobState, event: &str, base: &Value) {
+    st.subs.retain(|sub| !sub.cancel.is_cancelled());
+    for sub in &st.subs {
+        let mut payload = base.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("gen".to_string(), serde_json::json!(sub.search_gen));
+        }
+        sub.app.emit(event, payload);
+    }
+}
+
+fn stream_job_send_group(sub: &StreamSubscriber, group: &CachedStreamGroup) {
+    sub.app.emit(
+        "streams:addon",
+        AddonStreamGroup {
+            order: group.order,
+            search_gen: sub.search_gen,
+            addon_id: group.addon_id.clone(),
+            addon_name: group.addon_name.clone(),
+            addon_logo: group.addon_logo.clone(),
+            streams: group.streams.clone(),
+        },
+    );
+}
+
+/// Ends the search for its listeners once (`streams:done`). When every
+/// provider has answered, no listener is kept for late answers.
+fn stream_job_settle(st: &mut StreamJobState) {
+    if st.finished >= st.total {
+        st.complete = true;
+    }
+    if !st.done {
+        st.done = true;
+        let base = serde_json::json!({ "total": st.total });
+        stream_job_broadcast(st, "streams:done", &base);
+    }
+    if st.complete {
+        st.subs.clear();
+    }
+}
+
+/// One provider has answered: Ok with its stream group (when not empty), or
+/// an error. Counts it, sends the streams and status to the listeners, and
+/// settles the search when it was the last provider.
+fn stream_job_provider_done(
+    job: &StreamJob,
+    group: Option<CachedStreamGroup>,
+    ok: bool,
+    scraper_name: Option<&str>,
+) {
+    let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.finished += 1;
+    if ok {
+        st.ok += 1;
+    }
+    if let Some(name) = scraper_name {
+        st.scrape_names.retain(|n| n != name);
+    }
+    if let Some(group) = group {
+        st.subs.retain(|sub| !sub.cancel.is_cancelled());
+        for sub in &st.subs {
+            stream_job_send_group(sub, &group);
+        }
+        st.groups.push(group);
+    }
+    // After the wait is over (`done`), unanswered providers still count as
+    // failed, so a late answer lowers that count by exactly one.
+    let base = stream_job_status_base(&st, st.done);
+    stream_job_broadcast(&mut st, "streams:active_scrapers", &base);
+    stream_job_settle(&mut st);
+}
+
+/// The wait is over: providers that have not answered count as failed and the
+/// listeners get `streams:done`. The job stays open for answers that still
+/// arrive; they reach the listening list and the cache.
+fn stream_job_deadline(job: &StreamJob) {
+    if job.cancel.is_cancelled() {
+        return;
+    }
+    let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.done {
+        return;
+    }
+    let base = stream_job_status_base(&st, true);
+    stream_job_broadcast(&mut st, "streams:active_scrapers", &base);
+    stream_job_settle(&mut st);
+}
+
+/// Replays the job's current result to one search and keeps it on the list
+/// while providers still answer.
+fn stream_job_subscribe(job: &StreamJob, sub: StreamSubscriber) {
+    if sub.cancel.is_cancelled() {
+        return;
+    }
+    let mut st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    for group in &st.groups {
+        stream_job_send_group(&sub, group);
+    }
+    let mut status = stream_job_status_base(&st, st.done);
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("gen".to_string(), serde_json::json!(sub.search_gen));
+    }
+    sub.app.emit("streams:active_scrapers", status);
+    if st.done {
+        sub.app.emit(
+            "streams:done",
+            serde_json::json!({ "gen": sub.search_gen, "total": st.total }),
+        );
+    }
+    if !st.complete {
+        st.subs.retain(|s| !s.cancel.is_cancelled());
+        st.subs.push(sub);
+    }
+}
+
+/// A finished job is reused for a while when it found streams; a job that is
+/// still running is always reused. Expired entries are removed.
+fn stream_job_lookup(key: &StreamJobKey) -> Option<Arc<StreamJob>> {
+    let mut jobs = STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.retain(|_, job| {
+        let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.complete {
+            return true;
+        }
+        !st.groups.is_empty() && job.created.elapsed().as_millis() as u64 <= STREAM_CACHE_TTL_MS
+    });
+    jobs.get(key).cloned()
+}
+
+/// Creates a job and starts its provider tasks: supporting addons in
+/// parallel and each active JS scraper. The job fills the cache and sends
+/// events only to the searches that subscribe to it.
+fn stream_job_begin(
+    state: &AppState,
+    media_type: String,
+    id: String,
+    tmdb_id: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> Result<Arc<StreamJob>, String> {
     let addons = load_addons_inner(&state.kv)?;
     let matching: Vec<AddonManifest> = addons
         .into_iter()
@@ -4518,19 +4758,20 @@ async fn start_stream_search(
 
     let settings = load_settings_inner(&state.kv);
     let plugins_state = load_plugins_state(&state.kv);
-    let active_scrapers: Vec<(plugins_repo::PluginScraperItem, String)> = if plugins_state.plugins_enabled {
-        plugins_state
-            .scrapers
-            .into_iter()
-            .filter(|s| s.enabled && s.supports_type(&media_type))
-            .map(|s| {
-                let cfg = plugins_repo::load_scraper_settings(&state.kv, &s.id);
-                (s, cfg)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let active_scrapers: Vec<(plugins_repo::PluginScraperItem, String)> =
+        if plugins_state.plugins_enabled {
+            plugins_state
+                .scrapers
+                .into_iter()
+                .filter(|s| s.enabled && s.supports_type(&media_type))
+                .map(|s| {
+                    let cfg = plugins_repo::load_scraper_settings(&state.kv, &s.id);
+                    (s, cfg)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     let resolved_tmdb = tmdb_id.or_else(|| {
         id.strip_prefix("tmdb:")
@@ -4539,135 +4780,176 @@ async fn start_stream_search(
     let can_resolve_imdb = resolved_tmdb.is_none()
         && id.starts_with("tt")
         && !settings.tmdb_api_key.trim().is_empty();
-    let will_run_scrapers = !active_scrapers.is_empty() && (resolved_tmdb.is_some() || can_resolve_imdb);
+    let will_run_scrapers =
+        !active_scrapers.is_empty() && (resolved_tmdb.is_some() || can_resolve_imdb);
 
     let scraper_names: Vec<String> = if will_run_scrapers {
-        active_scrapers.iter().map(|(s, _)| s.name.clone()).collect()
+        active_scrapers
+            .iter()
+            .map(|(s, _)| s.name.clone())
+            .collect()
     } else {
         Vec::new()
     };
-    app.emit(
-        "streams:active_scrapers",
-        serde_json::json!({ "gen": search_gen, "names": scraper_names }),
-    );
 
     let total = matching.len() + if will_run_scrapers { active_scrapers.len() } else { 0 };
     let addon_offset = matching.len();
+    let key = StreamJobKey::new(&media_type, &id, season, episode);
+    let job = Arc::new(StreamJob {
+        created: std::time::Instant::now(),
+        cancel: Arc::new(CancelToken::new()),
+        state: Mutex::new(StreamJobState {
+            groups: Vec::new(),
+            subs: Vec::new(),
+            total,
+            ok: 0,
+            finished: 0,
+            scrape_names: scraper_names,
+            done: total == 0,
+            complete: total == 0,
+        }),
+    });
+
+    // Replace an older job for the same title/episode and keep the cache small.
+    {
+        let mut jobs = STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = jobs.insert(key, Arc::clone(&job)) {
+            old.cancel.cancel();
+        }
+        if jobs.len() > STREAM_CACHE_MAX {
+            let mut finished: Vec<(u128, StreamJobKey)> = jobs
+                .iter()
+                .filter_map(|(k, j)| {
+                    let st = j.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.complete
+                        .then(|| (j.created.elapsed().as_millis(), k.clone()))
+                })
+                .collect();
+            finished.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let extra = jobs.len() - STREAM_CACHE_MAX;
+            for (_, k) in finished.into_iter().take(extra) {
+                if let Some(old) = jobs.remove(&k) {
+                    old.cancel.cancel();
+                }
+            }
+        }
+    }
+
+    // The wait ends with `streams:done`; the job itself runs until every
+    // provider has answered or the HTTP/plugin timeouts end them.
+    {
+        let job_t = Arc::clone(&job);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(STREAM_PROVIDER_WAIT_MS)).await;
+            stream_job_deadline(&job_t);
+        });
+    }
 
     let shared_http = state.addons_http.clone();
-    tokio::spawn(async move {
-        let _search_guard = search_guard;
-        let mut handles = Vec::with_capacity(total);
-        for (order, manifest) in matching.into_iter().enumerate() {
-            let app_clone = app.clone();
-            let mt = media_type.clone();
-            let vid = id.clone();
-            let http = shared_http.clone();
-            let cancel = Arc::clone(&search_cancel);
-            handles.push(tokio::spawn(async move {
-                let res = tokio::select! {
-                    res = http.fetch_streams(&manifest, &mt, &vid) => res,
-                    _ = cancel.cancelled() => return,
-                };
-                if cancel.is_cancelled() {
-                    return;
-                }
-                if let Ok(streams) = res
-                    && !streams.is_empty()
-                {
-                    app_clone.emit(
-                        "streams:addon",
-                        AddonStreamGroup {
-                            order,
-                            search_gen,
-                            addon_id: manifest.id,
-                            addon_name: manifest.name,
-                            addon_logo: manifest.logo_url,
-                            streams,
-                        },
-                    );
-                }
-            }));
-        }
+    for (order, manifest) in matching.into_iter().enumerate() {
+        let job_t = Arc::clone(&job);
+        let mt = media_type.clone();
+        let vid = id.clone();
+        let http = shared_http.clone();
+        tokio::spawn(async move {
+            let res = tokio::select! {
+                res = http.fetch_streams(&manifest, &mt, &vid) => res,
+                _ = job_t.cancel.cancelled() => return,
+            };
+            if job_t.cancel.is_cancelled() {
+                return;
+            }
+            match res {
+                Ok(streams) if !streams.is_empty() => stream_job_provider_done(
+                    &job_t,
+                    Some(CachedStreamGroup {
+                        order,
+                        addon_id: manifest.id,
+                        addon_name: manifest.name,
+                        addon_logo: manifest.logo_url,
+                        streams,
+                    }),
+                    true,
+                    None,
+                ),
+                Ok(_) => stream_job_provider_done(&job_t, None, true, None),
+                Err(_) => stream_job_provider_done(&job_t, None, false, None),
+            }
+        });
+    }
 
-        if will_run_scrapers {
-            let app_sc = app.clone();
-            let mt_sc = media_type.clone();
-            let id_sc = id.clone();
-            let tmdb_key = settings.tmdb_api_key;
-            let cancel = Arc::clone(&search_cancel);
-            handles.push(tokio::spawn(async move {
-                if cancel.is_cancelled() {
-                    return;
-                }
-                let tid = match resolved_tmdb {
-                    Some(t) => Some(t),
-                    None if id_sc.starts_with("tt") => {
-                        tokio::select! {
-                            tid = resolve_imdb_to_tmdb(&id_sc, &mt_sc, &tmdb_key) => tid,
-                            _ = cancel.cancelled() => None,
-                        }
+    if will_run_scrapers {
+        let job_t = Arc::clone(&job);
+        let mt_sc = media_type.clone();
+        let id_sc = id.clone();
+        let tmdb_key = settings.tmdb_api_key;
+        let cancel = Arc::clone(&job.cancel);
+        tokio::spawn(async move {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let tid = match resolved_tmdb {
+                Some(t) => Some(t),
+                None if id_sc.starts_with("tt") => {
+                    tokio::select! {
+                        tid = resolve_imdb_to_tmdb(&id_sc, &mt_sc, &tmdb_key) => tid,
+                        _ = cancel.cancelled() => None,
                     }
-                    None => None,
-                };
-                if cancel.is_cancelled() {
-                    return;
                 }
-                let Some(tid) = tid else {
-                    app_sc.emit(
-                        "streams:active_scrapers",
-                        serde_json::json!({ "gen": search_gen, "names": Vec::<String>::new() }),
-                    );
-                    return;
-                };
+                None => None,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Some(tid) = tid else {
+                // Without a TMDB id the scrapers cannot run.
+                let names: Vec<String> =
+                    active_scrapers.iter().map(|(s, _)| s.name.clone()).collect();
+                for name in &names {
+                    stream_job_provider_done(&job_t, None, false, Some(name));
+                }
+                return;
+            };
 
-                // Warm TMDB metadata concurrently in the shared single-flight cache;
-                // the scrapers start immediately and share the same entries.
-                let prefetch_tid = tid.clone();
-                let prefetch_mt = mt_sc.clone();
-                let prefetch_key = tmdb_key.clone();
+            // Warm TMDB metadata concurrently in the shared single-flight cache;
+            // the scrapers start immediately and share the same entries.
+            let prefetch_tid = tid.clone();
+            let prefetch_mt = mt_sc.clone();
+            let prefetch_key = tmdb_key.clone();
+            tokio::spawn(async move {
+                prefetch_tmdb_for_plugins(&prefetch_tid, &prefetch_mt, season, &prefetch_key)
+                    .await;
+            });
+
+            for (s_idx, (scraper, settings_c)) in active_scrapers.into_iter().enumerate() {
+                let mt = mt_sc.clone();
+                let tid_c = tid.clone();
+                let key_c = tmdb_key.clone();
+                let cancel_c = Arc::clone(&cancel);
+                let job_c = Arc::clone(&job_t);
                 tokio::spawn(async move {
-                    prefetch_tmdb_for_plugins(&prefetch_tid, &prefetch_mt, season, &prefetch_key)
-                        .await;
-                });
-
-                let remaining = Arc::new(std::sync::Mutex::new(
-                    active_scrapers
-                        .iter()
-                        .map(|(s, _)| s.name.clone())
-                        .collect::<Vec<_>>(),
-                ));
-                let mut scraper_handles = Vec::with_capacity(active_scrapers.len());
-                for (s_idx, (scraper, settings_c)) in active_scrapers.into_iter().enumerate() {
-                    let app_clone = app_sc.clone();
-                    let mt = mt_sc.clone();
-                    let tid_c = tid.clone();
-                    let key_c = tmdb_key.clone();
-                    let rem_c = Arc::clone(&remaining);
-                    let cancel_c = Arc::clone(&cancel);
-                    scraper_handles.push(tokio::spawn(async move {
-                        if cancel_c.is_cancelled() {
-                            return;
-                        }
-                        let res = plugins_repo::run_scraper_for_stream_cancellable(
-                            &scraper,
-                            PluginCallArgs {
-                                tmdb_id: tid_c,
-                                media_type: mt,
-                                season,
-                                episode,
-                            },
-                            &key_c,
-                            &settings_c,
-                            Some(Arc::clone(&cancel_c)),
-                        )
-                        .await;
-                        if cancel_c.is_cancelled() {
-                            return;
-                        }
-                        if let Ok(list) = res
-                            && !list.is_empty()
-                        {
+                    if cancel_c.is_cancelled() {
+                        return;
+                    }
+                    let res = plugins_repo::run_scraper_for_stream_cancellable(
+                        &scraper,
+                        PluginCallArgs {
+                            tmdb_id: tid_c,
+                            media_type: mt,
+                            season,
+                            episode,
+                        },
+                        &key_c,
+                        &settings_c,
+                        Some(Arc::clone(&cancel_c)),
+                    )
+                    .await;
+                    if cancel_c.is_cancelled() {
+                        return;
+                    }
+                    let name = scraper.name.clone();
+                    match res {
+                        Ok(list) if !list.is_empty() => {
                             let mapped: Vec<AddonStream> = list
                                 .into_iter()
                                 .map(|ps| AddonStream {
@@ -4687,50 +4969,103 @@ async fn start_stream_search(
                                     }),
                                 })
                                 .collect();
-                            app_clone.emit(
-                                "streams:addon",
-                                AddonStreamGroup {
+                            stream_job_provider_done(
+                                &job_c,
+                                Some(CachedStreamGroup {
                                     order: addon_offset + s_idx,
-                                    search_gen,
                                     addon_id: format!("plugin:{}", scraper.id),
                                     addon_name: scraper.name.clone(),
                                     addon_logo: None,
                                     streams: mapped,
-                                },
+                                }),
+                                true,
+                                Some(&name),
                             );
                         }
-                        let next_active = {
-                            let mut g = rem_c.lock().unwrap_or_else(|e| e.into_inner());
-                            g.retain(|n| n != &scraper.name);
-                            g.clone()
-                        };
-                        app_clone.emit(
-                            "streams:active_scrapers",
-                            serde_json::json!({ "gen": search_gen, "names": next_active }),
-                        );
-                    }));
-                }
-                for sh in scraper_handles {
-                    let _ = sh.await;
-                }
-            }));
-        }
+                        Ok(_) => stream_job_provider_done(&job_c, None, true, Some(&name)),
+                        Err(_) => stream_job_provider_done(&job_c, None, false, Some(&name)),
+                    }
+                });
+            }
+        });
+    }
 
-        for h in handles {
-            let _ = h.await;
-        }
-        app.emit(
-            "streams:active_scrapers",
-            serde_json::json!({ "gen": search_gen, "names": Vec::<String>::new() }),
-        );
-        app.emit(
-            "streams:done",
-            serde_json::json!({ "gen": search_gen, "total": total }),
-        );
-        player::trim_process_heap();
-    });
+    Ok(job)
+}
 
+/// Progressively fetches streams from every supporting addon and active JS
+/// scraper in parallel. A fresh result for the same title/episode comes from
+/// the stream cache at once; otherwise the shared job streams `streams:addon`
+/// as each provider responds, `streams:active_scrapers` while they run, and
+/// `streams:done` when all have answered or the wait is over.
+async fn start_stream_search(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: StreamSearchRequest,
+) -> Result<ProgressiveStartAck, String> {
+    let StreamSearchRequest {
+        media_type,
+        id,
+        tmdb_id,
+        season,
+        episode,
+        search_gen,
+        refresh,
+    } = req;
+    let (search_cancel, search_guard) = take_stream_search(search_gen);
+    let key = StreamJobKey::new(&media_type, &id, season, episode);
+    let job = match if refresh { None } else { stream_job_lookup(&key) } {
+        Some(job) => job,
+        None => stream_job_begin(&state, media_type, id, tmdb_id, season, episode)?,
+    };
+    let total = job
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total;
+    stream_job_subscribe(
+        &job,
+        StreamSubscriber {
+            search_gen,
+            app,
+            cancel: search_cancel,
+            _guard: search_guard,
+        },
+    );
     Ok(ProgressiveStartAck { total })
+}
+
+/// Starts a background search for the streams the user is about to open (a
+/// detail page, the next episode). Does nothing when the result is cached or
+/// already running, or when enough background searches already run.
+pub(crate) fn prefetch_stream_search(
+    state: &AppState,
+    media_type: String,
+    id: String,
+    tmdb_id: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+) {
+    let key = StreamJobKey::new(&media_type, &id, season, episode);
+    if stream_job_lookup(&key).is_some() {
+        return;
+    }
+    let running = {
+        let jobs = STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.values()
+            .filter(|job| {
+                !job
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete
+            })
+            .count()
+    };
+    if running >= STREAM_PREFETCH_MAX {
+        return;
+    }
+    let _ = stream_job_begin(state, media_type, id, tmdb_id, season, episode);
 }
 
 fn parse_watched_key_item(raw: &str) -> Option<SyncedWatchedItem> {
@@ -6036,6 +6371,7 @@ fn player_play_native(
     headers: Option<HashMap<String, String>>,
     start_secs: Option<f64>,
     anime: bool,
+    live: bool,
     audio_url: Option<String>,
     host_hwnd: isize,
     video_w: u32,
@@ -6055,6 +6391,9 @@ fn player_play_native(
     if settings.external_player_enabled {
         return launch_mpv_external(&state, &clean_url, headers, &options, audio_url);
     }
+    // Live TV: start bagud i forhold til live, så bufferen kan tage udsving
+    // i netværket uden hak. VOD og lokal afspilning er uændret (0).
+    let live_delay_secs = if live { options.live_buffer_secs } else { 0 };
 
     let rect = ViewportRect {
         x: 0,
@@ -6076,6 +6415,7 @@ fn player_play_native(
         audio_url,
         pinned_audio,
         resize_mode,
+        live_delay_secs,
     );
     match res {
         Ok(_) => {
@@ -6312,7 +6652,7 @@ fn launch_mpv_external(
     if let Some(ref adapter) = options.gpu_adapter {
         cmd.arg(format!("--d3d11-adapter={adapter}"));
     }
-    // O mpv externo não observa a resolução: recebe o upscaler como antes.
+    // The external mpv does not watch the resolution: it gets the upscaler as before.
     if let Some(plan) = options.upscale {
         cmd.arg(format!("--scale={}", plan.scaler));
         cmd.arg(format!("--cscale={}", plan.scaler));
@@ -6492,12 +6832,47 @@ fn profile_settings_key(kv: &KvStore) -> String {
 
 fn load_settings_inner(kv: &KvStore) -> DesktopSettings {
     let ns = kv.namespace("desktop_settings");
-    ns.get_string(&profile_settings_key(kv))
+    let mut settings: DesktopSettings = ns
+        .get_string(&profile_settings_key(kv))
         .ok()
         .flatten()
         .or_else(|| ns.get_string("config_json").ok().flatten())
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    normalize_language_prefs(&mut settings);
+    settings
+}
+
+/// Replaces stored language codes that are no longer in the picker with the
+/// Danish default. An empty value stays empty, because "Automatic" and
+/// "None" are real choices.
+fn normalize_language_prefs(settings: &mut DesktopSettings) {
+    settings.preferred_audio_lang =
+        normalize_lang_pref(&settings.preferred_audio_lang, &default_pref_audio());
+    settings.preferred_sub_lang =
+        normalize_lang_pref(&settings.preferred_sub_lang, &default_pref_sub());
+    settings.secondary_preferred_audio_lang =
+        normalize_lang_pref(&settings.secondary_preferred_audio_lang, "");
+    settings.secondary_preferred_sub_lang =
+        normalize_lang_pref(&settings.secondary_preferred_sub_lang, "");
+}
+
+fn normalize_lang_pref(raw: &str, fallback: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut codes: Vec<String> = Vec::new();
+    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let code = crate::ui_native::playback_lang_selected(part);
+        if crate::ui_native::playback_lang_supported(&code) && !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    if codes.is_empty() {
+        fallback.to_string()
+    } else {
+        codes.join(",")
+    }
 }
 
 fn load_addons_inner(kv: &KvStore) -> Result<Vec<StoredAddon>, String> {
@@ -7569,6 +7944,60 @@ mod tray_settings_tests {
 }
 
 #[cfg(test)]
+mod hide_mouse_settings_tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn hide_mouse_defaults_to_four_seconds_and_survives_serde_roundtrip() {
+        assert_eq!(DesktopSettings::default().hide_mouse_secs, 4);
+        let empty: DesktopSettings = serde_json::from_str("{}").expect("empty settings parse");
+        assert_eq!(empty.hide_mouse_secs, 4);
+        let parsed: DesktopSettings = serde_json::from_str(r#"{"hide_mouse_secs":0}"#)
+            .expect("hide mouse setting parse");
+        assert_eq!(parsed.hide_mouse_secs, 0);
+        let raw = serde_json::to_string(&parsed).expect("serialize settings");
+        let again: DesktopSettings = serde_json::from_str(&raw).expect("roundtrip settings");
+        assert_eq!(again.hide_mouse_secs, 0);
+    }
+}
+
+#[cfg(test)]
+mod controls_transparency_settings_tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn controls_transparency_defaults_to_solid_and_survives_serde_roundtrip() {
+        assert_eq!(DesktopSettings::default().controls_transparency, 0);
+        let empty: DesktopSettings = serde_json::from_str("{}").expect("empty settings parse");
+        assert_eq!(empty.controls_transparency, 0);
+        let parsed: DesktopSettings = serde_json::from_str(r#"{"controls_transparency":50}"#)
+            .expect("controls transparency setting parse");
+        assert_eq!(parsed.controls_transparency, 50);
+        let raw = serde_json::to_string(&parsed).expect("serialize settings");
+        let again: DesktopSettings = serde_json::from_str(&raw).expect("roundtrip settings");
+        assert_eq!(again.controls_transparency, 50);
+    }
+}
+
+#[cfg(test)]
+mod bar_scale_settings_tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn bar_scale_defaults_to_standard_and_survives_serde_roundtrip() {
+        assert_eq!(DesktopSettings::default().bar_scale, 100);
+        let empty: DesktopSettings = serde_json::from_str("{}").expect("empty settings parse");
+        assert_eq!(empty.bar_scale, 100);
+        let parsed: DesktopSettings = serde_json::from_str(r#"{"bar_scale":120}"#)
+            .expect("bar scale setting parse");
+        assert_eq!(parsed.bar_scale, 120);
+        let raw = serde_json::to_string(&parsed).expect("serialize settings");
+        let again: DesktopSettings = serde_json::from_str(&raw).expect("roundtrip settings");
+        assert_eq!(again.bar_scale, 120);
+    }
+}
+
+#[cfg(test)]
 mod specials_settings_tests {
     use super::DesktopSettings;
 
@@ -7934,7 +8363,7 @@ mod sync_tests {
                         .max(1) as usize;
                     let mut list: Vec<WatchProgressSyncEntry> =
                         st.progress.values().cloned().collect();
-                    list.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
+                    list.sort_by_key(|a| std::cmp::Reverse(a.last_watched));
                     list.truncate(limit);
                     serde_json::to_value(list).unwrap()
                 }
@@ -10047,7 +10476,9 @@ mod appearance_tests {
 
 #[cfg(test)]
 mod playback_language_tests {
-    use super::{join_lang_prefs, night_mode_filter};
+    use super::{
+        DesktopSettings, join_lang_prefs, night_mode_filter, normalize_language_prefs,
+    };
 
     #[test]
     fn language_preferences_join_without_duplicates() {
@@ -10057,12 +10488,89 @@ mod playback_language_tests {
     }
 
     #[test]
+    fn language_defaults_are_danish() {
+        let settings = DesktopSettings::default();
+        assert_eq!(settings.preferred_audio_lang, "dan");
+        assert_eq!(settings.preferred_sub_lang, "dan");
+    }
+
+    #[test]
+    fn unknown_language_codes_fall_back_to_danish() {
+        let mut settings = DesktopSettings {
+            preferred_audio_lang: "zz".into(),
+            preferred_sub_lang: "und".into(),
+            secondary_preferred_audio_lang: "zz, en".into(),
+            secondary_preferred_sub_lang: "zz".into(),
+            ..Default::default()
+        };
+        normalize_language_prefs(&mut settings);
+        assert_eq!(settings.preferred_audio_lang, "dan");
+        assert_eq!(settings.preferred_sub_lang, "dan");
+        assert_eq!(settings.secondary_preferred_audio_lang, "eng");
+        assert_eq!(settings.secondary_preferred_sub_lang, "");
+    }
+
+    #[test]
+    fn known_language_aliases_become_picker_codes_and_empty_stays_empty() {
+        let mut settings = DesktopSettings {
+            preferred_audio_lang: "en".into(),
+            preferred_sub_lang: String::new(),
+            secondary_preferred_audio_lang: "Tysk".into(),
+            secondary_preferred_sub_lang: String::new(),
+            ..Default::default()
+        };
+        normalize_language_prefs(&mut settings);
+        assert_eq!(settings.preferred_audio_lang, "eng");
+        assert_eq!(settings.preferred_sub_lang, "");
+        assert_eq!(settings.secondary_preferred_audio_lang, "deu");
+        assert_eq!(settings.secondary_preferred_sub_lang, "");
+        // Uppercase Danish names (with æ/ø/å) still resolve to picker codes.
+        let mut upper = DesktopSettings {
+            preferred_audio_lang: "GRÆSK".into(),
+            preferred_sub_lang: "RUMÆNSK".into(),
+            secondary_preferred_audio_lang: "Kinesisk (Forenklet)".into(),
+            secondary_preferred_sub_lang: "Dansk".into(),
+            ..Default::default()
+        };
+        normalize_language_prefs(&mut upper);
+        assert_eq!(upper.preferred_audio_lang, "ell");
+        assert_eq!(upper.preferred_sub_lang, "ron");
+        assert_eq!(upper.secondary_preferred_audio_lang, "zho");
+        assert_eq!(upper.secondary_preferred_sub_lang, "dan");
+    }
+
+    #[test]
     fn night_mode_maps_to_volume_filter() {
         assert_eq!(night_mode_filter("low"), Some("dynaudnorm=f=200:g=9"));
         assert_eq!(night_mode_filter("MEDIUM"), Some("dynaudnorm=f=150:g=15"));
         assert_eq!(night_mode_filter("high"), Some("dynaudnorm=f=100:g=25"));
         assert_eq!(night_mode_filter(""), None);
         assert_eq!(night_mode_filter("off"), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_search_tests {
+    use super::{begin_stream_search, begin_stream_search_keeping, take_stream_search};
+
+    #[test]
+    fn begin_stream_search_keeping_leaves_kept_generations_running() {
+        const KEPT: u64 = 0x7fff_ffff_0001;
+        const NEXT: u64 = 0x7fff_ffff_0002;
+        const OTHER: u64 = 0x7fff_ffff_0003;
+        begin_stream_search(KEPT);
+        begin_stream_search_keeping(NEXT, &[KEPT]);
+        let (kept, kept_guard) = take_stream_search(KEPT);
+        let (next, next_guard) = take_stream_search(NEXT);
+        assert!(!kept.is_cancelled());
+        assert!(!next.is_cancelled());
+        // A search that keeps nothing cancels both older searches.
+        begin_stream_search(OTHER);
+        let (other, other_guard) = take_stream_search(OTHER);
+        assert!(!other.is_cancelled());
+        assert!(kept.is_cancelled());
+        assert!(next.is_cancelled());
+        drop((kept_guard, next_guard, other_guard));
     }
 }
 

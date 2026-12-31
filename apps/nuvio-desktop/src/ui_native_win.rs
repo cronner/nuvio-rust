@@ -129,10 +129,13 @@ unsafe extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn SetCursor(cursor: isize) -> isize;
+    fn LoadCursorW(hinst: isize, name: *const u16) -> isize;
     fn WindowFromPoint(point: Point) -> Hwnd;
     fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
     fn CallWindowProcW(prev: isize, hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn SetFocus(hwnd: Hwnd) -> Hwnd;
@@ -195,6 +198,7 @@ unsafe extern "system" {
         rect: *const Rect,
     ) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
 }
 
 /// Region combine mode for `CombineRgn`: dst = src1 minus src2.
@@ -219,6 +223,9 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn GetProcAddress(module: isize, name: *const u8) -> isize;
+    fn CreateMutexW(attributes: *const core::ffi::c_void, owner: i32, name: *const u16) -> isize;
+    fn CloseHandle(handle: isize) -> i32;
+    fn GetLastError() -> u32;
     fn SystemTimeToTzSpecificLocalTime(
         time_zone: *const core::ffi::c_void,
         universal: *const WinSystemTime,
@@ -258,6 +265,7 @@ const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -314,6 +322,11 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const TPM_RETURNCMD: u32 = 0x0100;
 const TRAY_MENU_OPEN: u32 = 1;
 const TRAY_MENU_EXIT: u32 = 2;
+// Single instance: a per-session mutex and the message that asks the running
+// app to show its window.
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const HWND_BROADCAST: Hwnd = 0xFFFF;
+const ASFW_ANY: u32 = 0xFFFF_FFFF;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_TIMER: u32 = 0x0113;
@@ -321,6 +334,7 @@ const TIMER_HOLD_SPEED: usize = 1;
 // How long the mouse button must stay down on the video before it counts as
 // a hold-to-speed press instead of a pause click.
 const HOLD_SPEED_MS: u32 = 350;
+const IDC_ARROW: usize = 32512;
 const WM_APPCOMMAND: u32 = 0x0319;
 const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
 const APPCOMMAND_BROWSER_FORWARD: u32 = 2;
@@ -335,12 +349,14 @@ const GWL_EXSTYLE: i32 = -20;
 const GWLP_HWNDPARENT: i32 = -8;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 const WS_EX_APPWINDOW: isize = 0x0004_0000;
+const WS_EX_LAYERED: isize = 0x0008_0000;
 const HWND_NOTOPMOST: Hwnd = -2;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_NOOWNERZORDER: u32 = 0x0200;
+const LWA_ALPHA: u32 = 0x0000_0002;
 
 // Hook kinds: who owns an HWND and which messages it should handle.
 const KIND_VIDEO: u8 = 0; // mpv host child: click, keys, wheel and nav
@@ -420,6 +436,8 @@ static HOLD_SPEED_ON: AtomicBool = AtomicBool::new(false);
 // Mirrors the "hold to speed up" setting: when off, a held click on the video
 // is a normal pause click instead of a speed hold.
 static HOLD_TO_SPEED_ENABLED: AtomicBool = AtomicBool::new(true);
+// Mouse pointer hidden over the video while it rests still on the picture.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 // Wheel delta left over from high-resolution wheels / touchpads (one notch = 120).
 static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
 // Native windows used to keep the bar and the video glued to the main window
@@ -434,6 +452,9 @@ static BAR_H: AtomicU32 = AtomicU32::new(0);
 // window region, and the video surface is placed in that cut-out.
 static BAR_PANEL_W: AtomicU32 = AtomicU32::new(0);
 static BAR_STRIP_H: AtomicU32 = AtomicU32::new(0);
+// Control bar transparency: desired window alpha (0..=255, 255 = solid).
+// set_bar_transparency only touches Win32 when the value changes.
+static BAR_ALPHA: AtomicU32 = AtomicU32::new(255);
 // Next-episode card window (owned overlay like the bar) and its position
 // relative to the client area's top-left corner, in physical pixels.
 static BANNER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -452,6 +473,10 @@ static TRAY_LANG_EN: AtomicBool = AtomicBool::new(false);
 static TRAY_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+// Handle of the single-instance mutex, kept open for the process lifetime,
+// and the registered message that restores the running window.
+static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+static RESTORE_MESSAGE: AtomicU32 = AtomicU32::new(0);
 
 /// True only when the tray setting is on AND the icon is actually registered.
 /// Minimize/close may never hide the window without a tray icon to restore it.
@@ -615,6 +640,48 @@ pub fn last_activity_ms() -> u64 {
     LAST_ACTIVITY.load(Ordering::SeqCst)
 }
 
+/// Shows or hides the mouse pointer over the video. Called from `tick_player`
+/// while a video plays. While hidden, the WM_SETCURSOR hook answers the video
+/// windows with a null cursor; the window under the pointer is refreshed at
+/// once so the pointer disappears (or returns) without waiting for the next
+/// mouse move.
+pub fn set_cursor_hidden(hidden: bool) {
+    if CURSOR_HIDDEN.swap(hidden, Ordering::SeqCst) == hidden {
+        return;
+    }
+    unsafe {
+        let mut p = Point { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        let under = WindowFromPoint(p);
+        let mut target = 0;
+        if under != 0 {
+            let root = GetAncestor(under, GA_ROOT);
+            let shell = SHELL_HWND.load(Ordering::SeqCst);
+            let bar = BAR_HWND.load(Ordering::SeqCst);
+            let banner = BANNER_HWND.load(Ordering::SeqCst);
+            if root != 0 && (root == shell || root == bar || root == banner) {
+                target = under;
+            }
+        }
+        if target != 0 {
+            let hit = HTCLIENT | ((WM_MOUSEMOVE as isize) << 16);
+            PostMessageW(target, WM_SETCURSOR, target as usize, hit);
+        }
+        // The video host (a STATIC child of the main window) belongs to the UI
+        // thread: update its cursor right away instead of waiting for the
+        // posted message. mpv's drawing child is refreshed on its own thread
+        // through the hook above.
+        let host = VIDEO_HOST.load(Ordering::SeqCst);
+        if under != 0 && under == host {
+            if hidden {
+                SetCursor(0);
+            } else {
+                SetCursor(LoadCursorW(0, IDC_ARROW as *const u16));
+            }
+        }
+    }
+}
+
 /// Tells the window hooks whether a video is playing (wheel = volume) and
 /// whether the player bar menu is open (wheel then scrolls the menu instead).
 pub fn set_player_active(on: bool) {
@@ -772,13 +839,14 @@ pub fn hook_bar_window(hwnd: Hwnd, tx: UiSender) {
     // The bar belongs to the player, not a separate app window: it is an owned
     // window of the main window (so it minimizes, hides and moves with it and
     // never floats over other apps), stays out of the taskbar and Alt+Tab, and
-    // is not topmost.
+    // is not topmost. WS_EX_LAYERED lets set_bar_transparency blend the bar
+    // with the video behind it (alpha 255 = the normal solid bar).
     if hwnd != 0 {
         BAR_HWND.store(hwnd, Ordering::SeqCst);
         BAR_REGION_KEY.store(0, Ordering::SeqCst);
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+            let new_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
             if new_ex != ex && SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex) != 0 {
                 // Hide/show so the taskbar removes the button it made on show.
                 ShowWindow(hwnd, SW_HIDE);
@@ -798,6 +866,7 @@ pub fn hook_bar_window(hwnd: Hwnd, tx: UiSender) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        apply_bar_transparency(hwnd);
     }
     hook(hwnd, KIND_BAR, tx);
 }
@@ -820,6 +889,40 @@ pub fn set_bar_shape(bw: i32, bh: i32, panel_w: u32, strip_h: u32) {
     BAR_PANEL_W.store(panel_w, Ordering::SeqCst);
     BAR_STRIP_H.store(strip_h, Ordering::SeqCst);
     apply_bar_region(bw, bh);
+}
+
+/// Win32 alpha byte for a transparency percent (0 = solid, 100 = invisible).
+fn bar_alpha_for_transparency(percent: u32) -> u8 {
+    let solid = 100u32.saturating_sub(percent.min(100));
+    ((solid * 255 + 50) / 100) as u8
+}
+
+/// Makes the player bar window see-through (percent 0..=100; 0 = solid):
+/// WS_EX_LAYERED + LWA_ALPHA blends the whole bar with the video behind it.
+/// Stored for the next `hook_bar_window`; applied at once when the bar exists.
+pub fn set_bar_transparency(percent: u32) {
+    let alpha = bar_alpha_for_transparency(percent) as u32;
+    if BAR_ALPHA.swap(alpha, Ordering::SeqCst) == alpha {
+        return;
+    }
+    let bar = BAR_HWND.load(Ordering::SeqCst);
+    if bar != 0 {
+        apply_bar_transparency(bar);
+    }
+}
+
+fn apply_bar_transparency(bar: Hwnd) {
+    let alpha = BAR_ALPHA.load(Ordering::SeqCst);
+    unsafe {
+        if IsWindow(bar) == 0 {
+            return;
+        }
+        let ex = GetWindowLongPtrW(bar, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED == 0 {
+            SetWindowLongPtrW(bar, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+        SetLayeredWindowAttributes(bar, 0, alpha as u8, LWA_ALPHA);
+    }
 }
 
 /// Last region shape applied to the bar window (mixes the window handle and
@@ -980,6 +1083,7 @@ pub fn release_banner() {
 /// mpv host child window: clicks, keys, wheel and mouse back/forward.
 pub fn install_subclass(hwnd: Hwnd, tx: UiSender) {
     touch();
+    set_cursor_hidden(false);
     VIDEO_HOST.store(hwnd, Ordering::SeqCst);
     MPV_CHILD.store(0, Ordering::SeqCst);
     hook(hwnd, KIND_VIDEO, tx);
@@ -1011,6 +1115,7 @@ pub fn hook_child_windows(parent: Hwnd, tx: UiSender) {
 
 /// Removes the video hooks (host child + mpv child). Shell and bar hooks stay.
 pub fn release_subclass() {
+    set_cursor_hidden(false);
     let mut removed = Vec::new();
     {
         let mut hooks = match HOOKS.lock() {
@@ -1380,6 +1485,30 @@ unsafe extern "system" fn wndproc_inner(
             let _ = tx.send(Msg::Tray(action));
         }
     };
+    // A second start (for example the pinned taskbar link while the main
+    // window is hidden in the tray) asks this running instance to show its
+    // window and then exits before it opens the database or the cache.
+    let restore_msg = RESTORE_MESSAGE.load(Ordering::SeqCst);
+    if restore_msg != 0 && msg == restore_msg && kind == KIND_SHELL {
+        send_tray(TrayAction::Show);
+        return 0;
+    }
+    // Hide the mouse pointer over the video while it rests still on the
+    // picture (CURSOR_HIDDEN is set by tick_player). Windows asks the window
+    // under the pointer for its cursor with WM_SETCURSOR on every move, so
+    // answering with a null cursor keeps the pointer hidden over the video
+    // host and mpv's drawing child. The bar, menus and the next-episode card
+    // fall through and keep their normal cursor.
+    if msg == WM_SETCURSOR
+        && (lparam & 0xFFFF) == HTCLIENT
+        && CURSOR_HIDDEN.load(Ordering::SeqCst)
+        && matches!(kind, KIND_VIDEO | KIND_MPV | KIND_SHELL)
+    {
+        unsafe {
+            SetCursor(0);
+        }
+        return 1;
+    }
     // Minimum size of the main window, like other desktop players enforce a
     // smallest window that still fits the video and the controls.
     if kind == KIND_SHELL && msg == WM_GETMINMAXINFO && lparam != 0 {
@@ -1763,6 +1892,25 @@ pub fn cursor_pos() -> (i32, i32) {
     }
 }
 
+/// True when the topmost window under the cursor is the main window itself
+/// (the video surface: video host or mpv's drawing child), not the bar, the
+/// next-episode card or another app.
+pub fn cursor_on_video(hwnd: Hwnd, cursor: (i32, i32)) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let under = WindowFromPoint(Point {
+            x: cursor.0,
+            y: cursor.1,
+        });
+        if under == 0 {
+            return false;
+        }
+        GetAncestor(under, GA_ROOT) == hwnd
+    }
+}
+
 /// True when the topmost window under the cursor belongs to the player: the
 /// main window (video host / mpv child) or one of its owned windows (bar,
 /// next-episode card). An overlapping window from another app returns false,
@@ -1956,6 +2104,50 @@ pub fn tray_remove(hwnd: Hwnd) {
     }
 }
 
+// ---- Single instance -------------------------------------------------------
+// Only one Nuvio-rust runs per Windows session. A second start (the pinned
+// taskbar link, the desktop shortcut or nuvio-rust.exe) must not open the
+// database and cache again; it asks the running instance to show its window
+// and exits. That also brings back a window hidden in the system tray.
+
+/// Claims the per-session single-instance mutex. Returns false when another
+/// Nuvio-rust already runs in this session. The handle stays open for the
+/// whole process, so Windows releases the mutex when the app exits. Also
+/// registers the message the running instance listens for.
+pub fn claim_single_instance() -> bool {
+    let restore = wide("NuvioRustRestoreWindow");
+    let msg = unsafe { RegisterWindowMessageW(restore.as_ptr()) };
+    if msg != 0 {
+        RESTORE_MESSAGE.store(msg, Ordering::SeqCst);
+    }
+    let name = wide("Local\\NuvioRustSingleInstance");
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle == 0 {
+        // No mutex means the check is unavailable; never block startup.
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        return false;
+    }
+    INSTANCE_MUTEX.store(handle, Ordering::SeqCst);
+    true
+}
+
+/// Tells the running instance to show and focus its main window. Called by a
+/// second start right before it exits. The foreground right is passed on so
+/// the window really comes to the front.
+pub fn signal_running_instance() {
+    let msg = RESTORE_MESSAGE.load(Ordering::SeqCst);
+    if msg == 0 {
+        return;
+    }
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+        PostMessageW(HWND_BROADCAST, msg, 0, 0);
+    }
+}
+
 /// Shows or removes the tray icon. While on, minimizing hides the main window
 /// in the tray instead of the taskbar. Returns false when the icon could not be
 /// registered; then the setting is left off so the window is never hidden
@@ -2029,4 +2221,18 @@ fn show_tray_menu(hwnd: Hwnd) {
         }
     }
     TRAY_MENU_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod bar_transparency_tests {
+    use super::bar_alpha_for_transparency;
+
+    #[test]
+    fn transparency_percent_maps_to_window_alpha() {
+        assert_eq!(bar_alpha_for_transparency(0), 255);
+        assert_eq!(bar_alpha_for_transparency(50), 128);
+        assert_eq!(bar_alpha_for_transparency(80), 51);
+        assert_eq!(bar_alpha_for_transparency(100), 0);
+        assert_eq!(bar_alpha_for_transparency(150), 0);
+    }
 }

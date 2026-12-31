@@ -259,7 +259,7 @@ export struct AddonItem {
     last: bool,
 }
 
-// One row in Settings → Home: a Home section (Fortsæt or an addon catalog)
+// One row in Settings → Home & calendar: a Home section (Fortsæt or an addon catalog)
 // in display order, with its visibility and move buttons.
 export struct HomeLayoutItem {
     key: string,
@@ -387,10 +387,14 @@ export global L {
     in property <string> settings-descriptions: "";
     in property <string> descriptions-note: "";
     in property <string> settings-gpu: "";
+    in property <string> gpu-note: "";
     in property <string> gpu-auto: "";
     in property <string> settings-buffer: "";
     in property <string> buffer-size: "";
     in property <string> buffer-readahead: "";
+    in property <string> buffer-live: "";
+    in property <string> buffer-live-off: "";
+    in property <string> buffer-live-note: "";
     in property <string> buffer-note: "";
     in property <string> settings-tray: "";
     in property <string> settings-tray-note: "";
@@ -434,6 +438,7 @@ export global L {
     in property <string> still-watching-note: "";
     in property <string> still-watching-after: "";
     in property <string> skip-playback-label: "";
+    in property <string> skip-playback-note: "";
     in property <string> skip-auto-intro-label: "";
     in property <string> skip-auto-recap-label: "";
     in property <string> skip-auto-outro-label: "";
@@ -472,6 +477,7 @@ export global L {
     in property <string> sub-font-arial: "";
     in property <string> sub-font-verdana: "";
     in property <string> settings-video: "";
+    in property <string> video-note: "";
     in property <string> video-hwdec-label: "";
     in property <string> video-hwdec-auto: "";
     in property <string> video-hwdec-safe: "";
@@ -485,6 +491,16 @@ export global L {
     in property <string> video-hdr-note: "";
     in property <string> hold-speed-label: "";
     in property <string> hold-speed-note: "";
+    in property <string> hide-mouse-label: "";
+    in property <string> hide-mouse-note: "";
+    in property <string> hide-mouse-off: "";
+    in property <string> controls-transparency-label: "";
+    in property <string> controls-transparency-note: "";
+    in property <string> bar-scale-label: "";
+    in property <string> bar-scale-note: "";
+    in property <string> bar-scale-compact: "";
+    in property <string> bar-scale-normal: "";
+    in property <string> bar-scale-large: "";
     in property <string> settings-appearance: "";
     // Settings sub-pages, rail and card titles
     in property <string> settings-theme-title: "";
@@ -492,6 +508,7 @@ export global L {
     in property <string> settings-player: "";
     in property <string> settings-sec-subtitles: "";
     in property <string> settings-sub-options: "";
+    in property <string> sub-options-note: "";
     in property <string> settings-sec-episodes: "";
     in property <string> settings-next-card: "";
     in property <string> settings-skip-card: "";
@@ -1832,7 +1849,7 @@ component LoginView inherits Rectangle {
     }
 }
 
-// Home "Fortsæt" row, rendered at the position chosen in Settings → Home.
+// Home "Fortsæt" row, rendered at the position chosen in Settings → Home & calendar.
 component HomeContinueSection inherits VerticalLayout {
     in property <[ContinueItem]> cards;
     in property <length> cw-w: 345px;
@@ -1863,7 +1880,7 @@ component HomeContinueSection inherits VerticalLayout {
 component HomeView inherits Rectangle {
     in property <[ContinueItem]> continue-cards;
     in property <[Section]> sections;
-    // Home layout (Settings → Home): show Fortsæt, and how many catalog
+    // Home layout (Settings → Home & calendar): show Fortsæt, and how many catalog
     // sections come before it.
     in property <bool> continue-visible: true;
     in property <int> continue-index: 0;
@@ -3477,6 +3494,7 @@ component SettingsView inherits Rectangle {
     in property <int> gpu-index;
     in property <int> buffer-mb;
     in property <int> readahead-secs;
+    in property <int> live-buffer-secs;
     in property <bool> tray-enabled;
     in property <bool> close-to-tray;
     in property <bool> calendar-include-watching;
@@ -3493,7 +3511,6 @@ component SettingsView inherits Rectangle {
     in property <string> pref-sub-2-sel;
     in-out property <string> mpv-path;
     property <string> open-pref: "";
-    in property <string> playback-status;
     in property <bool> auto-subtitle-select;
     in property <bool> subtitle-strip-sdh;
     in property <bool> next-episode-enabled;
@@ -3522,6 +3539,9 @@ component SettingsView inherits Rectangle {
     in property <bool> video-downmix;
     in property <bool> video-hdr;
     in property <bool> hold-to-speed: true;
+    in property <string> hide-mouse-secs: "4";
+    in property <string> controls-transparency: "0";
+    in property <string> bar-scale: "100";
     in property <string> ui-theme: "gold";
     in property <bool> amoled-black;
     in-out property <string> server-url;
@@ -3533,7 +3553,6 @@ component SettingsView inherits Rectangle {
     in property <bool> floppy-busy;
     in-out property <string> tmdb-key;
     in-out property <string> mdblist-key;
-    in property <string> services-status;
     // Trakt and Simkl
     in-out property <string> trakt-client-id;
     in-out property <string> trakt-client-secret;
@@ -3610,6 +3629,7 @@ component SettingsView inherits Rectangle {
     callback gpu-picked(int);
     callback buffer-mb-picked(int);
     callback readahead-picked(int);
+    callback live-buffer-picked(int);
     callback tray-enabled-toggle();
     callback close-to-tray-toggle();
     callback calendar-include-watching-toggle();
@@ -3643,6 +3663,9 @@ component SettingsView inherits Rectangle {
     callback video-downmix-toggle();
     callback video-hdr-toggle();
     callback hold-to-speed-toggle();
+    callback hide-mouse-secs-picked(string);
+    callback controls-transparency-picked(string);
+    callback bar-scale-picked(string);
     callback ui-theme-picked(string);
     callback amoled-black-toggle();
     callback save-server(string);
@@ -3694,19 +3717,19 @@ component SettingsView inherits Rectangle {
                 horizontal-alignment: left;
                 vertical-alignment: center;
             }
-            // Save feedback for the playback, theme and subtitle cards sits
-            // next to the heading so it stays visible on every sub-page. It
-            // takes the remaining width and elides, so a long error message
-            // never pushes the heading.
+            // Save and error feedback from every settings card sits next to
+            // the heading so it stays visible on every sub-page. It takes the
+            // remaining width and elides, so a long error message never pushes
+            // the heading.
             Text {
-                text: root.playback-status;
+                text: root.status-text;
                 color: Theme.accent;
                 font-size: 13px;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
                 overflow: elide;
-                visible: root.playback-status != "";
+                visible: root.status-text != "";
             }
         }
         HorizontalLayout {
@@ -4105,6 +4128,192 @@ component SettingsView inherits Rectangle {
                                     background: Theme.surface-alt;
                                     border-width: 1px;
                                     border-color: rgba(255, 255, 255, 0.07);
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: L.hide-mouse-label;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            horizontal-alignment: left;
+                                        }
+                                        Text {
+                                            text: L.hide-mouse-note;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: left;
+                                            width: 100%;
+                                        }
+                                        FlexboxLayout {
+                                            spacing: 8px;
+                                            flex-wrap: FlexboxLayoutWrap.wrap;
+                                            ChoiceChip {
+                                                text: L.hide-mouse-off;
+                                                active: root.hide-mouse-secs == "0";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("0"); }
+                                            }
+                                            ChoiceChip {
+                                                text: "1 s";
+                                                active: root.hide-mouse-secs == "1";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("1"); }
+                                            }
+                                            ChoiceChip {
+                                                text: "2 s";
+                                                active: root.hide-mouse-secs == "2";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("2"); }
+                                            }
+                                            ChoiceChip {
+                                                text: "3 s";
+                                                active: root.hide-mouse-secs == "3";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("3"); }
+                                            }
+                                            ChoiceChip {
+                                                text: "4 s";
+                                                active: root.hide-mouse-secs == "4";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("4"); }
+                                            }
+                                            ChoiceChip {
+                                                text: "5 s";
+                                                active: root.hide-mouse-secs == "5";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("5"); }
+                                            }
+                                            ChoiceChip {
+                                                text: "10 s";
+                                                active: root.hide-mouse-secs == "10";
+                                                min-w: 76px;
+                                                clicked => { root.hide-mouse-secs-picked("10"); }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    border-radius: Theme.radius-control;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: rgba(255, 255, 255, 0.07);
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: L.bar-scale-label;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            horizontal-alignment: left;
+                                        }
+                                        Text {
+                                            text: L.bar-scale-note;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: left;
+                                            width: 100%;
+                                        }
+                                        FlexboxLayout {
+                                            spacing: 8px;
+                                            flex-wrap: FlexboxLayoutWrap.wrap;
+                                            ChoiceChip {
+                                                text: L.bar-scale-compact;
+                                                active: root.bar-scale == "80";
+                                                min-w: 110px;
+                                                clicked => { root.bar-scale-picked("80"); }
+                                            }
+                                            ChoiceChip {
+                                                text: L.bar-scale-normal;
+                                                active: root.bar-scale == "100";
+                                                min-w: 110px;
+                                                clicked => { root.bar-scale-picked("100"); }
+                                            }
+                                            ChoiceChip {
+                                                text: L.bar-scale-large;
+                                                active: root.bar-scale == "120";
+                                                min-w: 110px;
+                                                clicked => { root.bar-scale-picked("120"); }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    border-radius: Theme.radius-control;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: rgba(255, 255, 255, 0.07);
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: L.controls-transparency-label;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            horizontal-alignment: left;
+                                        }
+                                        Text {
+                                            text: L.controls-transparency-note;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: left;
+                                            width: 100%;
+                                        }
+                                        FlexboxLayout {
+                                            spacing: 8px;
+                                            flex-wrap: FlexboxLayoutWrap.wrap;
+                                            for pct in ["0", "10", "20", "30", "40", "50", "60", "70", "80"] : ChoiceChip {
+                                                text: pct + " %";
+                                                active: root.controls-transparency == pct;
+                                                min-w: 68px;
+                                                clicked => { root.controls-transparency-picked(pct); }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    border-radius: Theme.radius-control;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: rgba(255, 255, 255, 0.07);
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 12px;
+                                        cross-axis-alignment: center;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Text {
+                                                text: L.video-downmix-label;
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                                horizontal-alignment: left;
+                                            }
+                                            Text {
+                                                text: L.video-downmix-note;
+                                                color: Theme.muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                                horizontal-alignment: left;
+                                            }
+                                        }
+                                        Switch {
+                                            checked: root.video-downmix;
+                                            toggled => { root.video-downmix-toggle(); }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    border-radius: Theme.radius-control;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: rgba(255, 255, 255, 0.07);
                                     HorizontalLayout {
                                         padding: 12px;
                                         spacing: 12px;
@@ -4249,6 +4458,14 @@ component SettingsView inherits Rectangle {
                                     horizontal-alignment: left;
                                 }
                                 Text {
+                                    text: L.video-note;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                                Text {
                                     text: L.video-hwdec-label;
                                     color: Theme.text;
                                     font-size: 13px;
@@ -4317,39 +4534,6 @@ component SettingsView inherits Rectangle {
                                             horizontal-stretch: 1;
                                             spacing: 2px;
                                             Text {
-                                                text: L.video-downmix-label;
-                                                color: Theme.text;
-                                                font-size: 14px;
-                                                font-weight: 600;
-                                                horizontal-alignment: left;
-                                            }
-                                            Text {
-                                                text: L.video-downmix-note;
-                                                color: Theme.muted;
-                                                font-size: 11px;
-                                                wrap: word-wrap;
-                                                horizontal-alignment: left;
-                                            }
-                                        }
-                                        Switch {
-                                            checked: root.video-downmix;
-                                            toggled => { root.video-downmix-toggle(); }
-                                        }
-                                    }
-                                }
-                                Rectangle {
-                                    border-radius: Theme.radius-control;
-                                    background: Theme.surface-alt;
-                                    border-width: 1px;
-                                    border-color: rgba(255, 255, 255, 0.07);
-                                    HorizontalLayout {
-                                        padding: 12px;
-                                        spacing: 12px;
-                                        cross-axis-alignment: center;
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 2px;
-                                            Text {
                                                 text: L.video-hdr-label;
                                                 color: Theme.text;
                                                 font-size: 14px;
@@ -4386,6 +4570,14 @@ component SettingsView inherits Rectangle {
                                     font-size: 17px;
                                     font-weight: 700;
                                     horizontal-alignment: left;
+                                }
+                                Text {
+                                    text: L.gpu-note;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
                                 }
                                 FlexboxLayout {
                                     spacing: 8px;
@@ -4494,6 +4686,54 @@ component SettingsView inherits Rectangle {
                                     }
                                 }
                                 Text {
+                                    text: L.buffer-live;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: left;
+                                }
+                                FlexboxLayout {
+                                    spacing: 8px;
+                                    flex-wrap: FlexboxLayoutWrap.wrap;
+                                    ChoiceChip {
+                                        text: L.buffer-live-off;
+                                        active: root.live-buffer-secs == 0;
+                                        min-w: 104px;
+                                        clicked => { root.live-buffer-picked(0); }
+                                    }
+                                    ChoiceChip {
+                                        text: "5 s";
+                                        active: root.live-buffer-secs == 5;
+                                        min-w: 104px;
+                                        clicked => { root.live-buffer-picked(5); }
+                                    }
+                                    ChoiceChip {
+                                        text: "10 s";
+                                        active: root.live-buffer-secs == 10;
+                                        min-w: 104px;
+                                        clicked => { root.live-buffer-picked(10); }
+                                    }
+                                    ChoiceChip {
+                                        text: "15 s";
+                                        active: root.live-buffer-secs == 15;
+                                        min-w: 104px;
+                                        clicked => { root.live-buffer-picked(15); }
+                                    }
+                                    ChoiceChip {
+                                        text: "30 s";
+                                        active: root.live-buffer-secs == 30;
+                                        min-w: 104px;
+                                        clicked => { root.live-buffer-picked(30); }
+                                    }
+                                }
+                                Text {
+                                    text: L.buffer-live-note;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                                Text {
                                     text: L.buffer-note;
                                     color: Theme.muted;
                                     font-size: 12px;
@@ -4522,6 +4762,14 @@ component SettingsView inherits Rectangle {
                                     font-size: 17px;
                                     font-weight: 700;
                                     horizontal-alignment: left;
+                                }
+                                Text {
+                                    text: L.sub-options-note;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
                                 }
                                 Rectangle {
                                     border-radius: Theme.radius-control;
@@ -4971,7 +5219,7 @@ component SettingsView inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle {
+                                if (root.next-episode-enabled) : Rectangle {
                                     border-radius: Theme.radius-control;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
@@ -4994,13 +5242,13 @@ component SettingsView inherits Rectangle {
                                         }
                                     }
                                 }
-                                Text {
+                                if (root.next-episode-enabled) : Text {
                                     text: L.next-threshold-label;
                                     color: Theme.text;
                                     font-size: 13px;
                                     horizontal-alignment: left;
                                 }
-                                FlexboxLayout {
+                                if (root.next-episode-enabled) : FlexboxLayout {
                                     spacing: 8px;
                                     flex-wrap: FlexboxLayoutWrap.wrap;
                                     ChoiceChip {
@@ -5028,7 +5276,7 @@ component SettingsView inherits Rectangle {
                                         clicked => { root.episode-threshold-picked("180"); }
                                     }
                                 }
-                                Rectangle {
+                                if (root.next-episode-enabled) : Rectangle {
                                     border-radius: Theme.radius-control;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
@@ -5063,13 +5311,13 @@ component SettingsView inherits Rectangle {
                                         }
                                     }
                                 }
-                                if (root.still-watching-enabled) : Text {
+                                if (root.next-episode-enabled && root.still-watching-enabled) : Text {
                                     text: L.still-watching-after;
                                     color: Theme.text;
                                     font-size: 13px;
                                     horizontal-alignment: left;
                                 }
-                                if (root.still-watching-enabled) : FlexboxLayout {
+                                if (root.next-episode-enabled && root.still-watching-enabled) : FlexboxLayout {
                                     spacing: 8px;
                                     flex-wrap: FlexboxLayoutWrap.wrap;
                                     ChoiceChip {
@@ -5137,7 +5385,15 @@ component SettingsView inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle {
+                                Text {
+                                    text: L.skip-playback-note;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: left;
+                                    width: 100%;
+                                }
+                                if (root.skip-intro-enabled) : Rectangle {
                                     border-radius: Theme.radius-control;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
@@ -5160,7 +5416,7 @@ component SettingsView inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle {
+                                if (root.skip-intro-enabled) : Rectangle {
                                     border-radius: Theme.radius-control;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
@@ -5183,7 +5439,7 @@ component SettingsView inherits Rectangle {
                                         }
                                     }
                                 }
-                                Rectangle {
+                                if (root.skip-intro-enabled) : Rectangle {
                                     border-radius: Theme.radius-control;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
@@ -5480,13 +5736,6 @@ component SettingsView inherits Rectangle {
                                         text: L.btn-save-server;
                                         width: 96px;
                                         clicked => { root.save-services(root.tmdb-key, root.mdblist-key); }
-                                    }
-                                    Text {
-                                        text: root.services-status;
-                                        color: Theme.accent;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
                                     }
                                 }
                             }
@@ -6495,13 +6744,6 @@ component SettingsView inherits Rectangle {
                                 }
                             }
                         }
-                    }
-                    Text {
-                        text: root.status-text;
-                        color: Theme.accent;
-                        font-size: 13px;
-                        horizontal-alignment: left;
-                        visible: root.status-text != "";
                     }
                     Rectangle { height: 12px; }
                 }
@@ -8285,6 +8527,7 @@ export component AppWindow inherits Window {
     in property <int> gpu-index;
     in property <int> buffer-mb: 192;
     in property <int> readahead-secs: 30;
+    in property <int> live-buffer-secs: 10;
     in-out property <int> search-focus-tick: 0;
     in property <bool> tray-enabled;
     in property <bool> close-to-tray;
@@ -8303,7 +8546,6 @@ export component AppWindow inherits Window {
     in-out property <string> settings-mpv-path;
     // Active sub-page in the settings rail; kept while the app runs.
     in-out property <string> settings-section: "look";
-    in property <string> settings-playback-status;
     in property <bool> auto-subtitle-select: true;
     in property <bool> subtitle-strip-sdh;
     in property <bool> next-episode-enabled: true;
@@ -8332,12 +8574,14 @@ export component AppWindow inherits Window {
     in property <bool> video-downmix;
     in property <bool> video-hdr;
     in property <bool> hold-to-speed: true;
+    in property <string> hide-mouse-secs: "4";
+    in property <string> controls-transparency: "0";
+    in property <string> bar-scale: "100";
     in property <string> ui-theme: "gold";
     in property <bool> amoled-black;
     in-out property <string> settings-server-url;
     in-out property <string> settings-tmdb-key;
     in-out property <string> settings-mdblist-key;
-    in property <string> services-status;
     in-out property <string> floppy-url;
     in-out property <string> floppy-token;
     in property <string> floppy-status;
@@ -8479,6 +8723,7 @@ export component AppWindow inherits Window {
     callback gpu-picked(int);
     callback buffer-mb-picked(int);
     callback readahead-picked(int);
+    callback live-buffer-picked(int);
     callback tray-enabled-toggle();
     callback close-to-tray-toggle();
     callback calendar-include-watching-toggle();
@@ -8518,6 +8763,9 @@ export component AppWindow inherits Window {
     callback video-downmix-toggle();
     callback video-hdr-toggle();
     callback hold-to-speed-toggle();
+    callback hide-mouse-secs-picked(string);
+    callback controls-transparency-picked(string);
+    callback bar-scale-picked(string);
     callback ui-theme-picked(string);
     callback amoled-black-toggle();
     callback floppy-connect(string, string);
@@ -8822,6 +9070,7 @@ export component AppWindow inherits Window {
                 gpu-index: root.gpu-index;
                 buffer-mb: root.buffer-mb;
                 readahead-secs: root.readahead-secs;
+                live-buffer-secs: root.live-buffer-secs;
                 tray-enabled: root.tray-enabled;
                 close-to-tray: root.close-to-tray;
                 tray-enabled-toggle => { root.tray-enabled-toggle(); }
@@ -8842,7 +9091,6 @@ export component AppWindow inherits Window {
                 pref-sub-2-display: root.settings-pref-sub-2-display;
                 pref-sub-2-sel: root.settings-pref-sub-2-sel;
                 mpv-path <=> root.settings-mpv-path;
-                playback-status: root.settings-playback-status;
                 auto-subtitle-select: root.auto-subtitle-select;
                 subtitle-strip-sdh: root.subtitle-strip-sdh;
                 next-episode-enabled: root.next-episode-enabled;
@@ -8871,6 +9119,9 @@ export component AppWindow inherits Window {
                 video-downmix: root.video-downmix;
                 video-hdr: root.video-hdr;
                 hold-to-speed: root.hold-to-speed;
+                hide-mouse-secs: root.hide-mouse-secs;
+                controls-transparency: root.controls-transparency;
+                bar-scale: root.bar-scale;
                 ui-theme: root.ui-theme;
                 amoled-black: root.amoled-black;
                 save-playback(path) => { root.settings-save-playback(path); }
@@ -8901,12 +9152,14 @@ export component AppWindow inherits Window {
                 video-downmix-toggle => { root.video-downmix-toggle(); }
                 video-hdr-toggle => { root.video-hdr-toggle(); }
                 hold-to-speed-toggle => { root.hold-to-speed-toggle(); }
+                hide-mouse-secs-picked(key) => { root.hide-mouse-secs-picked(key); }
+                controls-transparency-picked(key) => { root.controls-transparency-picked(key); }
+                bar-scale-picked(key) => { root.bar-scale-picked(key); }
                 ui-theme-picked(key) => { root.ui-theme-picked(key); }
                 amoled-black-toggle => { root.amoled-black-toggle(); }
                 server-url <=> root.settings-server-url;
                 tmdb-key <=> root.settings-tmdb-key;
                 mdblist-key <=> root.settings-mdblist-key;
-                services-status: root.services-status;
                 status-text <=> root.settings-status;
                 update-status: root.update-status;
                 update-enabled: root.update-enabled;
@@ -8920,6 +9173,7 @@ export component AppWindow inherits Window {
                 gpu-picked(index) => { root.gpu-picked(index); }
                 buffer-mb-picked(mb) => { root.buffer-mb-picked(mb); }
                 readahead-picked(secs) => { root.readahead-picked(secs); }
+                live-buffer-picked(secs) => { root.live-buffer-picked(secs); }
                 save-server(url) => { root.settings-save-server(url); }
                 reset-server => { root.settings-reset-server(); }
                 save-services(tmdb, mdblist) => { root.settings-save-services(tmdb, mdblist); }
@@ -9313,7 +9567,7 @@ export component PlayerBar inherits Window {
     no-frame: true;
     in-out property <string> win-title: "Nuvio Player Controls";
     width: 960px;
-    height: 148px;
+    height: 60px;
     background: #0C0C0F;
     default-font-family: "JetBrains Sans";
     default-font-size: 14px;
@@ -9336,7 +9590,7 @@ export component PlayerBar inherits Window {
     in-out property <bool> still-watching: false;
     in-out property <string> still-watching-left;
     in-out property <length> win-w: 1080px;
-    in-out property <length> win-h: 148px;
+    in-out property <length> win-h: 60px;
     in-out property <string> pos-text;
     in-out property <string> dur-text;
     in-out property <float> volume;
@@ -9410,7 +9664,7 @@ export component PlayerBar inherits Window {
     // the video surface into that cut-out, so the picture stays visible
     // next to the menu while subtitle lines are captured.
     in-out property <length> menu-panel-w: 640px;
-    property <length> bar-h: 148px * root.bar-k;
+    property <length> bar-h: 60px * root.bar-k;
     property <length> menu-h: root.win-h > root.bar-h ? root.win-h - root.bar-h : 0px;
     // Auto Sync cue list height: the list scrolls through every line near
     // the captured time and gets most of the full-height subtitle menu. It
@@ -9991,50 +10245,175 @@ export component PlayerBar inherits Window {
             VerticalLayout {
                 padding-left: root.bar-pad;
                 padding-right: root.bar-pad;
-                padding-top: 12px * root.bar-k;
-                padding-bottom: 12px * root.bar-k;
-                spacing: 8px * root.bar-k;
+                padding-top: root.live ? 10px * root.bar-k : 14px * root.bar-k;
+                padding-bottom: root.live ? 10px * root.bar-k : 6px * root.bar-k;
+                spacing: 0px;
 
-                // Title row: double-click toggles maximize/restore of the video window.
+                // Single row: transport and volume on the left, LIVE badge /
+                // title / meta in the middle, then time, status, skip and
+                // next-episode, the menu buttons, the aspect pill and close.
+                // Stretch rule: Slint box layouts sum the stretch of their
+                // children, so every fixed cell sets horizontal-stretch: 0;
+                // only the title group keeps horizontal-stretch: 1 and takes
+                // the free width of the row. Double-click on the free area of
+                // the row (row-ta covers the whole row behind the controls)
+                // toggles maximize/restore of the video window.
                 Rectangle {
                     height: 40px * root.bar-k;
-                    title-row-ta := TouchArea {
+                    row-ta := TouchArea {
                         double-clicked => { root.toggle-maximize(); }
                     }
                     HorizontalLayout {
-                        spacing: 10px * root.bar-k;
+                        spacing: 6px * root.bar-k;
                         cross-axis-alignment: center;
-                        VerticalLayout {
+
+                        // Fixed groups use horizontal-stretch 0 so only the
+                        // title group takes the free width of the row
+                        // (layouts sum their children's stretch otherwise).
+                        // Transport: -10 s / play / +10 s (channel up/down on
+                        // Live TV).
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 6px * root.bar-k;
+                            cross-axis-alignment: center;
+                            if (!root.live) : RoundButton {
+                                icon: Ico.back10;
+                                size: 34px * root.bar-k;
+                                icon-size: 22px * root.bar-k;
+                                clicked => { root.seek-back(); }
+                            }
+                            if (root.live) : RoundButton {
+                                icon: Ico.chevron-left;
+                                size: 34px * root.bar-k;
+                                icon-size: 18px * root.bar-k;
+                                clicked => { root.prev-channel(); }
+                            }
+                            RoundButton {
+                                icon: root.paused ? Ico.play : Ico.pause;
+                                primary: true;
+                                size: (root.bar-compact ? 36px : 38px) * root.bar-k;
+                                icon-size: (root.bar-compact ? 15px : 17px) * root.bar-k;
+                                clicked => { root.play-pause(); }
+                            }
+                            if (!root.live) : RoundButton {
+                                icon: Ico.forward10;
+                                size: 34px * root.bar-k;
+                                icon-size: 22px * root.bar-k;
+                                clicked => { root.seek-forward(); }
+                            }
+                            if (root.live) : RoundButton {
+                                icon: Ico.chevron-right;
+                                size: 34px * root.bar-k;
+                                icon-size: 18px * root.bar-k;
+                                clicked => { root.next-channel(); }
+                            }
+                        }
+
+                        // Volume: mute toggle, slider and percent label.
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 6px * root.bar-k;
+                            cross-axis-alignment: center;
+                            RoundButton {
+                                icon: root.volume <= 0.001 ? Ico.mute : Ico.volume;
+                                size: 32px * root.bar-k;
+                                icon-size: 16px * root.bar-k;
+                                clicked => { root.volume-changed(root.volume > 0.001 ? 0.0 : 1.0); }
+                            }
+                            VolumeBar {
+                                k: root.bar-k;
+                                width: (root.bar-compact ? 56px : 72px) * root.bar-k;
+                                value: root.volume;
+                                changed(v) => { root.volume-changed(v); }
+                            }
+                            Text {
+                                text: root.vol-text;
+                                color: #A9AEB7;
+                                font-size: 11px * root.bar-k;
+                                vertical-alignment: center;
+                                visible: !root.bar-compact;
+                                min-width: 30px * root.bar-k;
+                            }
+                        }
+
+                        // Title group: LIVE badge, title and meta on one
+                        // line. The group takes the free space between the
+                        // volume and the right-hand controls; alignment start
+                        // keeps the items at their preferred sizes on the
+                        // left (the rest of the cell stays empty) and the
+                        // texts elide when they are too long.
+                        HorizontalLayout {
                             horizontal-stretch: 1;
-                            alignment: center;
-                            spacing: 1px * root.bar-k;
+                            alignment: start;
+                            spacing: 8px * root.bar-k;
+                            cross-axis-alignment: center;
+                            if (root.live) : Rectangle {
+                                width: 52px * root.bar-k;
+                                height: 20px * root.bar-k;
+                                border-radius: 5px * root.bar-k;
+                                background: rgba(111, 227, 161, 0.16);
+                                HorizontalLayout {
+                                    alignment: center;
+                                    cross-axis-alignment: center;
+                                    spacing: 5px * root.bar-k;
+                                    Rectangle {
+                                        width: 6px * root.bar-k;
+                                        height: 6px * root.bar-k;
+                                        border-radius: self.width / 2;
+                                        background: #6FE3A1;
+                                    }
+                                    Text {
+                                        text: root.labels.live;
+                                        color: #6FE3A1;
+                                        font-size: 10px * root.bar-k;
+                                        font-weight: 800;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                             Text {
                                 text: root.title-text;
                                 color: #FFFFFF;
-                                font-size: 16px * root.bar-k;
+                                font-size: 14px * root.bar-k;
                                 font-weight: 700;
+                                // Stretch 1 only sets the shrink order in
+                                // this group: the title elides before
+                                // the meta (alignment start keeps both at
+                                // their preferred size when there is room).
+                                horizontal-stretch: 1;
                                 overflow: elide;
                                 horizontal-alignment: left;
-                                width: 100%;
+                                vertical-alignment: center;
                             }
-                            Text {
+                            if (root.line2-text != "") : Text {
                                 text: root.line2-text;
                                 color: #9EA3AC;
-                                font-size: 12px * root.bar-k;
+                                font-size: 11px * root.bar-k;
                                 overflow: elide;
                                 horizontal-alignment: left;
-                                width: 100%;
+                                vertical-alignment: center;
                             }
                         }
+
+                        if (!root.live) : Text {
+                            text: root.pos-text + " / " + root.dur-text;
+                            color: #D3D6DC;
+                            font-size: 11px * root.bar-k;
+                            font-weight: 600;
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
                         if (root.status-text != "") : HorizontalLayout {
-                            spacing: 7px * root.bar-k;
+                            horizontal-stretch: 0;
+                            spacing: 5px * root.bar-k;
                             alignment: end;
                             cross-axis-alignment: center;
-                            Spinner { size: 14px * root.bar-k; }
+                            Spinner { size: 12px * root.bar-k; }
                             Text {
                                 text: root.status-text;
                                 color: #F5F5F5;
-                                font-size: 12px * root.bar-k;
+                                font-size: 11px * root.bar-k;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
@@ -10043,257 +10422,29 @@ export component PlayerBar inherits Window {
                             text: root.skip-text;
                             icon: Ico.skip-next;
                             k: root.bar-k;
-                            h: 32px * root.bar-k;
-                            fs: 12px * root.bar-k;
-                            icon-size: 14px * root.bar-k;
+                            horizontal-stretch: 0;
+                            h: 26px * root.bar-k;
+                            fs: 11px * root.bar-k;
+                            icon-size: 13px * root.bar-k;
                             clicked => { root.skip-segment(); }
                         }
                         if (root.has-next) : PillButton {
                             text: root.labels.next-episode;
                             icon: Ico.skip-next;
                             k: root.bar-k;
-                            h: 32px * root.bar-k;
-                            fs: 12px * root.bar-k;
-                            icon-size: 14px * root.bar-k;
+                            horizontal-stretch: 0;
+                            h: 26px * root.bar-k;
+                            fs: 11px * root.bar-k;
+                            icon-size: 13px * root.bar-k;
                             clicked => { root.next-episode(); }
                         }
-                        // Video fit: shows the active mode ("Tilpas",
-                        // "Fyld", ...) and opens the Aspect menu (6).
-                        PillButton {
-                            text: root.resize-text;
-                            icon: Ico.aspect;
-                            k: root.bar-k;
-                            active: root.menu == 6;
-                            h: 32px * root.bar-k;
-                            fs: 12px * root.bar-k;
-                            icon-size: 14px * root.bar-k;
-                            clicked => { root.toggle-menu(6); }
-                        }
-                        RoundButton {
-                            icon: Ico.close;
-                            size: 34px * root.bar-k;
-                            icon-size: 15px * root.bar-k;
-                            clicked => { root.close-requested(); }
-                        }
-                    }
-                }
 
-                // Progress row. Live channels have no timeline: a LIVE badge
-                // fills the row instead of the position, seek bar and duration.
-                if (root.live) : HorizontalLayout {
-                    height: 20px * root.bar-k;
-                    spacing: 8px * root.bar-k;
-                    cross-axis-alignment: center;
-                    Rectangle {
-                        height: 22px * root.bar-k;
-                        border-radius: 6px;
-                        background: rgba(111, 227, 161, 0.16);
+                        // Menu buttons: audio, subtitles, speed, sources,
+                        // chapters and fullscreen. Round icon-only buttons in
+                        // the compact tier.
                         HorizontalLayout {
-                            alignment: center;
-                            cross-axis-alignment: center;
-                            padding-left: 9px * root.bar-k;
-                            padding-right: 9px * root.bar-k;
-                            spacing: 6px * root.bar-k;
-                            Rectangle {
-                                width: 7px * root.bar-k;
-                                height: 7px * root.bar-k;
-                                border-radius: self.width / 2;
-                                background: #6FE3A1;
-                            }
-                            Text {
-                                text: root.labels.live;
-                                color: #6FE3A1;
-                                font-size: 11px * root.bar-k;
-                                font-weight: 800;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if (!root.live) : HorizontalLayout {
-                    spacing: 10px * root.bar-k;
-                    cross-axis-alignment: center;
-                    Text {
-                        text: root.pos-text;
-                        color: #D3D6DC;
-                        font-size: 12px * root.bar-k;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        min-width: 48px * root.bar-k;
-                    }
-                    seek := Rectangle {
-                        horizontal-stretch: 1;
-                        height: 20px * root.bar-k;
-                        background: transparent;
-                        property <length> track-h: (seek-ta.has-hover || root.dragging ? 6px : 4px) * root.bar-k;
-                        property <length> thumb-w: (seek-ta.has-hover || root.dragging ? 14px : 0px) * root.bar-k;
-                        Rectangle {
-                            x: 0;
-                            y: (parent.height - self.height) / 2;
-                            height: seek.track-h;
-                            width: parent.width;
-                            border-radius: self.height / 2;
-                            background: rgba(255, 255, 255, 0.20);
-                            animate height { duration: 120ms; easing: ease-out; }
-                        }
-                        Rectangle {
-                            x: 0;
-                            y: (parent.height - self.height) / 2;
-                            height: seek.track-h;
-                            width: parent.width * clamp(root.buffered / (root.duration > 0.0 ? root.duration : 1.0), 0.0, 1.0);
-                            border-radius: self.height / 2;
-                            background: rgba(255, 255, 255, 0.42);
-                            animate height { duration: 120ms; easing: ease-out; }
-                        }
-                        Rectangle {
-                            x: 0;
-                            y: (parent.height - self.height) / 2;
-                            height: seek.track-h;
-                            width: parent.width * clamp(root.display-progress, 0.0, 1.0);
-                            border-radius: self.height / 2;
-                            background: #FFFFFF;
-                            // Glides between the 5 Hz position updates while
-                            // playing; instant while dragging the thumb.
-                            animate width { duration: root.dragging ? 0ms : 220ms; easing: linear; }
-                        }
-                        Rectangle {
-                            x: (parent.width - self.width) * clamp(root.display-progress, 0.0, 1.0);
-                            y: (parent.height - self.height) / 2;
-                            width: seek.thumb-w;
-                            height: seek.thumb-w;
-                            border-radius: self.width / 2;
-                            background: #FFFFFF;
-                            animate x { duration: root.dragging ? 0ms : 220ms; easing: linear; }
-                            animate width { duration: 120ms; easing: ease-out; }
-                            animate height { duration: 120ms; easing: ease-out; }
-                        }
-                        seek-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            pointer-event(ev) => {
-                                if (ev.kind == PointerEventKind.down) {
-                                    root.dragging = true;
-                                    root.drag-fraction = (seek-ta.mouse-x / seek.width).clamp(0.0, 1.0);
-                                    root.seek-preview(root.drag-fraction);
-                                }
-                                if (ev.kind == PointerEventKind.move && root.dragging) {
-                                    root.drag-fraction = (seek-ta.mouse-x / seek.width).clamp(0.0, 1.0);
-                                    root.seek-preview(root.drag-fraction);
-                                }
-                                if (ev.kind == PointerEventKind.up && root.dragging) {
-                                    root.dragging = false;
-                                    root.seek-to(root.drag-fraction);
-                                }
-                            }
-                        }
-                    }
-                    Text {
-                        text: root.dur-text;
-                        color: #D3D6DC;
-                        font-size: 12px * root.bar-k;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        min-width: 48px * root.bar-k;
-                        horizontal-alignment: right;
-                    }
-                }
-
-                // Controls row: volume on the left, transport in the center,
-                // menus on the right. Three separate cells keep the transport in
-                // true center of the bar without overlapping the side groups, and
-                // every control is centered on the same vertical line.
-                Rectangle {
-                    height: 46px * root.bar-k;
-                    property <length> center-w: 150px * root.bar-k;
-                    // Left cell: volume
-                    Rectangle {
-                        x: 0;
-                        y: 0;
-                        width: (parent.width - parent.center-w) / 2;
-                        height: parent.height;
-                        HorizontalLayout {
-                            width: parent.width;
-                            height: parent.height;
-                            spacing: 6px * root.bar-k;
-                            alignment: start;
-                            cross-axis-alignment: center;
-                            RoundButton {
-                                icon: root.volume <= 0.001 ? Ico.mute : Ico.volume;
-                                size: 38px * root.bar-k;
-                                icon-size: 19px * root.bar-k;
-                                clicked => { root.volume-changed(root.volume > 0.001 ? 0.0 : 1.0); }
-                            }
-                            VolumeBar {
-                                k: root.bar-k;
-                                width: (root.bar-compact ? 70px : 118px) * root.bar-k;
-                                value: root.volume;
-                                changed(v) => { root.volume-changed(v); }
-                            }
-                            Text {
-                                text: root.vol-text;
-                                color: #A9AEB7;
-                                font-size: 12px * root.bar-k;
-                                vertical-alignment: center;
-                                visible: !root.bar-compact;
-                                min-width: 40px * root.bar-k;
-                            }
-                        }
-                    }
-                    // Center cell: transport
-                    Rectangle {
-                        x: (parent.width - parent.center-w) / 2;
-                        y: 0;
-                        width: parent.center-w;
-                        height: parent.height;
-                        HorizontalLayout {
-                            width: parent.width;
-                            height: parent.height;
-                            alignment: center;
-                            cross-axis-alignment: center;
-                            spacing: 10px * root.bar-k;
-                            if (!root.live) : RoundButton {
-                                icon: Ico.back10;
-                                size: 40px * root.bar-k;
-                                icon-size: 26px * root.bar-k;
-                                clicked => { root.seek-back(); }
-                            }
-                            if (root.live) : RoundButton {
-                                icon: Ico.chevron-left;
-                                size: 40px * root.bar-k;
-                                icon-size: 20px * root.bar-k;
-                                clicked => { root.prev-channel(); }
-                            }
-                            RoundButton {
-                                icon: root.paused ? Ico.play : Ico.pause;
-                                primary: true;
-                                size: (root.bar-compact ? 40px : 46px) * root.bar-k;
-                                icon-size: (root.bar-compact ? 17px : 20px) * root.bar-k;
-                                clicked => { root.play-pause(); }
-                            }
-                            if (!root.live) : RoundButton {
-                                icon: Ico.forward10;
-                                size: 40px * root.bar-k;
-                                icon-size: 26px * root.bar-k;
-                                clicked => { root.seek-forward(); }
-                            }
-                            if (root.live) : RoundButton {
-                                icon: Ico.chevron-right;
-                                size: 40px * root.bar-k;
-                                icon-size: 20px * root.bar-k;
-                                clicked => { root.next-channel(); }
-                            }
-                        }
-                    }
-                    // Right cell: menu buttons
-                    Rectangle {
-                        x: (parent.width + parent.center-w) / 2;
-                        y: 0;
-                        width: (parent.width - parent.center-w) / 2;
-                        height: parent.height;
-                        HorizontalLayout {
-                            width: parent.width;
-                            height: parent.height;
-                            spacing: 5px * root.bar-k;
+                            horizontal-stretch: 0;
+                            spacing: 4px * root.bar-k;
                             alignment: end;
                             cross-axis-alignment: center;
                             if (!root.bar-compact) : PillButton {
@@ -10301,16 +10452,16 @@ export component PlayerBar inherits Window {
                                 icon: Ico.audio;
                                 k: root.bar-k;
                                 active: root.menu == 1;
-                                h: 36px * root.bar-k;
-                                fs: 12px * root.bar-k;
-                                icon-size: 15px * root.bar-k;
+                                h: 30px * root.bar-k;
+                                fs: 11px * root.bar-k;
+                                icon-size: 13px * root.bar-k;
                                 clicked => { root.toggle-menu(1); }
                             }
                             if (root.bar-compact) : RoundButton {
                                 icon: Ico.audio;
                                 active: root.menu == 1;
-                                size: 36px * root.bar-k;
-                                icon-size: 17px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-menu(1); }
                             }
                             if (!root.bar-compact) : PillButton {
@@ -10318,16 +10469,16 @@ export component PlayerBar inherits Window {
                                 icon: Ico.subtitles;
                                 k: root.bar-k;
                                 active: root.menu == 2;
-                                h: 36px * root.bar-k;
-                                fs: 12px * root.bar-k;
-                                icon-size: 15px * root.bar-k;
+                                h: 30px * root.bar-k;
+                                fs: 11px * root.bar-k;
+                                icon-size: 13px * root.bar-k;
                                 clicked => { root.toggle-menu(2); }
                             }
                             if (root.bar-compact) : RoundButton {
                                 icon: Ico.subtitles;
                                 active: root.menu == 2;
-                                size: 36px * root.bar-k;
-                                icon-size: 17px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-menu(2); }
                             }
                             if (!root.bar-compact && !root.live) : PillButton {
@@ -10335,16 +10486,16 @@ export component PlayerBar inherits Window {
                                 icon: Ico.speed;
                                 k: root.bar-k;
                                 active: root.menu == 3;
-                                h: 36px * root.bar-k;
-                                fs: 12px * root.bar-k;
-                                icon-size: 15px * root.bar-k;
+                                h: 30px * root.bar-k;
+                                fs: 11px * root.bar-k;
+                                icon-size: 13px * root.bar-k;
                                 clicked => { root.toggle-menu(3); }
                             }
                             if (root.bar-compact && !root.live) : RoundButton {
                                 icon: Ico.speed;
                                 active: root.menu == 3;
-                                size: 36px * root.bar-k;
-                                icon-size: 17px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-menu(3); }
                             }
                             if (!root.bar-compact && !root.live) : PillButton {
@@ -10352,60 +10503,154 @@ export component PlayerBar inherits Window {
                                 icon: Ico.sources;
                                 k: root.bar-k;
                                 active: root.menu == 4;
-                                h: 36px * root.bar-k;
-                                fs: 12px * root.bar-k;
-                                icon-size: 15px * root.bar-k;
+                                h: 30px * root.bar-k;
+                                fs: 11px * root.bar-k;
+                                icon-size: 13px * root.bar-k;
                                 clicked => { root.toggle-menu(4); }
                             }
                             if (root.bar-compact && !root.live) : RoundButton {
                                 icon: Ico.sources;
                                 active: root.menu == 4;
-                                size: 36px * root.bar-k;
-                                icon-size: 17px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-menu(4); }
                             }
                             // Chapters: icon-only when the full pill row would
-                            // be too wide for the right cell (under 1320 px),
+                            // be too wide (under 1320 px at the standard bar
+                            // size; bar-k scales the limit with bar_scale),
                             // and a round icon button in the compact tier.
-                            if (!root.bar-compact && root.chapters.length > 0 && root.win-w < 1320px) : RoundButton {
+                            if (!root.bar-compact && root.chapters.length > 0 && root.win-w < 1320px * root.bar-k) : RoundButton {
                                 icon: Ico.bookmark;
                                 active: root.menu == 5;
-                                size: 36px * root.bar-k;
-                                icon-size: 16px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-menu(5); }
                             }
-                            if (!root.bar-compact && root.chapters.length > 0 && root.win-w >= 1320px) : PillButton {
+                            if (!root.bar-compact && root.chapters.length > 0 && root.win-w >= 1320px * root.bar-k) : PillButton {
                                 text: root.labels.chapters;
                                 icon: Ico.bookmark;
                                 k: root.bar-k;
                                 active: root.menu == 5;
-                                h: 36px * root.bar-k;
-                                fs: 12px * root.bar-k;
-                                icon-size: 15px * root.bar-k;
+                                h: 30px * root.bar-k;
+                                fs: 11px * root.bar-k;
+                                icon-size: 13px * root.bar-k;
                                 clicked => { root.toggle-menu(5); }
                             }
                             if (root.bar-compact && root.chapters.length > 0) : RoundButton {
                                 icon: Ico.bookmark;
                                 active: root.menu == 5;
-                                size: 36px * root.bar-k;
-                                icon-size: 17px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-menu(5); }
                             }
                             if (!root.bar-compact) : PillButton {
                                 text: root.fullscreen ? root.labels.exit-fullscreen : root.labels.fullscreen;
                                 icon: root.fullscreen ? Ico.fullscreen-exit : Ico.fullscreen;
                                 k: root.bar-k;
-                                h: 36px * root.bar-k;
-                                fs: 12px * root.bar-k;
-                                icon-size: 15px * root.bar-k;
+                                h: 30px * root.bar-k;
+                                fs: 11px * root.bar-k;
+                                icon-size: 13px * root.bar-k;
                                 clicked => { root.toggle-fullscreen(); }
                             }
                             if (root.bar-compact) : RoundButton {
                                 icon: root.fullscreen ? Ico.fullscreen-exit : Ico.fullscreen;
-                                size: 36px * root.bar-k;
-                                icon-size: 16px * root.bar-k;
+                                size: 30px * root.bar-k;
+                                icon-size: 14px * root.bar-k;
                                 clicked => { root.toggle-fullscreen(); }
                             }
+                        }
+
+                        // Video fit: shows the active mode ("Tilpas",
+                        // "Fyld", ...) and opens the Aspect menu (6).
+                        PillButton {
+                            text: root.resize-text;
+                            icon: Ico.aspect;
+                            k: root.bar-k;
+                            horizontal-stretch: 0;
+                            active: root.menu == 6;
+                            h: 26px * root.bar-k;
+                            fs: 11px * root.bar-k;
+                            icon-size: 13px * root.bar-k;
+                            clicked => { root.toggle-menu(6); }
+                        }
+                        RoundButton {
+                            icon: Ico.close;
+                            size: 26px * root.bar-k;
+                            icon-size: 12px * root.bar-k;
+                            horizontal-stretch: 0;
+                            clicked => { root.close-requested(); }
+                        }
+                    }
+                }
+            }
+
+            // Seek line along the top edge of the bar (interactive;
+            // thickens on hover/drag). Live channels show the LIVE badge in
+            // the single row instead and leave the top edge clean.
+            seek := Rectangle {
+                visible: !root.live;
+                x: root.bar-pad;
+                y: 0;
+                width: root.win-w - 2 * root.bar-pad;
+                height: 14px * root.bar-k;
+                background: transparent;
+                property <length> track-h: (seek-ta.has-hover || root.dragging ? 6px : 4px) * root.bar-k;
+                property <length> thumb-w: (seek-ta.has-hover || root.dragging ? 14px : 0px) * root.bar-k;
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    height: seek.track-h;
+                    width: parent.width;
+                    border-radius: self.height / 2;
+                    background: rgba(255, 255, 255, 0.20);
+                    animate height { duration: 120ms; easing: ease-out; }
+                }
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    height: seek.track-h;
+                    width: parent.width * clamp(root.buffered / (root.duration > 0.0 ? root.duration : 1.0), 0.0, 1.0);
+                    border-radius: self.height / 2;
+                    background: rgba(255, 255, 255, 0.42);
+                    animate height { duration: 120ms; easing: ease-out; }
+                }
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    height: seek.track-h;
+                    width: parent.width * clamp(root.display-progress, 0.0, 1.0);
+                    border-radius: self.height / 2;
+                    background: #FFFFFF;
+                    // Glides between the 5 Hz position updates while
+                    // playing; instant while dragging the thumb.
+                    animate width { duration: root.dragging ? 0ms : 220ms; easing: linear; }
+                }
+                Rectangle {
+                    x: (parent.width - self.width) * clamp(root.display-progress, 0.0, 1.0);
+                    y: (parent.height - self.height) / 2;
+                    width: seek.thumb-w;
+                    height: seek.thumb-w;
+                    border-radius: self.width / 2;
+                    background: #FFFFFF;
+                    animate x { duration: root.dragging ? 0ms : 220ms; easing: linear; }
+                    animate width { duration: 120ms; easing: ease-out; }
+                    animate height { duration: 120ms; easing: ease-out; }
+                }
+                seek-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            root.dragging = true;
+                            root.drag-fraction = (seek-ta.mouse-x / seek.width).clamp(0.0, 1.0);
+                            root.seek-preview(root.drag-fraction);
+                        }
+                        if (ev.kind == PointerEventKind.move && root.dragging) {
+                            root.drag-fraction = (seek-ta.mouse-x / seek.width).clamp(0.0, 1.0);
+                            root.seek-preview(root.drag-fraction);
+                        }
+                        if (ev.kind == PointerEventKind.up && root.dragging) {
+                            root.dragging = false;
+                            root.seek-to(root.drag-fraction);
                         }
                     }
                 }

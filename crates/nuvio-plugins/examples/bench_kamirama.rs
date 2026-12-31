@@ -137,7 +137,7 @@ async fn main() {
     println!("Benchmark TV/Anime TMDB=1429 S1E1 ({} scrapers, key_present={})",
         tv_scrapers.len(), !tmdb_key.is_empty());
     let orig = run_suite(
-        "Modo Nuvio Original (sem cache TMDB compartilhado)",
+        "Original Nuvio mode (no shared TMDB cache)",
         &tv_scrapers,
         &tmdb_key,
         &tv_args,
@@ -146,7 +146,7 @@ async fn main() {
     )
     .await;
     let opt = run_suite(
-        "Modo Busca Unica Compartilhada (prefetch + single-flight)",
+        "Shared single-search mode (prefetch + single-flight)",
         &tv_scrapers,
         &tmdb_key,
         &tv_args,
@@ -155,6 +155,6 @@ async fn main() {
     )
     .await;
 
-    println!("\nRESUMO_TV|orig_ms={}|orig_tmdb_http={}|shared_ms={}|shared_tmdb_http={}|shared_hits={}",
+    println!("\nSUMMARY_TV|orig_ms={}|orig_tmdb_http={}|shared_ms={}|shared_tmdb_http={}|shared_hits={}",
         orig.0, orig.1, opt.0, opt.1, opt.2);
 }

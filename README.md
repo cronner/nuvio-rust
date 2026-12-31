@@ -74,7 +74,11 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   viser kun den relevante info: navn, kvalitet, størrelse og sprog samt korte
   tekniske mærker som "Blu-ray", "HEVC" og "Atmos", når addon'et giver dem.
   Gentagne titel-, afsnits- og filnavnlinjer og emojis i info-linjerne
-  skjules.
+  skjules. Listen sorteres med bedste kvalitet først og renses for dubletter;
+  en stream uden afspilleligt link (fx kun et torrent-hash) mærkes "Kan ikke
+  afspilles". Resultatet huskes i 10 minutter, og streams hentes i baggrunden,
+  når du åbner en detaljeside, eller når et afsnit nærmer sig slutningen, så
+  listen er klar med det samme.
 - **Afspiller**: play/pause, spring ±10 s, lydstyrke, lydspor, undertekster,
   hastighed, billedformat (Tilpas, Fyld, Zoom, Stræk),
   undertekstforsinkelse, lydforsinkelse, Auto Sync (hent
@@ -91,13 +95,23 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   afspilningspositionen. Listen huskes, når panelet åbnes igen, og ruller
   til den aktive kilde. Billedformat-knappen i kontrolbaren viser det
   aktuelle format og åbner en menu med Tilpas, Fyld, Zoom og Stræk;
-  valget huskes til næste afspilning. Klik på videoen skifter mellem play og pause. Kontrolbaren
+  valget huskes til næste afspilning. Hele kontrolbaren ligger på én linje:
+  afspil og spring, lydstyrke, titel og afsnitsinfo, tid eller LIVE-mærket,
+  menuknapper, billedformat og luk. Søgelinjen ligger som en tynd streg i
+  overkanten. Kontrolbaren kan gøres gennemsigtig
+  (0–80 %) under Indstillinger → Afspilning → Afspiller; menuer og «Ser du
+  stadig?» forbliver synlige. Du kan også vælge størrelsen på kontrolbaren
+  (Kompakt, Standard eller Stor), så hele baren skaleres. Klik på videoen skifter mellem play og pause. Kontrolbaren
   vises, når musen bevæger sig over afspilleren – også i fuldskærm og mens
   videoen er sat på pause. Den bliver stående, så længe musen er over
   kontrolbaren eller en menu er åben, og skjules straks, når musen flytter
   væk fra afspilleren, eller når et andet program bliver aktivt. Resten af
-  tiden skjules den efter 4 sekunder uden musebevægelse. Musen kan
-  også vise kontrolbaren over en inaktiv afspiller uden at aktivere den.
+  tiden skjules den efter 4 sekunder uden musebevægelse. Musen kan også vise
+  kontrolbaren over en inaktiv afspiller uden at aktivere den. Musen over
+  videoen skjules også efter et valgt antal sekunder uden bevægelse, mens
+  afspilleren er aktiv (standard 4 sekunder; vælg Fra, 1, 2, 3, 4, 5 eller
+  10 sekunder under Indstillinger → Afspilning → Afspiller), og vises igen,
+  når du flytter musen.
   Knapperne på kontrolbaren følger med, mens man trækker i vinduets kanter.
 - **Undertekster og OpenSubtitles**: undertekster fra installerede
   undertekst-addons og automatisk OpenSubtitles v3, når ingen addon giver
@@ -126,37 +140,47 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Buffer**: vælg bufferstørrelse (36–768 MB) og forudlæsning (10–60 s) i
   Indstillinger → Afspilning. Standard er 192 MB og 30 s; 384/768 MB dækker 4K
   med høj datatakt (remux). Større buffer giver mere ro på ustabile netværk.
-- **Udseende**: vælg temaet Gold, Jade eller ArcticBlue og slå AMOLED-sort til
-  under Indstillinger → Udseende. Farverne skifter straks i hovedvinduet.
+  **Live TV-buffer**: vælg Fra, 5, 10, 15 eller 30 sekunder bagud (standard
+  10 s), så live-afspilning starter med en fyldt buffer og undgår hak.
+  Værdien er samtidig forudlæsning for live-kanalen.
+- **Udseende og sprog**: vælg temaet Gold, Jade eller ArcticBlue og slå
+  AMOLED-sort til under Indstillinger → Udseende og sprog. Farverne skifter
+  straks i hovedvinduet. Her vælger du også sprog (dansk/engelsk) og
+  beskrivelser (dansk/engelsk).
 - **Video**: under Indstillinger → Afspilning vælger du hardwaredekoding
-  (automatisk, sikker, fra) og videoudgang (automatisk, gpu-next, gpu), og du
-  kan slå nedmix til stereo og "HDR til skærmen" til eller fra.
+  (automatisk, sikker, fra), videoudgang (automatisk, gpu-next, gpu) og "HDR
+  til skærmen". Video, GPU til video, nattilstand, nedmix og undertekstvalg
+  gælder næste afspilning.
 - **Indstillinger**: indstillingerne er delt op i syv undermenuer i en liste
-  til venstre: Udseende, Afspilning, Undertekster, Afsnit og spring, Hjem og
-  kalender, Tjenester og System. Kun den valgte undermenus kort vises, og
-  valget huskes, til appen lukkes.
+  til venstre: Udseende og sprog, Afspilning, Undertekster, Afsnit og spring,
+  Hjem og kalender, Tjenester og System. Kun den valgte undermenus kort vises,
+  og valget huskes, til appen lukkes.
 - **Afspilning**: under Indstillinger → Afspilning vælger du i "Sprog og
   spor" lydsprog og undertekstsprog (første og andet valg) i en vælger med
-  sprognavne, så du ikke skal skrive mpv-koder. Vælgeren har alle 79 sprog:
+  sprognavne, så du ikke skal skrive mpv-koder. Vælgeren har alle 77 sprog:
   først vises de mest brugte sprog plus det valgte, "Vis alle sprog" viser
   hele listen, og et søgefelt filtrerer straks efter både det danske og
   engelske navn samt koder (fx "tysk", "german" eller "hr"). Valget gemmes
   straks og gælder næste afspilning. Under "Afspiller" ligger
   hold-for-hastighed (2x, mens du holder venstre museknap nede på billedet),
-  husk lydforsinkelse, nattilstand (fra, lav, mellem, høj) og ekstern mpv med
-  valgfri sti (feltet vises, når ekstern mpv er slået til, og gemmes med
-  Gem). Video, GPU til video og Buffer har hver deres kort samme sted.
+  skjul musen over video (fra, 1, 2, 3, 4, 5 eller 10 sekunder; standard 4),
+  nedmix til stereo, husk lydforsinkelse, nattilstand (fra, lav, mellem, høj)
+  og ekstern mpv med valgfri sti (feltet vises, når ekstern mpv er slået til,
+  og gemmes med Gem). Video, GPU til video og Buffer har hver deres kort samme
+  sted.
 - **Undertekster**: under Indstillinger → Undertekster vælger du automatisk
-  undertekstvalg og fjern SDH-markeringer, og under Undertekststil vælger du
+  undertekstvalg og fjern SDH-markeringer (gælder næste afspilning), og under
+  Undertekststil vælger du
   tekststørrelse (16/20/24/28), fed tekst, kant, skygge, baggrundsboks,
   tekstfarve, kantfarve, lodret placering og skrifttype; det gemmes straks og
   slår igennem med det samme.
 - **Afsnit og spring**: under Indstillinger → Afsnit og spring slår du
-  næste afsnit-kort og -knap til, auto-afspilning af næste afsnit med
-  tærskel, "Ser du stadig?" med antal afsnit samt auto-skip af
-  intro, recap og outro til. Her kan du også slå "Vis Ekstra-sæson" til,
-  så specials vises som sæsonen "Ekstra" på detaljesiden (fra som
-  standard).
+  næste afsnit-kort og -knap til, og når den er slået til, auto-afspilning af
+  næste afsnit med tærskel og "Ser du stadig?" med antal afsnit. Auto-skip af
+  intro, recap og outro vises, når "Spring intro og outro over" er slået til;
+  den slår også "Spring over"-knappen i afspilleren til. Her kan du også slå
+  "Vis Ekstra-sæson" til, så specials vises som sæsonen "Ekstra" på
+  detaljesiden (fra som standard).
 - **Mediekontroller**: Windows SMTC og medietaster på tastaturet.
 - **Addons**: tilføj, fjern, slå til/fra, skift rækkefølge og opdater via
   manifest-URL.
@@ -175,7 +199,7 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Floppy**: forbind til en selvhostet Floppy-server med server-URL og app-token under Indstillinger → Tjenester. Når du er forbundet, viser kortet et grønt "Forbundet"-mærke, serveren og en grøn synkroniseringsstatus; Forbind-formularen skjules. Afspilning og manuelle set-markeringer sendes til Floppy, og Floppy-set-status og fremskridt vises i Fortsæt og på plakater. Synkroniserer automatisk hvert minut; "Synkroniser nu" henter straks.
 - **Trakt**: forbind din egen Trakt API-app (Client ID, Client Secret og valgfri Redirect URI) under Indstillinger → Tjenester. Appen viser en kode og åbner trakt.tv/activate i browseren; godkender du koden, forbindes kontoen. Mens du er forbundet, kan du slå til og fra: "Scrobble under afspilning" (start, pause og stop sendes til Trakt), "Synkroniser set-historik" (set-status hentes fra Trakt, og dine markeringer og automatiske markeringer sendes tilbage) og "Synkroniser positioner i Fortsæt" (Trakt-afspilningspositioner vises i Fortsæt). "Synkroniser nu" henter straks, og appen synkroniserer automatisk hvert minut. Konto, token og synk-tilstand gemmes pr. profil; "Afbryd" logger ud og tilbagekalder tokenet.
 - **Simkl**: forbind med din egen Simkl Client ID under Indstillinger → Tjenester. Appen viser en PIN-kode og åbner simkl.com/pin; godkender du koden, forbindes kontoen. Samme tre kontakter som Trakt: scrobble under afspilning, set-historik og positioner i Fortsæt. Synkroniserer automatisk hvert minut, og "Synkroniser nu" henter straks.
-- **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → System for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut".
+- **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → System for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut". Starter du appen igen fra proceslinje-linket eller skrivebordsgenvejen, mens den ligger i systembakken, kommer det kørende vindue frem i forgrunden.
 - **Sprog**: dansk og engelsk. Dansk er standard. I dansk UI har Cinemeta-katalogerne danske navne (fx "Populært · Film"), og film- og seriebeskrivelser er danske: først fra dansk Wikipedia, ellers automatisk oversat fra engelsk. Afsnitsbeskrivelser bliver også oversat til dansk, når en sæson vises.
 - **Crash-log**: panics og hændelser skrives til `crash.log`.
 
@@ -268,7 +292,7 @@ videoen:
 | Dobbeltklik | Fuldskærm |
 | Musehjul | Lydstyrke |
 
-Kontrolbaren vises, når musen bevæger sig over afspilleren – både i et almindeligt vindue og i fuldskærm, og også mens videoen er sat på pause eller over en inaktiv afspiller. Den bliver stående, så længe musen er over kontrolbaren eller en menu er åben, og skjules straks, når musen flytter væk fra afspilleren, eller når et andet program bliver aktivt. Mens musen er over videoen, skjules den efter 4 sekunder uden musebevægelse.
+Kontrolbaren vises, når musen bevæger sig over afspilleren – både i et almindeligt vindue og i fuldskærm, og også mens videoen er sat på pause eller over en inaktiv afspiller. Den bliver stående, så længe musen er over kontrolbaren eller en menu er åben, og skjules straks, når musen flytter væk fra afspilleren, eller når et andet program bliver aktivt. Resten af tiden skjules den efter 4 sekunder uden musebevægelse. Musen over videoen skjules også efter et valgt antal sekunder uden bevægelse, mens afspilleren er aktiv (standard 4 sekunder), og vises igen, når du flytter musen. Vælg Fra, 1, 2, 3, 4, 5 eller 10 sekunder under Indstillinger → Afspilning → Afspiller.
 
 Hovedvinduet:
 

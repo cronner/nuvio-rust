@@ -3,6 +3,9 @@ use nuvio_core::plugins::resolve_imdb_to_tmdb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// TMDB metadata text is always requested in English.
+const TMDB_LANGUAGE: &str = "en-US";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Services {
@@ -13,7 +16,6 @@ pub struct Services {
     pub episode_image: bool,
     pub episode_name: bool,
     pub tmdb_enabled: bool,
-    pub tmdb_language: String,
     pub tmdb_text: bool,
     pub tmdb_images: bool,
     pub tmdb_details: bool,
@@ -41,7 +43,6 @@ impl Default for Services {
             episode_image: true,
             episode_name: true,
             tmdb_enabled: false,
-            tmdb_language: "pt-BR".into(),
             tmdb_text: true,
             tmdb_images: true,
             tmdb_details: true,
@@ -94,7 +95,7 @@ impl Services {
             .map(String::from);
         if !key.is_empty()
             && (self.tmdb_enabled || (self.tmdb_collections && kind == "movie"))
-            && let Ok(client) = TmdbClient::new(key, &self.tmdb_language)
+            && let Ok(client) = TmdbClient::new(key, TMDB_LANGUAGE)
         {
             if tid.is_none()
                 && let Some(imdb) = &imdb
@@ -217,7 +218,7 @@ impl Services {
                     meta[dst] = json!(url);
                 }
             }
-            if let Some(logo) = select_best_tmdb_logo(&data["images"]["logos"], &self.tmdb_language) {
+            if let Some(logo) = select_best_tmdb_logo(&data["images"]["logos"], TMDB_LANGUAGE) {
                 meta["logo"] = json!(logo);
             }
         }
@@ -231,7 +232,7 @@ impl Services {
             if !countries.is_empty() {
                 meta["country"] = json!(countries.join(", "));
             }
-            if let Some(cert) = select_age_rating(data, kind, &self.tmdb_language) {
+            if let Some(cert) = select_age_rating(data, kind, TMDB_LANGUAGE) {
                 meta["ageRating"] = json!(cert);
             }
             let genres = names(&data["genres"]);
@@ -384,7 +385,6 @@ fn preferred_age_regions(language: &str) -> Vec<String> {
         }
     } else if !lang.is_empty() {
         let mapped = match lang.as_str() {
-            "pt" => Some("BR"),
             "es" => Some("ES"),
             "fr" => Some("FR"),
             "de" => Some("DE"),
@@ -590,7 +590,7 @@ fn build_people(data: &Value, kind: &str) -> Vec<Value> {
                 &mut seen,
                 &c["id"],
                 c["name"].as_str(),
-                "Criador",
+                "Creator",
                 &c["profile_path"],
             );
         }
@@ -606,7 +606,7 @@ fn build_people(data: &Value, kind: &str) -> Vec<Value> {
                     &mut seen,
                     &c["id"],
                     c["name"].as_str(),
-                    "Diretor",
+                    "Director",
                     &c["profile_path"],
                 );
             }
@@ -621,7 +621,7 @@ fn build_people(data: &Value, kind: &str) -> Vec<Value> {
                     &mut seen,
                     &c["id"],
                     c["name"].as_str(),
-                    "Roteirista",
+                    "Writer",
                     &c["profile_path"],
                 );
             }
@@ -805,13 +805,14 @@ mod tests {
         }
     }
 
+    /// Canonical English crew role; the UI translates it for display.
     fn localize_crew_job(job: &str) -> String {
         match job.trim().to_ascii_lowercase().as_str() {
-            "director" => "Diretor".into(),
-            "writer" | "screenplay" => "Roteirista".into(),
-            "producer" => "Produtor".into(),
-            "executive producer" => "Produtor Executivo".into(),
-            "creator" => "Criador".into(),
+            "director" => "Director".into(),
+            "writer" | "screenplay" => "Writer".into(),
+            "producer" => "Producer".into(),
+            "executive producer" => "Executive Producer".into(),
+            "creator" => "Creator".into(),
             _ => job.trim().to_string(),
         }
     }
@@ -923,11 +924,11 @@ mod tests {
     #[test]
     fn enrichment_includes_director_first_productions_trailers_cert_and_crew() {
         let prefs = Services::default();
-        let mut meta = json!({"name": "Jogos Vorazes"});
+        let mut meta = json!({"name": "The Hunger Games"});
         prefs.merge_tmdb(
             &mut meta,
             &json!({
-                "title": "Jogos Vorazes",
+                "title": "The Hunger Games",
                 "status": "Released",
                 "vote_average": 7.5,
                 "original_language": "en",
@@ -948,8 +949,8 @@ mod tests {
                 },
                 "videos": {
                     "results": [
-                        {"site": "YouTube", "type": "Teaser", "key": "abc", "name": "Teaser Oficial", "published_at": "2011-08-01T00:00:00Z"},
-                        {"site": "YouTube", "type": "Trailer", "key": "xyz", "name": "Trailer - Jogos Vorazes", "published_at": "2011-11-14T00:00:00Z"}
+                        {"site": "YouTube", "type": "Teaser", "key": "abc", "name": "Official Teaser", "published_at": "2011-08-01T00:00:00Z"},
+                        {"site": "YouTube", "type": "Trailer", "key": "xyz", "name": "Trailer - The Hunger Games", "published_at": "2011-11-14T00:00:00Z"}
                     ]
                 }
             }),
@@ -958,20 +959,20 @@ mod tests {
 
         assert_eq!(meta["country"], "US");
         assert_eq!(meta["tmdbRating"], 7.5);
-        assert_eq!(meta["ageRating"], "14");
+        assert_eq!(meta["ageRating"], "PG-13");
         assert_eq!(meta["castMembers"][0]["name"], "Gary Ross");
-        assert_eq!(meta["castMembers"][0]["character"], "Diretor");
+        assert_eq!(meta["castMembers"][0]["character"], "Director");
         assert_eq!(meta["castMembers"][1]["name"], "Jennifer Lawrence");
         assert_eq!(meta["productionCompanies"][0]["name"], "Lionsgate");
         assert!(meta["productionCompanies"][0]["logo"].as_str().unwrap().contains("w300"));
         assert_eq!(meta["trailers"][0]["key"], "xyz");
-        assert_eq!(meta["trailers"][0]["name"], "Trailer - Jogos Vorazes");
+        assert_eq!(meta["trailers"][0]["name"], "Trailer - The Hunger Games");
 
         let crew = map_person_credits(
             Some(&vec![json!({
                 "id": 70160,
                 "media_type": "movie",
-                "title": "Jogos Vorazes",
+                "title": "The Hunger Games",
                 "job": "Director",
                 "poster_path": "/poster.jpg",
                 "vote_average": 7.2,
@@ -980,20 +981,20 @@ mod tests {
             true,
         );
         assert_eq!(crew.len(), 1);
-        assert_eq!(crew[0]["character"], "Diretor");
+        assert_eq!(crew[0]["character"], "Director");
 
         // Collections stay chronologically ordered and keep the active movie in the franchise rail.
         let ordered = collection_cards(&json!([
-            {"id": 102, "title": "A Esperança - Parte 1", "release_date": "2014-11-20", "poster_path": "/p3.jpg"},
-            {"id": 100, "title": "Jogos Vorazes", "release_date": "2012-03-12", "poster_path": "/p1.jpg", "backdrop_path": "/b1.jpg", "vote_average": 7.21},
-            {"id": 101, "title": "Em Chamas", "release_date": "2013-11-15", "poster_path": "/p2.jpg"}
+            {"id": 102, "title": "Mockingjay - Part 1", "release_date": "2014-11-20", "poster_path": "/p3.jpg"},
+            {"id": 100, "title": "The Hunger Games", "release_date": "2012-03-12", "poster_path": "/p1.jpg", "backdrop_path": "/b1.jpg", "vote_average": 7.21},
+            {"id": 101, "title": "Catching Fire", "release_date": "2013-11-15", "poster_path": "/p2.jpg"}
         ]));
         let arr = ordered.as_array().unwrap();
         assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0]["name"], "Jogos Vorazes");
+        assert_eq!(arr[0]["name"], "The Hunger Games");
         assert_eq!(arr[0]["release_info"], "2012");
-        assert_eq!(arr[1]["name"], "Em Chamas");
-        assert_eq!(arr[2]["name"], "A Esperança - Parte 1");
+        assert_eq!(arr[1]["name"], "Catching Fire");
+        assert_eq!(arr[2]["name"], "Mockingjay - Part 1");
     }
 
     #[test]

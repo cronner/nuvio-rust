@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.6; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.7; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -61,7 +61,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 256 unit tests
+cargo test --release --workspace --lib     # 284 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -127,7 +127,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2026.12.6; `docs/site.js` replaces them
+links, sizes, version and date for 2026.12.7; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -338,7 +338,7 @@ in step with user-facing changes.
   the icon and calls `request_exit(0)`. The icon re-registers on
   `TaskbarCreated` after an Explorer restart, `WM_QUERYENDSESSION` bypasses
   close-to-tray, and `run()` calls `win::tray_remove` after the event loop.
-  Tray menu labels follow the UI language (`win::set_tray_lang`).
+  Tray menu labels follow the UI language (`win::set_tray_lang`). Single instance (Windows): `run()` first calls `win::claim_single_instance()`, which claims the session mutex `Local\NuvioRustSingleInstance` and registers the message `NuvioRustRestoreWindow`. When another copy holds the mutex, the new process calls `win::signal_running_instance()` (`AllowSetForegroundWindow(ASFW_ANY)` + `PostMessageW(HWND_BROADCAST, ...)`) and returns before it opens SQLite/redb, so it never panics on the locked cache. The running main window handles the message in its wndproc and sends `TrayAction::Show`, which brings back a window hidden in the tray or behind other windows.
 
 ### Playback pipeline
 
@@ -373,6 +373,8 @@ in step with user-facing changes.
    `hwdec=auto-copy`. The embedded player adds
    `network-timeout=20` and
    `stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5`.
+  Live TV with a live buffer also sets `pause=yes` before the file loads
+  (see Buffer presets).
    An option the libmpv build rejects is logged to `crash.log`
    (`player: option key=value afvist: …`). On success the log has
    `player: mpv klar (vo=…, hwdec=…): buffer {n}MiB frem/{m}MiB tilbage,
@@ -484,8 +486,34 @@ in step with user-facing changes.
    dragged. A bar shown while the pointer is already away (keyboard
    shortcuts, right-click ShowBar, title-bar move) and a pointer resting
    over the video hide it after 4 s without mouse movement
-   (`player_bar_should_hide`), even when the video is paused. The bar is
-   hidden when `main_visible` is false. `tick_player` also follows the real
+   (`player_bar_should_hide`), even when the video is paused. Independent of
+   the bar, the mouse pointer over the video hides after `hide_mouse_secs`
+   (Settings → Playback, default 4 s, 0 = off, snapped to the chips with
+   `hide_mouse_secs_value`) without activity: the rule is
+   `mouse_should_hide`, and `win::cursor_on_video` requires the topmost
+   window under the pointer to be the main window (not the bar or the
+   next-episode card), so the pointer stays visible over controls, menus
+   (`player_menu` / "Still watching?"), loading, drags, an inactive app and
+   hidden windows. `tick_player` calls `win::set_cursor_hidden`, which sets
+   `CURSOR_HIDDEN` and refreshes the window under the pointer; the wndproc
+   answers `WM_SETCURSOR` on the video host, mpv's drawing child and the
+   shell client with `SetCursor(0)` while hidden, so the picture keeps no
+   pointer until movement or leaving the video shows it again.
+   `release_subclass`, `install_subclass` and `close_player` reset it. The
+   control bar window is layered (`WS_EX_LAYERED` + `LWA_ALPHA`): `layout_bar`
+   calls `win::set_bar_transparency` with `pref_controls_transparency`
+   (Settings → Playback → Player chips 0–80 %, stored as
+   `controls_transparency`, default 0 = solid, snapped to the chips with
+   `controls_transparency_value`), and passes 0 % while a menu or
+   the "Still watching?" prompt is open so they stay opaque. The bar is
+   hidden when `main_visible` is false. The bar height, row, buttons,
+   padding, breakpoints, banner and subtitle panel all come from
+   `bar_tier_for(log_cw, pref_bar_scale)` (Settings → Playback → Player
+   chips Kompakt / Standard / Stor, stored as `bar_scale`, default 100,
+   snapped to `BAR_SCALE_PRESETS` with `bar_scale_value`): it divides the
+   width by the chosen scale before `bar_tier`, so the whole bar scales
+   evenly and a large bar turns compact (icon-only menu buttons) at the
+   same point where a standard bar would on a narrower window. `tick_player` also follows the real
    client size (`win::client_geometry`, physical pixels), so the video
    surface keeps filling the window during a resize (or the area returned by
    `video_rect` while the subtitle menu is open).
@@ -517,7 +545,9 @@ in step with user-facing changes.
    `playNextEpisode`) keeps the video playing, shows "Finding source…" and
    runs `start_stream_search` with its own generation
    (`NEXT_SEARCH_GEN_BASE`; `streams:addon` events land in
-   `next_candidates` via `stream_choices`). `decide_next_episode` (on
+   `next_candidates` via `stream_choices`). It registers the generation with
+   `begin_stream_search_keeping(..., &[sources_gen])` so an in-flight Sources
+   search keeps running instead of being cancelled. `decide_next_episode` (on
    `streams:done`, search timeout or `Msg::NextStreamAck` error) picks a
    playable non-magnet stream with the same `behaviorHints.bingeGroup` as
    the stream now playing (`current_binge_group`, set in `start_play`;
@@ -588,10 +618,31 @@ in step with user-facing changes.
 ### Buffer presets
 
 - Defined once in `video_options.rs`: `CACHE_MB_PRESETS = [36, 96, 192, 384, 768]`,
-  `READAHEAD_SECS_PRESETS = [10, 20, 30, 60]`, `DEFAULT_CACHE_MB = 192`,
-  `DEFAULT_READAHEAD_SECS = 30`.
+  `READAHEAD_SECS_PRESETS = [10, 20, 30, 60]`, `LIVE_BUFFER_SECS_PRESETS =
+  [0, 5, 10, 15, 30]`, `DEFAULT_CACHE_MB = 192`, `DEFAULT_READAHEAD_SECS =
+  30`, `DEFAULT_LIVE_BUFFER_SECS = 10`.
 - Values saved by older builds are snapped to the nearest preset with
-  `snap_cache_mb` / `snap_readahead_secs`; the UI highlights the snapped value.
+  `snap_cache_mb` / `snap_readahead_secs` / `snap_live_buffer_secs`; the UI
+  highlights the snapped value.
+- Live TV-buffer (seconds behind live, 0 = Off/Fra): live playback passes
+  `live=true` to `player_play_native`, which applies
+  `VideoOptions::live_buffer_secs` (the snapped live buffer; it is not
+  clamped to the read-ahead setting because live has its own). The embedded
+  player sets `pause=yes` at mpv init and, for live playback with a buffer,
+  builds the options with `VideoOptions::live_buffer_options()`, which passes
+  `cache-secs` and `demuxer-readahead-secs` = the live buffer instead of the
+  read-ahead setting, so the cache fills to that many seconds and no further
+  (otherwise playback would start further behind than chosen). It watches
+  `demuxer-cache-time` in the player event thread; when the cache reaches the
+  target, the thread clears `pause` so playback starts that many seconds
+  behind live. If the cache stops growing for 3 s or the wait exceeds
+  target + 8 s, playback starts anyway with the cache it has. If mpv rejects
+  the `pause` call, the thread retries on the next tick. Both outcomes are
+  logged to `crash.log`. While the buffer fills, the payload reports
+  `loading` (not paused). The state rules live in `LivePrefill` (`player.rs`,
+  tested in `live_prefill_tests`); the event thread only acts on the
+  `LivePrefillAction` its `tick` returns. VOD passes 0 and the external mpv path does not
+  apply the live buffer.
 - Back buffer size is `(cache_mb / 4).clamp(12, 128)` MiB. The largest preset
   therefore uses 768 MiB forward + 128 MiB back.
 - `demuxer-readahead-secs` only covers local files; for network streams mpv
@@ -692,9 +743,11 @@ in step with user-facing changes.
   or `transform-scale` with `animate ... { duration: 120–260ms; easing: ease-out; }`.
   Avoid animating layout widths/heights of text; Slint's layout pass keeps
   fixed geometry stable.
-- Player bar geometry: `PlayerBar` is 148 px tall at `bar-k` 1.0 (144 px of
-  rows + padding is tight; the extra 4 px absorbs JetBrains Sans line height),
-  600 px when a menu is open (660 px for the Sources menu), and as tall as
+- Player bar geometry: `PlayerBar` is 60 px tall at `bar-k` 1.0 (14 px top
+  band holding the 14 px seek hit line + 40 px single controls row + 6 px
+  bottom padding; Live TV centers the 40 px row with 10 px top/bottom padding
+  and has no seek line; `PLAYER_BAR_H` in `ui_native.rs` matches `bar-h` in
+  `app.slint`), 600 px when a menu is open (660 px for the Sources menu), and as tall as
   the client area when the subtitle menu (`menu == 2`) is open, so the
   subtitle box reaches the top edge like the official Nuvio subtitle modal
   (the height is `ch` in `layout_bar` while the menu is open). The Subtitle
@@ -703,7 +756,7 @@ in step with user-facing changes.
   `menu-panel-w` (`subtitle_panel_w(log_cw, k)` = `min(640 * k, 52 % of
   the window width)` logical px, set in `layout_bar`). `win::set_bar_shape`
   (`ui_native_win.rs`, called on every `layout_bar` call) sticks the shape
-  (window size, `panel_px`, 148 px * k * scale bottom strip) into atomics
+  (window size, `panel_px`, 60 px * k * scale bottom strip) into atomics
   and cuts the video area right of the panel and above the strip out of
   the full-size bar window region with `CombineRgn` `RGN_DIFF`, so the
   Slint window keeps full-width bottom controls; identical shapes are
@@ -728,14 +781,31 @@ in step with user-facing changes.
   sits on its bottom edge. While the user drags or resizes the window,
   `sync_player` in `ui_native_win.rs` keeps it glued there with the client
   width and the `BAR_H` height from `layout_bar` clamped to `ch.max(80)`
-  (same rules as `layout_bar`). The controls row is split into three fixed
-  cells: left `(width - center-w) / 2`, center `center-w`, right the rest.
-  The transport layout sits in the center cell, so it is in true center of
-  the bar without overlapping the volume or menu groups. Inner horizontal
-  layouts need `cross-axis-alignment: center;` (`alignment` only controls the
-  main axis), or fixed-height buttons sit at the top of the row. In compact
-  mode (`bar-compact`, below 900 logical px) the menus switch to round
-  icon-only buttons and the volume percent label is hidden. `layout_bar`
+  (same rules as `layout_bar`). Everything sits on one row: transport
+  (±10 s / play / +10 s, or channel up/down on Live TV), volume (mute, slider,
+  percent), the title group (LIVE badge, title and meta on one line; the
+  nested `HorizontalLayout` has `horizontal-stretch: 1` so it takes the free
+  space between the fixed groups and `alignment: start` so the items keep
+  their preferred sizes on the left and the rest of the cell stays empty;
+  both texts elide), time, status, skip and next-episode pills, the menu
+  pills, the aspect pill and close. Stretch rule: Slint box layouts sum the
+  stretch of their children and a non-pinned cell can end up with a non-zero
+  stretch, so every fixed cell in the row (transport, volume, time, status,
+  skip, next, menu buttons, aspect, close) sets `horizontal-stretch: 0`
+  explicitly; only the title group keeps `horizontal-stretch: 1`. Without
+  the pins a fixed group takes part of the free space and pushes the title
+  group right. Inside the title group the title Text has
+  `horizontal-stretch: 1` only to set the shrink order: the title elides
+  before the meta, while `alignment: start` keeps both at their preferred
+  size when there is room. Double-click on the free row area (`row-ta`, the
+  whole 40 px row behind the controls) toggles maximize/restore. Inner
+  horizontal layouts need `cross-axis-alignment:
+  center;` (`alignment` only controls the main axis), or fixed-height buttons
+  sit at the top of the row. Bar tiers (`bar_tier`): ≥ 1440 px `k` 1.12,
+  pad 28, full pills; ≥ 1160 px `k` 1.0, pad 24, full pills; ≥ 900 px `k`
+  0.92, pad 20, compact; else `k` 0.86, pad 14, compact. In compact mode
+  (`bar-compact`) the menus switch to round icon-only buttons, the volume
+  slider narrows to 56 px and the volume percent label is hidden. `layout_bar`
   mirrors `app.window().is_fullscreen()` into the bar's `fullscreen`
   property: in fullscreen the button shows `labels.exit-fullscreen` and
   `Ico.fullscreen-exit` (`icons/fullscreen-exit.svg`). Dragging the seek bar
@@ -761,13 +831,12 @@ in step with user-facing changes.
   its `k` property, which every bar/menu pill sets to `root.bar-k`.
   `PlayerStatePayload` arrives typed via `UiEvent::PlayerState`, and
   `apply_player_state` maps `MediaTrack` to the UI's `TrackDto`.
-- Picture fit in the player (official `PlayerResizeMode`): the title row has
-  an Aspect pill (`PillButton`, icon `ui-native/icons/aspect.svg` =
+- Picture fit in the player (official `PlayerResizeMode`): the control row
+  has an Aspect pill (`PillButton`, icon `ui-native/icons/aspect.svg` =
   `Ico.aspect`, label = the current mode in `resize-text`) that opens menu 6
-  (`PlayerLabels.aspect-title`, "Billedformat"/"Aspect"). The right menu
-  group has no room for a sixth pill (the five pills nearly fill the right
-  cell at the 960 px minimum width), so this button sits in the title row,
-  where the title text elides instead. `resize-options` is a `TrackItem`
+  (`PlayerLabels.aspect-title`, "Billedformat"/"Aspect"). It sits at the
+  right end of the row, after the menu buttons and before the close button;
+  the title text elides instead. `resize-options` is a `TrackItem`
   list built by `build_resize_model` (Fit/"Tilpas", Fill/"Fyld", Zoom,
   Stretch/"Stræk" - the official's four resize modes), kept in step by
   `resize_mode_label` and `RESIZE_MODES` (one label table, mode ids),
@@ -797,8 +866,9 @@ in step with user-facing changes.
   the `sources` model (new `SourceItem` struct) plus `source-filters`
   (`StreamCat`, shown only with more than one addon). `Genindlæs`
   (`BarAct::SourcesReload`) always clears and refetches. `StreamGroupDto.order`
-  is copied to `StreamChoice.addon_order`; incoming rows are sorted by it so
-  rows and filter chips keep the installed addon order. `rebuild_sources_model`
+  is copied to `StreamChoice.addon_order`; incoming rows are merged with
+  `extend_stream_choices`, which drops duplicate hashes/links and sorts by
+  quality bucket, score and addon order. `rebuild_sources_model`
   marks the current source via `current_source_index` (exact URL, else one
   unique addon+provider+name+detail match) and shows the "Spiller"/"Playing"
   chip; `SourceRow` reuses `active_source` matching on reload. Row text is
@@ -874,7 +944,7 @@ in step with user-facing changes.
   language name in lowercase, so `dan`/`da`/`dansk`/`da-DK` share `danish`;
   `__unknown__` for empty/`und`). `subtitle_language_label` strips region
   subtags (`en-US`, `es-MX`, `es-419`) except the region-specific labels
-  (`pt-br`, `es-la`, `zh-cn`/`zh-tw`/`zh-hk`) and resolves full English or
+  (`es-la`, `zh-cn`/`zh-tw`/`zh-hk`) and resolves full English or
   Danish language names (`Spanish`, `Spansk`) through `PLAYBACK_LANGUAGES`. `subtitle_group_rank` orders the rows:
   Danish, English, the rest alphabetically by shown label, unknown last.
   `subtitle-langs` (`SubtitleLangItem { key, label, count, selected }`) is
@@ -1095,7 +1165,7 @@ in step with user-facing changes.
   watched history with `watched`/`times_json`) also produce Next Up cards
   (`kind = "next"`, max 15) and recently finished cards (`kind = "done"`,
   90 days, max 12). Home shows the first `HOME_CONTINUE_LIMIT = 9` cards via
-  `home-continue-cards`; the Continue page shows all cards. Settings → Home
+  `home-continue-cards`; the Continue page shows all cards. Settings → Home & calendar
   (`L.settings-home`) lists `HomeLayoutItem` rows: the pseudo-key `continue`
   (Fortsæt) plus one row per enabled non-search catalog (key
   `addon_id:type:catalog_id`, `home_catalog_registry` in `lib.rs`; the subtitle
@@ -1196,7 +1266,7 @@ in step with user-facing changes.
   English).
   Live playback (`begin_live_play`, `play_live_channel`, `zap_live_channel`):
   channels start in the embedded player through `player_play_native(url,
-  headers, None, ...)`; `Ctl::live_play: Option<LivePlayInfo>` marks live mode
+  headers, None, ..., live=true, ...)`; `Ctl::live_play: Option<LivePlayInfo>` marks live mode
   while `Ctl::play` stays `None`. Stalker channels fetch a fresh link first
   (`live_play_link` -> `stalker_create_link`, renewed token saved). Starting a
   movie or series clears `live_play` (`start_play_at`); switching live
@@ -1323,9 +1393,9 @@ in step with user-facing changes.
   list keeps its scroll position).
   Settings → Tjenester (TMDB/MDBList API keys) saves
   through `save_services`, enables `services.tmdb_enabled` /
-  `services.mdblist_enabled` when a key is entered, normalizes the inherited
-  `pt-BR` TMDB language to `en-US`, and reloads an open detail page. Tests
-  for the pure helpers live in `detail_extras_tests`.
+  `services.mdblist_enabled` when a key is entered, requests TMDB metadata in
+  English (`en-US`), and reloads an open detail page. Tests for the pure
+  helpers live in `detail_extras_tests`.
 - Settings → Afspilning writes the existing playback preference fields in
   `DesktopSettings` through `save_playback_pref_edit` (the older
   `save_playback_edit` only edits the `playback` block):
@@ -1350,7 +1420,7 @@ in step with user-facing changes.
   sprog"/"Show all languages" chip (`all = true`) lists all of them via
   `playback_lang_options`. Each search word must match the code, the English
   name, the Danish name (`lang_search_fold` spells out æ/ø/å) or an alias
-  via `playback_lang_selected`, so "tysk", "german", "hr" and "pob" all
+  via `playback_lang_selected`, so "tysk", "german", "hr" and "iw" all
   work. `LangPicker` keeps its own `query` text and a `show-all` flag, and
   calls `query-changed(query, selected, all)` on open and on edits ->
   `SettingsView.lang-search` -> `AppWindow.settings-pref-search` ->
@@ -1362,7 +1432,7 @@ in step with user-facing changes.
   options, and opening it requests the list), and picking the UI language
   closes any open picker (`open-pref = ""`) so the next open refills it in
   the new language. `playback_lang_selected` maps stored values and
-  older aliases (`pob`, `en`, `pt`, `hr`, `pt-pt`, `zh-hant`, ...) to the
+  older aliases (`en`, `hr`, `zh-hant`, ...) to the
   picker code through `subtitle_language_label`, and marks the active chip.
   Picking a chip calls `pick_pref_lang` through `settings-pref-picked(kind,
   code)` (kind `audio`, `sub`, `audio2` or `sub2`) and saves at once; an empty
@@ -1376,12 +1446,13 @@ in step with user-facing changes.
   16/20/24/28 via `pick_subtitle_size`/`normalize_subtitle_size`, `bold`,
   `outline_enabled`, `shadow_enabled`); those handlers also push the style to
   the running player with `state.player.apply_subtitle_style`. Save feedback
-  and errors (also for the mpv path, theme and subtitle style) are shown in
-  `settings-playback-status`, which sits next to the "Indstillinger" heading.
+  and errors from every settings card are shown in `settings-status`
+  (`SettingsView.status-text`), which sits next to the "Indstillinger" heading
+  on every sub-page.
 - Settings sub-pages (`SettingsView` in `app.slint`): the page is split into
   seven sub-pages picked from a 190 px rail on the left (`SettingsNavRow`,
   40 px rows; the active one is filled with `Theme.accent` with dark bold
-  text, hover uses `Theme.surface-alt`): Udseende (theme, UI language,
+  text, hover uses `Theme.surface-alt`): Udseende og sprog (theme, UI language,
   description language), Afspilning (Sprog og spor, Afspiller, Video, GPU,
   Buffer), Undertekster (Undertekstvalg, Undertekststil), Afsnit og spring
   (Afsnit på detaljesiden, Næste afsnit, Spring over), Hjem og kalender, Tjenester (TMDB og MDBList,
@@ -1394,8 +1465,8 @@ in step with user-facing changes.
   sub-page does not show on the new one) and scrolls the content back to the
   top (`settings_scroll.content-y = 0px`). Only the active
   sub-page's cards are instantiated (`if (root.section == "...") :
-  VerticalLayout`); `root.status-text` stays at the bottom of the scrolled
-  content. Card titles and rail labels come from `L.*` labels set in
+  VerticalLayout`); `root.status-text` sits next to the heading so it stays
+  visible on every sub-page. Card titles and rail labels come from `L.*` labels set in
   `apply_labels`: `settings-theme-title`, `settings-lang-tracks`,
   `settings-player`, `settings-sub-options`, `settings-next-card`,
   `settings-skip-card`, `settings-api-keys` and the rail labels
@@ -1526,7 +1597,7 @@ in step with user-facing changes.
   `imdbRating` → "Udvalgte", `last-videos` → "Seneste videoer",
   `calendar-videos` → "Kalendervideoer"); other addons keep their manifest
   names. Home headings add the type ("Populært · Film"; `home_section_title`),
-  Settings → Home rows use the base name (`apply_home_layout`), and search
+  Settings → Home & calendar rows use the base name (`apply_home_layout`), and search
   sections use "Name - Film/Serier" (`push_search_section`). Raw titles stay
   in the cache and are localized at display time, so a UI language switch
   updates them without refetching. Descriptions (`fetch_meta_details`, cache
