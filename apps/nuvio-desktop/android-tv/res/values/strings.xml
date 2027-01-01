@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nuvio TV</string>
+    <string name="player_loading">Indlæser…</string>
+    <string name="player_no_url">Ingen stream-URL.</string>
+    <string name="player_error">Kunne ikke afspille streamen.</string>
+    <string name="player_back_hint">Tryk Tilbage for at stoppe.</string>
+</resources>

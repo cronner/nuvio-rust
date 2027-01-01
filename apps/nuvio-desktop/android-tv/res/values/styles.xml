@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NuvioTv" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0D0D0D</item>
+        <item name="android:colorBackground">#0D0D0D</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+
+    <style name="Theme.NuvioTv.Player" parent="Theme.NuvioTv">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:colorBackground">#000000</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>

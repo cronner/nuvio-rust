@@ -1,8 +1,11 @@
 
 mod bridge;
 mod crash_log;
+#[cfg(not(target_os = "android"))]
 mod media_controls;
 mod ui_native;
+mod tv_settings;
+pub mod tv;
 mod metrics;
 mod services;
 mod connected;
@@ -16,6 +19,17 @@ mod player_overlay_linux;
 mod plugins_repo;
 mod skip;
 mod updater;
+
+// Nuvio TV på Android: selvopdatering af APK'en er ikke bygget ind endnu.
+#[cfg(target_os = "android")]
+mod android_apk {
+    pub async fn install_apk(
+        _app: &crate::bridge::AppHandle,
+        _apk_path: &std::path::Path,
+    ) -> Result<(), String> {
+        Err("Selvopdatering virker ikke endnu på Nuvio TV.".to_string())
+    }
+}
 
 use nuvio_core::integrations::addons::{
     AddonClient, AddonManifest, AddonStream, AddonSubtitle, MetaPreview,
@@ -31,7 +45,6 @@ use nuvio_core::supabase::{
     SupabaseConfig, SupabaseSession, SyncedAddonRow, SyncedWatchedDeltaEvent, SyncedWatchedItem,
     WatchProgressSyncEntry, discover_custom_nuvio_server, discover_nuvio_server,
 };
-#[cfg(not(target_os = "android"))]
 use player::ViewportRect;
 use player::{EmbeddedPlayer, SubtitleStylePayload};
 use player_assets::{SubtitleCueItem, parse_subtitle_cues};
@@ -1019,7 +1032,7 @@ async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatusRespons
         .flatten()
         .unwrap_or(false);
 
-    let active_profile_index = state
+    let mut active_profile_index = state
         .kv
         .namespace("profiles")
         .get_int("active_index")
@@ -1027,7 +1040,7 @@ async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatusRespons
         .flatten()
         .unwrap_or(1) as i32;
 
-    let cached_profiles = load_profiles_inner(&state.kv);
+    let mut cached_profiles = load_profiles_inner(&state.kv);
     let saved_session = load_session_inner(&state.kv);
 
     if saved_session.is_none() {
@@ -1057,7 +1070,7 @@ async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatusRespons
     };
 
     if let Some(sess) = saved_session {
-        let active_sess = if let Some(c) = client {
+        let active_sess = if let Some(c) = client.as_ref() {
             if let Some(cur) = c.current_session() {
                 cur
             } else {
@@ -1067,6 +1080,20 @@ async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatusRespons
         } else {
             sess
         };
+        // New profiles can be added from another device after sign-in. Pull
+        // the list again at startup so the cached list is not stale; fall back
+        // to the cached list when the server is offline.
+        if let Some(c) = client.as_ref()
+            && let Ok(Ok(pulled)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                c.pull_profiles(),
+            )
+            .await
+        {
+            active_profile_index =
+                adopt_pulled_profiles(&state.kv, active_profile_index, pulled);
+            cached_profiles = load_profiles_inner(&state.kv);
+        }
         let user = active_sess.user.clone();
         return Ok(AuthStatusResponse {
             signed_in: true,
@@ -1240,6 +1267,11 @@ async fn pull_account_library(state: State<'_, AppState>) -> Result<Vec<Value>, 
         }
         if ok && !complete {
             tracing::warn!("Library sync incomplete: page limit reached");
+        }
+        // A profile switch may have happened while the request was in flight.
+        // Never write the old profile's result into the shared local cache.
+        if active_profile_idx(&state.kv) != active_profile_index {
+            return Ok(Vec::new());
         }
         if ok && complete {
             let flag = "library_initialized";
@@ -3409,6 +3441,9 @@ async fn start_continue_watching(
             .await
         {
             Ok(cloud) => {
+                if active_profile_idx(&state.kv) != active_profile_index {
+                    return Err("profile changed".to_string());
+                }
                 let pending = load_progress_pending(&state.kv, &uid, active_profile_index);
                 let local_changed = if (cloud.len() as i32) < progress_limit {
                     replace_local_progress_with_cloud(&state.kv, &cloud, &pending)
@@ -3449,6 +3484,9 @@ async fn start_continue_watching(
     // the local store and push it, so resume positions, Continue and the Nuvio
     // server all agree with what was watched in the other player.
     let imported_official = import_official_progress_to_cloud(&state, active_profile_index).await;
+    if active_profile_idx(&state.kv) != active_profile_index {
+        return Err("profile changed".to_string());
+    }
     if !imported_official.is_empty() {
         let deleted: HashSet<String> = load_session_inner(&state.kv)
             .map(|session| {
@@ -6143,6 +6181,9 @@ async fn sync_watched_keys_with_cloud(
             preserve_floppy_watched(kv, pid, &mut keys, &mut times, &pending);
         keys_changed |= floppy_keys_changed;
         times_changed |= floppy_times_changed;
+        if active_profile_idx(kv) != pid {
+            return Ok(load_watched_keys_inner(kv));
+        }
         if keys_changed {
             save_watched_key_set(kv, &keys)?;
         }
@@ -6189,6 +6230,9 @@ async fn sync_watched_keys_with_cloud(
         if !complete {
             return Err("watched pagination limit reached".to_string());
         }
+        if active_profile_idx(kv) != pid {
+            return Ok(load_watched_keys_inner(kv));
+        }
         if server_keys.is_empty() && !keys.is_empty() {
             // First sync against an empty cloud account: keep the local set
             // and upload it instead of wiping it.
@@ -6209,6 +6253,9 @@ async fn sync_watched_keys_with_cloud(
                     .await
                     .map_err(|e| e.to_string())?;
             }
+            if active_profile_idx(kv) != pid {
+                return Ok(load_watched_keys_inner(kv));
+            }
             save_watched_key_set(kv, &keys)?;
             save_watched_times_inner(kv, &times)?;
         } else {
@@ -6219,6 +6266,9 @@ async fn sync_watched_keys_with_cloud(
             apply_watched_times_pending(&mut times, &pending);
             let (floppy_keys_changed, _) =
                 preserve_floppy_watched(kv, pid, &mut keys, &mut times, &pending);
+            if active_profile_idx(kv) != pid {
+                return Ok(load_watched_keys_inner(kv));
+            }
             if keys_changed || overlay_changed || floppy_keys_changed {
                 save_watched_key_set(kv, &keys)?;
             }
@@ -6966,6 +7016,35 @@ fn save_profiles_inner(kv: &KvStore, profiles: &[NuvioProfile]) -> Result<(), St
         .map_err(|e| e.to_string())
 }
 
+/// Replaces the cached profile list with a fresh list from the server. An
+/// empty list or a failed save keeps the cache, and an active profile that no
+/// longer exists falls back to the first profile and clears the shared local
+/// cache (like a normal profile switch). Returns the active profile index.
+fn adopt_pulled_profiles(
+    kv: &KvStore,
+    active_profile_index: i32,
+    pulled: Vec<NuvioProfile>,
+) -> i32 {
+    if pulled.is_empty() || save_profiles_inner(kv, &pulled).is_err() {
+        return active_profile_index;
+    }
+    let active = if pulled
+        .iter()
+        .any(|p| p.profile_index == active_profile_index)
+    {
+        active_profile_index
+    } else {
+        pulled[0].profile_index
+    };
+    if active != active_profile_index {
+        let _ = kv
+            .namespace("profiles")
+            .put_int("active_index", i64::from(active));
+        clear_local_profile_cache(kv);
+    }
+    active
+}
+
 fn profile_settings_key(kv: &KvStore) -> String {
     let user = load_session_inner(kv)
         .and_then(|session| session.user)
@@ -7060,6 +7139,86 @@ fn active_profile_idx(kv: &KvStore) -> i32 {
         .ok()
         .flatten()
         .unwrap_or(1) as i32
+}
+
+/// Saves the active profile after checking that it exists in the local profile
+/// list, so a stale UI value can never point the app at a missing profile.
+fn set_active_profile(kv: &KvStore, profile_index: i32) -> Result<(), String> {
+    let profiles = load_profiles_inner(kv);
+    if !profiles.iter().any(|p| p.profile_index == profile_index) {
+        return Err("Profilen findes ikke.".to_string());
+    }
+    kv.namespace("profiles")
+        .put_int("active_index", i64::from(profile_index))
+        .map_err(|e| e.to_string())
+}
+
+/// Auth status without network calls, built from the local store. Used after a
+/// profile switch so the UI gets the new active profile at once.
+fn auth_status_from_kv(kv: &KvStore) -> AuthStatusResponse {
+    let is_guest = kv
+        .namespace("auth")
+        .get_bool("is_guest")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let active_profile_index = active_profile_idx(kv);
+    let cached_profiles = load_profiles_inner(kv);
+    let server = load_server_config_inner(kv);
+    if let Some(session) = load_session_inner(kv) {
+        let user = session.user.clone();
+        return AuthStatusResponse {
+            signed_in: true,
+            is_guest: false,
+            email: user.as_ref().and_then(|u| u.email.clone()),
+            user_id: user.as_ref().map(|u| u.id.clone()),
+            server,
+            profiles: cached_profiles,
+            active_profile_index,
+        };
+    }
+    AuthStatusResponse {
+        signed_in: false,
+        is_guest,
+        email: None,
+        user_id: None,
+        server,
+        profiles: if is_guest && cached_profiles.is_empty() {
+            vec![default_guest_profile()]
+        } else {
+            cached_profiles
+        },
+        active_profile_index,
+    }
+}
+
+/// Switches the active profile and returns the updated auth status. Each
+/// profile keeps its own settings, library, watch progress, addons and tracker
+/// login, so the caller must reload its per-profile state after this call.
+fn select_profile(
+    state: State<'_, AppState>,
+    profile_index: i32,
+) -> Result<AuthStatusResponse, String> {
+    let previous = active_profile_idx(&state.kv);
+    set_active_profile(&state.kv, profile_index)?;
+    if previous != profile_index {
+        clear_local_profile_cache(&state.kv);
+    }
+    Ok(auth_status_from_kv(&state.kv))
+}
+
+/// Clears the local caches that use shared KV keys when the active profile
+/// changes. The profile's own library, addons, watched history and progress
+/// are pulled again from the account; pending sync operations stay per profile
+/// so nothing unsynced is lost. Without this, the first sync of a new profile
+/// could upload the previous profile's cached data.
+fn clear_local_profile_cache(kv: &KvStore) {
+    let watched = kv.namespace("watched");
+    let _ = watched.remove("keys_json");
+    let _ = watched.remove("times_json");
+    let _ = kv.namespace("library").remove("items_json");
+    let _ = kv.namespace("watch_progress").remove("entries_json");
+    let _ = kv.namespace("addons").remove("installed_json");
 }
 
 fn watched_key(content_id: &str, season: Option<i32>, episode: Option<i32>) -> String {
@@ -7765,6 +7924,9 @@ async fn sync_addons_from_cloud(
         .pull_addons(pid)
         .await
         .map_err(|e| e.to_string())?;
+    if active_profile_idx(&state.kv) != profile_index {
+        return Ok(None);
+    }
     if rows.is_empty() {
         if first_sync {
             let local = load_addons_inner(&state.kv)?;
@@ -7788,6 +7950,9 @@ async fn sync_addons_from_cloud(
     let (synced, complete) = resolve_cloud_addons(&state, rows).await;
     if !complete {
         tracing::warn!("Could not resolve all cloud addons; keeping local list");
+        return Ok(None);
+    }
+    if active_profile_idx(&state.kv) != profile_index {
         return Ok(None);
     }
     save_addons_inner(&state.kv, &synced)?;
@@ -10906,6 +11071,97 @@ mod live_tv_tests {
         assert_eq!(loaded.favorites, vec!["tv2".to_string()]);
         assert_eq!(loaded.channels[0].headers["User-Agent"], "VLC/3.0");
         assert_eq!(loaded.guide["dr1.dk"][0].title, "Nyheder");
+    }
+
+    #[test]
+    fn select_profile_switches_settings_key_and_rejects_unknown() {
+        let kv = KvStore::open_in_memory().unwrap();
+        let mut p1 = default_guest_profile();
+        p1.profile_index = 1;
+        p1.name = "Anna".into();
+        let mut p2 = default_guest_profile();
+        p2.profile_index = 2;
+        p2.name = "Børn".into();
+        save_profiles_inner(&kv, &[p1, p2]).unwrap();
+        assert_eq!(active_profile_idx(&kv), 1);
+        assert_eq!(profile_settings_key(&kv), "config/guest/1");
+
+        set_active_profile(&kv, 2).unwrap();
+        assert_eq!(active_profile_idx(&kv), 2);
+        assert_eq!(profile_settings_key(&kv), "config/guest/2");
+        let status = auth_status_from_kv(&kv);
+        assert_eq!(status.active_profile_index, 2);
+        assert_eq!(status.profiles.len(), 2);
+        assert!(!status.signed_in);
+
+        // An unknown profile never changes the saved active index.
+        assert!(set_active_profile(&kv, 9).is_err());
+        assert_eq!(active_profile_idx(&kv), 2);
+    }
+
+    #[test]
+    fn adopting_pulled_profiles_updates_stale_cache() {
+        let kv = KvStore::open_in_memory().unwrap();
+        let mut p1 = default_guest_profile();
+        p1.profile_index = 1;
+        p1.name = "Thomas".into();
+        save_profiles_inner(&kv, &[p1.clone()]).unwrap();
+
+        let mut p2 = default_guest_profile();
+        p2.profile_index = 2;
+        p2.name = "Børn".into();
+        let active = adopt_pulled_profiles(&kv, 1, vec![p1.clone(), p2.clone()]);
+        assert_eq!(active, 1);
+        assert_eq!(load_profiles_inner(&kv).len(), 2);
+
+        // A removed active profile falls back to the first profile and clears
+        // the shared local cache from the old profile.
+        save_local_library_inner(&kv, &[serde_json::json!({"content_id": "tt1"})]).unwrap();
+        let active = adopt_pulled_profiles(&kv, 7, vec![p2.clone()]);
+        assert_eq!(active, 2);
+        assert_eq!(active_profile_idx(&kv), 2);
+        assert_eq!(load_profiles_inner(&kv).len(), 1);
+        assert!(load_local_library_inner(&kv).is_empty());
+
+        // An empty server answer never wipes the cached list.
+        let active = adopt_pulled_profiles(&kv, 2, Vec::new());
+        assert_eq!(active, 2);
+        assert_eq!(load_profiles_inner(&kv).len(), 1);
+    }
+
+    #[test]
+    fn clearing_local_cache_removes_shared_profile_data() {
+        let kv = KvStore::open_in_memory().unwrap();
+        save_local_library_inner(&kv, &[serde_json::json!({"content_id": "tt1"})]).unwrap();
+        save_watched_keys_inner(&kv, &["tt1".to_string()]).unwrap();
+        save_watched_times_inner(&kv, &HashMap::from([("tt1".to_string(), 5)])).unwrap();
+        save_local_progress_inner(
+            &kv,
+            &HashMap::from([(
+                "tt1".to_string(),
+                WatchProgressSyncEntry {
+                    content_id: "tt1".to_string(),
+                    content_type: "movie".to_string(),
+                    video_id: "tt1".to_string(),
+                    season: None,
+                    episode: None,
+                    position: 10,
+                    duration: 100,
+                    last_watched: 1,
+                    progress_key: "tt1".to_string(),
+                },
+            )]),
+        )
+        .unwrap();
+        save_addons_inner(&kv, &[]).unwrap();
+
+        clear_local_profile_cache(&kv);
+
+        assert!(load_local_library_inner(&kv).is_empty());
+        assert!(load_watched_keys_inner(&kv).is_empty());
+        assert!(load_watched_times_inner(&kv).is_none());
+        assert!(load_local_progress_inner(&kv).is_empty());
+        assert!(load_addons_inner(&kv).unwrap().is_empty());
     }
 
     #[test]

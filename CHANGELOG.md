@@ -5,6 +5,52 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2027.1.0] - 2027-01-01
+
+### Tilføjet
+
+- **Skift profil på Windows og TV**: på Windows åbner klik på kontokortet
+  nederst i sidepanelet en hurtig profilvælger med kontoens profiler og
+  «Kontoindstillinger»; under Indstillinger → System → Konto kan du også skifte profil
+  med ét klik. På Nuvio TV vises profilvælgeren ved start, når kontoen har
+  flere profiler, og Indstillinger → System har «Skift profil…». Appen gemmer
+  valget, lukker afspilleren og genindlæser indstillinger, sprog, tema, Hjem,
+  Fortsæt, bibliotek, set-historik, Live TV og addons for den nye profil.
+  Lokale mellemlagrede data ryddes ved skiftet, og forældede svar fra den
+  gamle profil ignoreres. Profilisten hentes igen ved opstart, så profiler
+  oprettet på en anden enhed også kommer med. PIN-kodebeskyttede profiler
+  spørger endnu ikke om PIN.
+- **Nuvio TV (Android TV)**: ny TV-app i `apps/nuvio-desktop` med en
+  fjernbetjenings-UI (`ui-tv/app.slint`): venstre navigation, fokusramme og
+  D-pad (OK vælger, Tilbage går tilbage). Appen bruger samme backend som
+  desktop-appen og virker med både den officielle og en privat Nuvio-server
+  (skriv serverens URL på loginskærmen eller under Indstillinger → System →
+  Skift server). Den har Hjem, Fortsæt, Søg, Bibliotek, Addons, Detaljer og
+  Streams samt Indstillinger med de samme syv sektioner og tekster som
+  desktop: Udseende og sprog, Afspilning, Undertekster, Afsnit og spring,
+  Hjem og kalender, Tjenester og System. Indstillingerne gemmes i de samme
+  `DesktopSettings`. På Android TV findes en indbygget afspiller til direkte
+  streams. TV-UI'et kan testes på Windows med `cargo run --release -p
+  nuvio-desktop --bin nuvio-tv`.
+- **Nuvio TV-demotilstand**: Windows-previewen (`nuvio-tv`) kan startes med
+  `--demo` eller `NUVIO_TV_DEMO=1` og viser så hele TV-appen med eksempeldata
+  uden login og uden server: Hjem, Fortsæt, Søg, Bibliotek, Addons, Detaljer,
+  Streams, Profiler og Indstillinger. Lokalt tegnede plakater bruges i stedet for
+  netbilleder. `apps/nuvio-desktop/tv-preview.cmd` starter previewen med
+  eksempeldata. `NUVIO_TV_DEMO_PAGE` (fx `profiles`, `settings`, `search`,
+  `detail` eller `streams`) starter direkte på en bestemt side. Demotilstanden
+  bruger en midlertidig database i temp (kun indstillinger og demo-addons gemmes der)
+  og slår server-, login-, log ud- og tilføj/opdater-addon-handlinger fra.
+
+### Ændret
+
+- **Android TV-APK med hver release**: release-workflowet bygger nu også
+  Android TV-APK'en og lægger den på samme GitHub-release som Windows-filerne
+  (`Nuvio-TV-<version>-android-tv-arm64.apk`). Signeringsnøglen ligger fast i
+  `apps/nuvio-desktop/android-tv/debug.keystore`, så en ny APK kan opdatere en
+  ældre installation på TV'et. README har fået en kort vejledning til
+  installering på Android TV.
+
 ## [2026.12.8] - 2026-12-31
 
 ### Tilføjet

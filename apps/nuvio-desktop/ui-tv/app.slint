@@ -1,0 +1,1066 @@
+// Nuvio TV (Android TV) Slint UI.
+//
+// The TV UI keeps the same look as the Windows app: the same theme colours,
+// JetBrains Sans font, left navigation rail, the same settings sections and
+// the same wording for the settings. It is built for a remote: one item has
+// focus at a time (Rust keeps the focus state in the models), the arrow keys
+// move, OK/Enter selects and Back goes back. All text is set from Rust through
+// TvText.en (Danish and English).
+
+import { Theme } from "../ui-native/theme.slint";
+import "../ui/assets/jetbrains_sans_regular.ttf";
+import "../ui/assets/jetbrains_sans_semibold.ttf";
+import "../ui/assets/jetbrains_sans_bold.ttf";
+
+export { Theme }
+
+// Language switch. Rust sets `en` from the saved app language.
+export global TvText {
+    in-out property <bool> en: false;
+}
+
+// One poster card (catalog, search hit, library title or Continue card).
+export struct PosterItem {
+    item-key: string,
+    title: string,
+    subtitle: string,
+    image: image,
+    progress: float,
+    badge: string,
+}
+
+// One horizontal row of poster cards.
+export struct PosterRow {
+    row-key: string,
+    title: string,
+    subtitle: string,
+    items: [PosterItem],
+    row-focused: bool,
+    focus-col: int,
+    col-offset: length,
+}
+
+// One navigation entry in the left rail.
+export struct TvNav {
+    nav-key: string,
+    label: string,
+    icon: image,
+    active: bool,
+    focused: bool,
+}
+
+// One settings category in the settings rail.
+export struct TvSection {
+    sec-key: string,
+    label: string,
+    active: bool,
+    focused: bool,
+}
+
+// One choice in a chip row.
+export struct TvChoice {
+    choice-key: string,
+    label: string,
+}
+
+// One generic row. Used for settings, addons, episodes and streams.
+// row-kind: 0 = choice chips, 1 = toggle, 2 = text value, 3 = action,
+// 4 = read-only info.
+export struct TvRow {
+    row-key: string,
+    row-kind: int,
+    label: string,
+    value: string,
+    value-label: string,
+    note: string,
+    choices: [TvChoice],
+    focused: bool,
+}
+
+component PosterCard inherits Rectangle {
+    in property <PosterItem> item;
+    in property <bool> focused;
+    width: 172px;
+    height: 282px;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 172px;
+            height: 248px;
+            border-radius: Theme.radius-card;
+            background: Theme.surface-alt;
+            clip: true;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.item.image;
+                image-fit: cover;
+            }
+
+            if (root.item.progress > 0.0) : Rectangle {
+                y: parent.height - 5px;
+                height: 5px;
+                width: parent.width;
+                background: rgba(0, 0, 0, 0.55);
+                Rectangle {
+                    height: 5px;
+                    width: parent.width * clamp(root.item.progress, 0.0, 1.0);
+                    background: Theme.accent;
+                }
+            }
+
+            if (root.item.badge != "") : Rectangle {
+                x: 8px;
+                y: 8px;
+                height: 26px;
+                width: badge-text.preferred-width + 18px;
+                border-radius: 6px;
+                background: rgba(0, 0, 0, 0.74);
+                badge-text := Text {
+                    x: 9px;
+                    y: 5px;
+                    text: root.item.badge;
+                    color: #FFFFFF;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+            }
+
+            if (root.focused) : Rectangle {
+                border-width: 3px;
+                border-color: Theme.accent;
+                border-radius: Theme.radius-card;
+                background: transparent;
+            }
+        }
+
+        Text {
+            text: root.item.title;
+            color: root.focused ? Theme.text-strong : Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            height: 24px;
+            overflow: elide;
+        }
+    }
+}
+
+component PosterRowView inherits Rectangle {
+    in property <PosterRow> entry;
+    height: 318px;
+    background: transparent;
+
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 12px;
+            height: 34px;
+            Text {
+                text: root.entry.title;
+                color: Theme.text-strong;
+                font-size: 22px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.entry.subtitle;
+                color: Theme.muted;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            clip: true;
+            height: 278px;
+            for it[idx] in root.entry.items : PosterCard {
+                x: idx * 188px - root.entry.col-offset;
+                y: 0px;
+                item: it;
+                focused: root.entry.row-focused && idx == root.entry.focus-col;
+            }
+        }
+    }
+}
+
+component RowsPage inherits Rectangle {
+    in property <[PosterRow]> rows;
+    in property <length> rows-scroll-y;
+    in property <bool> loading;
+    in property <string> empty-text;
+    background: transparent;
+
+    if (root.loading && root.rows.length == 0) : Text {
+        x: 0px;
+        y: parent.height / 2 - 20px;
+        width: parent.width;
+        text: TvText.en ? "Loading…" : "Indlæser…";
+        color: Theme.muted;
+        font-size: 22px;
+        horizontal-alignment: center;
+    }
+
+    if (!root.loading && root.rows.length == 0) : Text {
+        x: 0px;
+        y: parent.height / 2 - 30px;
+        width: parent.width;
+        text: root.empty-text;
+        color: Theme.muted;
+        font-size: 22px;
+        horizontal-alignment: center;
+    }
+
+    Rectangle {
+        x: 28px;
+        y: 8px;
+        width: parent.width - 56px;
+        height: parent.height - 16px;
+        clip: true;
+        background: transparent;
+
+        rows_col := VerticalLayout {
+            y: 0px - root.rows-scroll-y;
+            width: parent.width;
+            spacing: 8px;
+            for r in root.rows : PosterRowView {
+                entry: r;
+            }
+        }
+    }
+}
+
+// One row in the generic list (settings, addons, episodes, streams).
+component TvRowView inherits Rectangle {
+    in property <TvRow> entry;
+    height: 110px;
+    border-radius: Theme.radius-card;
+    background: root.entry.focused ? Theme.surface-alt : Theme.surface;
+    border-width: root.entry.focused ? 2px : 1px;
+    border-color: root.entry.focused ? Theme.accent : Theme.border;
+
+    VerticalLayout {
+        x: 18px;
+        y: 10px;
+        width: parent.width - 36px;
+        height: parent.height - 20px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            height: 42px;
+            spacing: 14px;
+
+            Text {
+                text: root.entry.label;
+                color: Theme.text-strong;
+                font-size: 19px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            if (root.entry.row-kind == 0 && root.entry.choices.length > 0) : HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                for c in root.entry.choices : Rectangle {
+                    height: 34px;
+                    width: chip-text.preferred-width + 24px;
+                    border-radius: Theme.radius-chip;
+                    background: root.entry.value == c.choice-key ? Theme.text : Theme.surface-alt;
+                    chip-text := Text {
+                        x: 12px;
+                        y: 7px;
+                        text: c.label;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.entry.value == c.choice-key ? #111114 : Theme.muted;
+                    }
+                }
+            }
+
+            if (root.entry.row-kind != 0 && root.entry.value-label != "") : Text {
+                text: root.entry.value-label;
+                color: (root.entry.row-kind == 1 && root.entry.value == "1") ? Theme.accent : (root.entry.row-kind == 4 ? Theme.muted : Theme.text);
+                font-size: 17px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if (root.entry.note != "") : Text {
+            text: root.entry.note;
+            color: Theme.muted;
+            font-size: 13px;
+            height: 40px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+    }
+}
+
+component NavRail inherits Rectangle {
+    in property <[TvNav]> items;
+    width: 240px;
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 22px;
+        padding-bottom: 22px;
+        spacing: 6px;
+
+        Text {
+            text: "Nuvio TV";
+            color: Theme.text-strong;
+            font-size: 25px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            height: 54px;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            height: 12px;
+            background: transparent;
+        }
+
+        for n in root.items : Rectangle {
+            height: 54px;
+            border-radius: Theme.radius-control;
+            background: n.focused ? Theme.surface-alt : (n.active ? Theme.surface : transparent);
+            border-width: n.focused ? 2px : 0px;
+            border-color: Theme.accent;
+
+            HorizontalLayout {
+                x: 14px;
+                y: 0px;
+                width: parent.width - 28px;
+                height: parent.height;
+                spacing: 14px;
+
+                // Ikonet skal centreres lodret i rækken. En bar Image i layoutet
+                // bliver ellers lagt i toppen af den 54 px høje række.
+                Rectangle {
+                    width: 24px;
+                    height: parent.height;
+                    background: transparent;
+
+                    Image {
+                        y: (parent.height - 24px) / 2;
+                        width: 24px;
+                        height: 24px;
+                        source: n.icon;
+                        opacity: n.active || n.focused ? 1.0 : 0.65;
+                    }
+                }
+
+                Text {
+                    text: n.label;
+                    color: n.active || n.focused ? Theme.text-strong : Theme.muted;
+                    font-size: 18px;
+                    font-weight: n.active ? 700 : 500;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+component FieldBox inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> placeholder;
+    in property <bool> focused;
+    height: 54px;
+    border-radius: Theme.radius-control;
+    background: root.focused ? Theme.surface-alt : Theme.surface;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Theme.accent : Theme.border;
+
+    HorizontalLayout {
+        x: 18px;
+        y: 0px;
+        width: parent.width - 36px;
+        height: parent.height;
+        spacing: 16px;
+
+        Text {
+            text: root.label;
+            color: Theme.muted;
+            font-size: 16px;
+            width: 110px;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: root.value != "" ? root.value : root.placeholder;
+            color: root.value != "" ? Theme.text-strong : Theme.muted;
+            font-size: 19px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> focused;
+    in property <bool> primary: false;
+    height: 48px;
+    border-radius: Theme.radius-control;
+    background: root.primary ? (root.focused ? #FFFFFF : #ECECEF) : (root.focused ? Theme.surface-alt : Theme.surface);
+    border-width: root.focused ? 3px : 1px;
+    border-color: root.focused ? Theme.accent : Theme.border;
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: root.primary ? #111114 : Theme.text-strong;
+        font-size: 19px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component LoginPage inherits Rectangle {
+    in-out property <string> server-url;
+    in-out property <string> server-summary;
+    in-out property <string> email;
+    in-out property <string> password;
+    in-out property <string> status-text;
+    in-out property <string> error-text;
+    in-out property <bool> busy;
+    in-out property <int> focus-index;
+    background: Theme.bg;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        alignment: LayoutAlignment.center;
+        padding: 24px;
+
+        HorizontalLayout {
+            width: root.width - 48px;
+            alignment: LayoutAlignment.center;
+
+        Rectangle {
+            width: min(parent.width, 820px);
+            height: 640px;
+            border-radius: 20px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                padding-left: 32px;
+                padding-right: 32px;
+                padding-top: 24px;
+                padding-bottom: 20px;
+                spacing: 8px;
+
+                Text {
+                    text: TvText.en ? "Sign in" : "Log ind";
+                    color: Theme.text-strong;
+                    font-size: 28px;
+                    font-weight: 800;
+                }
+                Text {
+                    text: TvText.en ? "Sign in with your Nuvio account, or continue as a guest." : "Log ind med din Nuvio-konto, eller fortsæt som gæst.";
+                    color: Theme.muted;
+                    font-size: 15px;
+                }
+                Text {
+                    text: "Server";
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    height: 20px;
+                }
+
+                FieldBox {
+                    label: TvText.en ? "Server" : "Server";
+                    value: root.server-summary;
+                    placeholder: TvText.en ? "https://... (empty = official server)" : "https://... (tom = officiel server)";
+                    focused: root.focus-index == 0;
+                }
+                ActionButton {
+                    label: TvText.en ? "Reset to the official server" : "Nulstil til den officielle server";
+                    focused: root.focus-index == 1;
+                    height: 38px;
+                }
+
+                FieldBox {
+                    label: TvText.en ? "Email" : "E-mail";
+                    value: root.email;
+                    placeholder: "name@example.com";
+                    focused: root.focus-index == 2;
+                }
+                FieldBox {
+                    label: TvText.en ? "Password" : "Adgangskode";
+                    value: root.password;
+                    placeholder: TvText.en ? "Enter password" : "Skriv adgangskode";
+                    focused: root.focus-index == 3;
+                }
+
+                ActionButton {
+                    label: root.busy ? (TvText.en ? "Please wait…" : "Vent lidt…") : (TvText.en ? "Sign in" : "Log ind");
+                    focused: root.focus-index == 4;
+                    primary: true;
+                }
+                ActionButton {
+                    label: TvText.en ? "Sign up" : "Opret konto";
+                    focused: root.focus-index == 5;
+                }
+                ActionButton {
+                    label: TvText.en ? "Continue as guest" : "Fortsæt som gæst";
+                    focused: root.focus-index == 6;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: root.error-text != "" ? root.error-text : root.status-text;
+                        color: root.error-text != "" ? Theme.negative : Theme.accent;
+                        font-size: 14px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        width: 170px;
+                        height: 40px;
+                        border-radius: Theme.radius-control;
+                        background: root.focus-index == 7 ? Theme.surface-alt : Theme.surface;
+                        border-width: root.focus-index == 7 ? 2px : 1px;
+                        border-color: root.focus-index == 7 ? Theme.accent : Theme.border;
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: TvText.en ? "Dansk" : "English";
+                            color: Theme.text-strong;
+                            font-size: 16px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+component SettingsPage inherits Rectangle {
+    in property <[TvSection]> sections;
+    in property <[TvRow]> rows;
+    in property <length> rows-scroll-y;
+    background: transparent;
+
+    HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-left: 24px;
+        padding-right: 32px;
+        padding-top: 8px;
+        padding-bottom: 24px;
+        spacing: 20px;
+
+        Rectangle {
+            width: 270px;
+            height: parent.height - 32px;
+            background: transparent;
+            VerticalLayout {
+                spacing: 6px;
+                for s in root.sections : Rectangle {
+                    height: 50px;
+                    border-radius: Theme.radius-control;
+                    background: s.focused ? Theme.surface-alt : (s.active ? Theme.surface : transparent);
+                    border-width: s.focused ? 2px : 0px;
+                    border-color: Theme.accent;
+
+                    Text {
+                        x: 16px;
+                        y: 0px;
+                        height: parent.height;
+                        text: s.label;
+                        color: s.active || s.focused ? Theme.text-strong : Theme.muted;
+                        font-size: 17px;
+                        font-weight: s.active ? 700 : 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            height: parent.height - 32px;
+            background: transparent;
+
+            rows_col := VerticalLayout {
+                y: 0px - root.rows-scroll-y;
+                width: parent.width;
+                spacing: 8px;
+                for r in root.rows : TvRowView {
+                    entry: r;
+                }
+            }
+        }
+    }
+}
+
+component ListPage inherits Rectangle {
+    in property <[TvRow]> rows;
+    in property <length> scroll-y;
+    background: transparent;
+
+    Rectangle {
+        x: 28px;
+        y: 8px;
+        width: parent.width - 56px;
+        height: parent.height - 16px;
+        clip: true;
+        background: transparent;
+
+        list_col := VerticalLayout {
+            y: 0px - root.scroll-y;
+            width: parent.width;
+            spacing: 8px;
+            for r in root.rows : TvRowView {
+                entry: r;
+            }
+        }
+    }
+}
+
+component SearchPage inherits Rectangle {
+    in property <[TvRow]> query-rows;
+    in property <[PosterRow]> rows;
+    in property <length> rows-scroll-y;
+    in property <bool> loading;
+    in property <string> empty-text;
+    background: transparent;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 8px;
+        padding-bottom: 16px;
+        spacing: 10px;
+
+        for r in root.query-rows : TvRowView {
+            entry: r;
+        }
+
+        Rectangle {
+            clip: true;
+            vertical-stretch: 1;
+            background: transparent;
+
+            if (root.loading && root.rows.length == 0) : Text {
+                x: 0px;
+                y: 80px;
+                width: parent.width;
+                text: TvText.en ? "Searching…" : "Søger…";
+                color: Theme.muted;
+                font-size: 22px;
+                horizontal-alignment: center;
+            }
+
+            if (!root.loading && root.rows.length == 0) : Text {
+                x: 0px;
+                y: 80px;
+                width: parent.width;
+                text: root.empty-text;
+                color: Theme.muted;
+                font-size: 22px;
+                horizontal-alignment: center;
+            }
+
+            rows_col := VerticalLayout {
+                y: 0px - root.rows-scroll-y;
+                width: parent.width;
+                spacing: 8px;
+                for r in root.rows : PosterRowView {
+                    entry: r;
+                }
+            }
+        }
+    }
+}
+
+component DetailPage inherits Rectangle {
+    in property <string> title;
+    in property <string> meta;
+    in property <string> overview;
+    in property <string> status;
+    in property <[TvRow]> rows;
+    in property <length> scroll-y;
+    background: transparent;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-left: 28px;
+        padding-right: 32px;
+        padding-top: 6px;
+        padding-bottom: 20px;
+        spacing: 8px;
+
+        Text {
+            text: root.title;
+            color: Theme.text-strong;
+            font-size: 34px;
+            font-weight: 800;
+            overflow: elide;
+        }
+        Text {
+            text: root.meta;
+            color: Theme.accent;
+            font-size: 16px;
+            font-weight: 600;
+            height: 24px;
+            overflow: elide;
+        }
+        Text {
+            text: root.overview;
+            color: Theme.text;
+            font-size: 16px;
+            height: 66px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+        if (root.status != "") : Text {
+            text: root.status;
+            color: Theme.muted;
+            font-size: 15px;
+            height: 22px;
+        }
+
+        Rectangle {
+            clip: true;
+            vertical-stretch: 1;
+            background: transparent;
+
+            detail_col := VerticalLayout {
+                y: 0px - root.scroll-y;
+                width: parent.width;
+                spacing: 8px;
+                for r in root.rows : TvRowView {
+                    entry: r;
+                }
+            }
+        }
+    }
+}
+
+component EditOverlay inherits Rectangle {
+    in property <string> title;
+    in property <string> placeholder;
+    in-out property <string> edit-text;
+    in property <bool> secret;
+    in property <int> focus-tick;
+    callback accepted();
+    callback cancelled();
+
+    changed focus-tick => {
+        edit_input.focus();
+    }
+
+    background: rgba(0, 0, 0, 0.76);
+
+    TouchArea {
+        // Swallow pointer presses so the page behind the overlay stays quiet.
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(parent.width * 0.66, 980px);
+        height: 190px;
+        border-radius: 18px;
+        background: Theme.surface;
+        border-width: 2px;
+        border-color: Theme.accent;
+
+        VerticalLayout {
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 24px;
+            padding-bottom: 20px;
+            spacing: 12px;
+
+            Text {
+                text: root.title;
+                color: Theme.text-strong;
+                font-size: 23px;
+                font-weight: 700;
+            }
+
+            Rectangle {
+                height: 54px;
+                border-radius: Theme.radius-control;
+                background: Theme.surface-alt;
+                border-width: 2px;
+                border-color: Theme.border;
+
+                if (root.edit-text == "") : Text {
+                    x: 14px;
+                    y: 0px;
+                    height: parent.height;
+                    text: root.placeholder;
+                    color: Theme.muted;
+                    font-size: 20px;
+                    vertical-alignment: center;
+                }
+
+                edit_input := TextInput {
+                    x: 14px;
+                    y: 0px;
+                    width: parent.width - 28px;
+                    height: parent.height;
+                    text <=> root.edit-text;
+                    input-type: root.secret ? InputType.password : InputType.text;
+                    font-size: 20px;
+                    color: Theme.text-strong;
+                    vertical-alignment: center;
+                    accepted => {
+                        root.accepted();
+                    }
+                }
+            }
+
+            Text {
+                text: TvText.en ? "Press OK on the on-screen keyboard to save. Back cancels." : "Tryk OK på skærmtastaturet for at gemme. Tilbage annullerer.";
+                color: Theme.muted;
+                font-size: 14px;
+            }
+        }
+
+    }
+}
+
+export component TvApp inherits Window {
+    title: "Nuvio TV";
+    preferred-width: 1600px;
+    preferred-height: 900px;
+    background: Theme.bg;
+    default-font-family: "JetBrains Sans";
+    default-font-size: 16px;
+    forward-focus: keys;
+
+    // Shell: 0 = login, 1 = home, 2 = continue, 3 = search, 4 = library,
+    // 5 = settings, 6 = addons, 7 = detail, 8 = streams, 9 = profiles.
+    in-out property <int> page: 0;
+    in-out property <[TvNav]> nav-items;
+    in-out property <string> header-title;
+    in-out property <string> status-line;
+
+    // Login page.
+    in-out property <string> server-url;
+    in-out property <string> server-summary;
+    in-out property <string> email-display;
+    in-out property <string> password-display;
+    in-out property <string> login-status;
+    in-out property <string> login-error;
+    in-out property <bool> login-busy;
+    in-out property <int> login-focus;
+
+    // Rows pages (home, continue, library, search results).
+    in-out property <[PosterRow]> rows;
+    in-out property <length> rows-scroll-y;
+    in-out property <bool> rows-loading;
+    in-out property <string> rows-empty;
+
+    // Search page: the query row above the results.
+    in-out property <[TvRow]> search-query-rows;
+
+    // Settings page.
+    in-out property <[TvSection]> set-sections;
+    in-out property <[TvRow]> set-rows;
+    in-out property <length> set-scroll-y;
+
+    // Generic list pages (addons, detail episodes, streams).
+    in-out property <[TvRow]> list-rows;
+    in-out property <length> list-scroll-y;
+
+    // Detail header.
+    in-out property <string> detail-title;
+    in-out property <string> detail-meta;
+    in-out property <string> detail-overview;
+    in-out property <string> detail-status;
+
+    // Edit overlay (text fields and the search query).
+    in-out property <bool> edit-open;
+    in-out property <string> edit-title;
+    in-out property <string> edit-placeholder;
+    in-out property <string> edit-text;
+    in-out property <bool> edit-secret;
+    in-out property <int> edit-tick;
+    in-out property <int> focus-tick;
+
+    callback key-pressed(string);
+    callback edit-accepted();
+    callback edit-cancelled();
+
+    // Give the key handling back after the edit overlay closes.
+    changed focus-tick => {
+        keys.focus();
+    }
+
+    // The whole UI sits inside one FocusScope, so Back/Escape always reaches
+    // the Rust side — also while a text field has focus.
+    keys := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape || event.text == "\u{F748}") {
+                root.key-pressed(event.text);
+                return accept;
+            }
+            if (root.edit-open) {
+                return reject;
+            }
+            root.key-pressed(event.text);
+            return accept;
+        }
+
+    if (root.page == 0) : LoginPage {
+        width: root.width;
+        height: root.height;
+        server-url: root.server-url;
+        server-summary: root.server-summary;
+        email: root.email-display;
+        password: root.password-display;
+        status-text: root.login-status;
+        error-text: root.login-error;
+        busy: root.login-busy;
+        focus-index: root.login-focus;
+    }
+
+    if (root.page != 0) : Rectangle {
+        width: root.width;
+        height: root.height;
+        background: Theme.bg;
+
+        HorizontalLayout {
+            width: root.width;
+            height: root.height;
+            spacing: 0px;
+
+            NavRail {
+                items: root.nav-items;
+                height: root.height;
+            }
+
+            VerticalLayout {
+                width: root.width - 240px;
+                height: root.height;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    padding-left: 28px;
+                    padding-right: 32px;
+                    padding-top: 18px;
+                    padding-bottom: 8px;
+                    spacing: 18px;
+                    height: 78px;
+
+                    Text {
+                        text: root.header-title;
+                        color: Theme.text-strong;
+                        font-size: 30px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.status-line;
+                        color: Theme.muted;
+                        font-size: 15px;
+                        horizontal-stretch: 1;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if (root.page == 1 || root.page == 2 || root.page == 4) : RowsPage {
+                    width: root.width - 240px;
+                    height: root.height - 78px;
+                    rows: root.rows;
+                    rows-scroll-y: root.rows-scroll-y;
+                    loading: root.rows-loading;
+                    empty-text: root.rows-empty;
+                }
+
+                if (root.page == 3) : SearchPage {
+                    width: root.width - 240px;
+                    height: root.height - 78px;
+                    query-rows: root.search-query-rows;
+                    rows: root.rows;
+                    rows-scroll-y: root.rows-scroll-y;
+                    loading: root.rows-loading;
+                    empty-text: root.rows-empty;
+                }
+
+                if (root.page == 5) : SettingsPage {
+                    width: root.width - 240px;
+                    height: root.height - 78px;
+                    sections: root.set-sections;
+                    rows: root.set-rows;
+                    rows-scroll-y: root.set-scroll-y;
+                }
+
+                if (root.page == 6 || root.page == 8 || root.page == 9) : ListPage {
+                    width: root.width - 240px;
+                    height: root.height - 78px;
+                    rows: root.list-rows;
+                    scroll-y: root.list-scroll-y;
+                }
+
+                if (root.page == 7) : DetailPage {
+                    width: root.width - 240px;
+                    height: root.height - 78px;
+                    title: root.detail-title;
+                    meta: root.detail-meta;
+                    overview: root.detail-overview;
+                    status: root.detail-status;
+                    rows: root.list-rows;
+                    scroll-y: root.list-scroll-y;
+                }
+            }
+        }
+    }
+
+    if (root.edit-open) : EditOverlay {
+        width: root.width;
+        height: root.height;
+        title: root.edit-title;
+        placeholder: root.edit-placeholder;
+        edit-text <=> root.edit-text;
+        secret: root.edit-secret;
+        focus-tick: root.edit-tick;
+        accepted => {
+            root.edit-accepted();
+        }
+        cancelled => {
+            root.edit-cancelled();
+        }
+    }
+    }
+}

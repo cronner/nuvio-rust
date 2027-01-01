@@ -27,22 +27,6 @@ jobs:
           if ($env:TAG_NAME -ne "v$ver") { throw "Tag $($env:TAG_NAME) does not match Cargo.toml version $ver" }
           Write-Host "Tag $($env:TAG_NAME) matches Cargo.toml version $ver"
 
-      - name: Extract release notes from CHANGELOG.md
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        run: |
-          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $line) { throw "Could not read workspace version from Cargo.toml" }
-          $ver = $line.Matches[0].Groups[1].Value
-          $lines = Get-Content CHANGELOG.md
-          $heading = $lines | Select-String -SimpleMatch "## [$ver]" | Select-Object -First 1
-          if (-not $heading) { throw "CHANGELOG.md has no section for $ver" }
-          $rest = $lines[($heading.LineNumber - 1)..($lines.Length - 1)]
-          $next = $rest | Select-String -Pattern '^## \[' | Select-Object -Skip 1 -First 1
-          if ($next) { $section = $rest[0..($next.LineNumber - 2)] } else { $section = $rest }
-          $section | Out-File -FilePath release-notes.md -Encoding utf8
-          Write-Host "Wrote $($section.Count) lines of release notes for $ver"
-
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -137,13 +121,121 @@ jobs:
             ${{ steps.installer.outputs.setup }}
           if-no-files-found: error
 
+  build-android-tv:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(command -v sdkmanager)"
+          fi
+          { yes || true; } | "$sdkmanager" --licenses > /dev/null
+          { yes || true; } | "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Android signing key
+        shell: bash
+        run: |
+          if [ ! -s apps/nuvio-desktop/android-tv/debug.keystore ]; then
+            echo "::error::apps/nuvio-desktop/android-tv/debug.keystore mangler. APK'en må ikke bygges med en ny nøgle."
+            exit 1
+          fi
+
+      - name: Build Android TV APK
+        shell: bash
+        run: bash apps/nuvio-desktop/android-tv/build-apk.sh
+
+      - name: Rename APK for release
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          out="target/Nuvio-TV-$ver-android-tv-arm64.apk"
+          cp "target/nuvio-tv-$ver.apk" "$out"
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nuvio-TV-${{ github.ref_name }}-android-tv-arm64
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-android-tv]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr -d '\r')
+          if [ -z "$ver" ]; then
+            echo "Could not read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ steps.version.outputs.version }}"
+          start=$(grep -nF "## [$ver]" CHANGELOG.md | head -1 | cut -d: -f1)
+          if [ -z "$start" ]; then
+            echo "CHANGELOG.md has no section for $ver" >&2
+            exit 1
+          fi
+          tail -n "+$start" CHANGELOG.md | awk 'NR > 1 && /^## \[/ { exit } { print }' | tr -d '\r' > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release notes are empty" >&2
+            exit 1
+          fi
+          echo "Wrote $(wc -l < release-notes.md) lines of release notes for $ver"
+
+      - name: Download Windows release files
+        uses: actions/download-artifact@v4
+        with:
+          name: Nuvio-rust-${{ steps.version.outputs.version }}-windows-x64
+          path: dist
+
+      - name: Download Android TV APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Nuvio-TV-${{ github.ref_name }}-android-tv-arm64
+          path: dist
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: Nuvio-rust ${{ github.ref_name }}
           body_path: release-notes.md
           files: |
-            ${{ steps.package.outputs.zip }}
-            dist/Nuvio-rust-${{ steps.package.outputs.version }}-windows-x64.exe
-            ${{ steps.installer.outputs.setup }}
+            dist/Nuvio-rust-${{ steps.version.outputs.version }}-windows-x64.zip
+            dist/Nuvio-rust-${{ steps.version.outputs.version }}-windows-x64.exe
+            dist/Nuvio-rust-${{ steps.version.outputs.version }}-windows-x64-setup.exe
+            dist/Nuvio-TV-${{ steps.version.outputs.version }}-android-tv-arm64.apk

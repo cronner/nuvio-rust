@@ -191,8 +191,10 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
 - **Konto**: log ind med Nuvio-konto eller fortsæt som gæst. Når du er logget ind,
   viser Konto-kortet under Indstillinger et grønt "Forbundet"-mærke og
   serveradressen; som gæst viser det "Ikke forbundet". Server-URL kan
-  skiftes. Kontokortet nederst i sidebaren åbner Indstillinger → System, og
-  "Log ud" under Konto kræver en bekræftelse. Set-markering, "Fortsæt med at se", bibliotek og addons
+  skiftes. Kontokortet nederst i sidebaren åbner en hurtig profilvælger med
+  kontoens profiler og «Kontoindstillinger» (også med én profil); uden
+  profiler åbner det Indstillinger → System. "Log ud" under Konto
+  kræver en bekræftelse. Set-markering, "Fortsæt med at se", bibliotek og addons
   synkroniseres med kontoen (set-historik i sider à 900 med delta, bibliotek
   i sider à 500). Ændringer, der ikke kan sendes, prøves igen ved næste
   synkronisering. Afspillerens fremdrift sendes til Nuvio-serveren under
@@ -200,12 +202,99 @@ Licens: GPL-3.0-or-later. Se `LICENSE`.
   detalje- eller streamside åbnes, og når afspilningen genoptages efter pause.
   Dermed bruges nyere fremdrift fra en anden afspiller frem for en gammel
   lokal position.
+- **Profiler**: klik på kontokortet nederst i sidepanelet åbner en hurtig
+  profilvælger. Profilisten hentes igen ved opstart, så profiler oprettet på
+  en anden enhed også kommer med. Under Indstillinger → System →
+  Konto kan du også skifte profil med ét klik. Hver profil har egne
+  indstillinger og egen Live TV; bibliotek, Fortsæt, set-historik og addons
+  hentes igen fra kontoen for den valgte profil. Appen gemmer valget, lukker
+  afspilleren og genindlæser indholdet. Lokale mellemlagrede data ryddes ved
+  skiftet, så den nye profil ikke arver den gamle profils data.
+  PIN-kodebeskyttede profiler spørger endnu ikke om PIN.
 - **Floppy**: forbind til en selvhostet Floppy-server med server-URL og app-token under Indstillinger → Tjenester. Når du er forbundet, viser kortet et grønt "Forbundet"-mærke, serveren og en grøn synkroniseringsstatus; Forbind-formularen skjules. Afspilning og manuelle set-markeringer sendes til Floppy, og Floppy-set-status og fremskridt vises i Fortsæt og på plakater. Synkroniserer automatisk hvert minut; "Synkroniser nu" henter straks.
 - **Trakt**: forbind din egen Trakt API-app (Client ID, Client Secret og valgfri Redirect URI) under Indstillinger → Tjenester. Appen viser en kode og åbner trakt.tv/activate i browseren; godkender du koden, forbindes kontoen. Mens du er forbundet, kan du slå til og fra: "Scrobble under afspilning" (start, pause og stop sendes til Trakt), "Synkroniser set-historik" (set-status hentes fra Trakt, og dine markeringer og automatiske markeringer sendes tilbage) og "Synkroniser positioner i Fortsæt" (Trakt-afspilningspositioner vises i Fortsæt). "Synkroniser nu" henter straks, og appen synkroniserer automatisk hvert minut. Konto, token og synk-tilstand gemmes pr. profil; "Afbryd" logger ud og tilbagekalder tokenet.
 - **Simkl**: forbind med din egen Simkl Client ID under Indstillinger → Tjenester. Appen viser en PIN-kode og åbner simkl.com/pin; godkender du koden, forbindes kontoen. Samme tre kontakter som Trakt: scrobble under afspilning, set-historik og positioner i Fortsæt. Synkroniserer automatisk hvert minut, og "Synkroniser nu" henter straks.
 - **Systembakke (Windows)**: slå "Ikon i systembakken" til under Indstillinger → System for at få et ikon i systembakken; så minimerer appen til systembakken. Slå "Luk til systembakken" til for også at skjule appen ved Luk. Venstreklik på ikonet åbner vinduet, og højreklik giver "Åbn Nuvio-rust" og "Afslut". Starter du appen igen fra proceslinje-linket eller skrivebordsgenvejen, mens den ligger i systembakken, kommer det kørende vindue frem i forgrunden.
 - **Sprog**: dansk og engelsk. Dansk er standard. I dansk UI har Cinemeta-katalogerne danske navne (fx "Populært · Film"), og film- og seriebeskrivelser er danske: først fra dansk Wikipedia, ellers automatisk oversat fra engelsk. Afsnitsbeskrivelser bliver også oversat til dansk, når en sæson vises.
 - **Crash-log**: panics og hændelser skrives til `crash.log`.
+
+## Nuvio TV (Android TV)
+
+`apps/nuvio-desktop` indeholder også en TV-app til Android TV. Den bruger samme
+backend og samme `DesktopSettings` som desktop-appen og har sin egen
+fjernbetjenings-UI i `ui-tv/app.slint`.
+
+- **Login**: officiel server eller privat Nuvio-server (skriv serverens URL, så
+  finder appen backend og nøgle), e-mail/adgangskode, opret konto og gæst.
+- **Sider**: Hjem, Fortsæt, Søg, Bibliotek, Addons, Detaljer og Streams.
+  Venstre bjælke skifter side; OK vælger, Tilbage går tilbage.
+- **Profiler**: har kontoen flere Nuvio-profiler, viser TV-appen en
+  profilvælger ved start. Under Indstillinger → System → «Skift profil…» kan
+  du altid skifte profil. Hver profil har egne indstillinger og henter sit
+  eget bibliotek, Fortsæt, set-historik og addons fra kontoen.
+  PIN-kodebeskyttede profiler spørger endnu ikke om PIN.
+- **Indstillinger**: samme syv sektioner og tekster som desktop (Udseende og
+  sprog, Afspilning, Undertekster, Afsnit og spring, Hjem og kalender,
+  Tjenester, System). Mus- og Windows-valg (systembakke, skjul mus, kontrolbar,
+  GPU-adapter, ekstern mpv) findes ikke på TV, og Trakt/Simkl-forbindelse er
+  ikke med endnu.
+- **Afspiller**: på Android TV åbner Streams den indbyggede afspiller, som
+  bruger systemets MediaPlayer til direkte http(s)-streams med headere
+  (OK = pause/spil, venstre/højre = spol 10 s, Tilbage = stop). Magnetlinks og
+  torrents virker ikke, og TV-afspilleren gemmer endnu ikke fremskridt til
+  Fortsæt.
+- **Preview på Windows**: `cargo run --release -p nuvio-desktop --bin nuvio-tv`
+  (bruger en mappe i temp, så desktop-appens data ikke røres). Dobbelklik
+  `apps/nuvio-desktop/tv-preview.cmd` (eller kør `cargo run --release -p
+  nuvio-desktop --bin nuvio-tv -- --demo`) for at starte i **demotilstand**
+  med eksempeldata uden login og server: Hjem, Fortsæt, Søg (prøv fx «nord»
+  eller «serie»), Bibliotek, Addons, Detaljer, Streams, Profiler (tre
+  eksempelprofiler) og alle indstillinger kan ses med piletaster, OK og
+  Tilbage. Demotilstanden bruger en midlertidig database i temp: valg af
+  demo-profil, indstillinger og skift/fjern af demo-addons virker, men kun
+  der. Server-, login-, log ud- og tilføj/opdater-addon-handlinger er slået
+  fra med en besked. Sæt `NUVIO_TV_DEMO_PAGE` til fx `profiles`, `settings`,
+  `search`, `detail` eller `streams` for at starte direkte på den side.
+
+### Installér på Android TV
+
+Den letteste vej er at bruge **Downloader** på TV'et (hentes i Google Play på
+TV'et). Åbn Downloader, skriv adressen til APK'en fra GitHub-releases (samme
+release som Windows-filerne):
+
+`https://github.com/cronner/nuvio-rust/releases/latest`
+
+Åbn den nyeste release, vælg `Nuvio-TV-<version>-android-tv-arm64.apk`, og
+tillad installation fra ukendte kilder, når TV'et spørger. Afviser TV'et
+opdateringen på grund af en anden signeringsnøgle, så afinstaller den gamle app
+først.
+
+Har du adb på en pc på samme netværk, kan du i stedet slå netværksfejlfinding
+til på TV'et og køre (på Android 11+ skal du først parre med
+`adb pair <tv-ip>:<port>` med koden fra TV'et):
+
+```bash
+adb connect <tv-ip>:5555
+adb install Nuvio-TV-<version>-android-tv-arm64.apk
+```
+
+APK'en bygges med scriptet `android-tv/build-apk.sh` (Git Bash; kræver JDK 17,
+Android SDK med platform 35, build-tools 35, NDK 29, cmake 3.22.1 og
+`rustup target add aarch64-linux-android`). Release-workflowet bygger den
+automatisk ved hver ny release og lægger den på samme GitHub-release som
+Windows-filerne.
+
+```bash
+export JAVA_HOME=/sti/til/jdk-17
+export ANDROID_HOME=/sti/til/android-sdk
+bash apps/nuvio-desktop/android-tv/build-apk.sh
+```
+
+Scriptet bygger `.so` med cargo, kompilerer Java-kilderne og ressourcerne og
+signerer APK'en med den faste debug-nøgle i `android-tv/debug.keystore` (kan
+overstyres med `NUVIO_TV_KEYSTORE`). Resultatet er `target/nuvio-tv-<version>.apk`.
+Manifest, Java-kilder og ressourcer ligger i `android-tv/` (`MainActivity` er en
+`NativeActivity`, og `PlayerActivity` er TV-afspilleren).
 
 ## Krav
 
@@ -233,9 +322,9 @@ NUVIO_EMBED_LIBMPV_PATH=C:/sti/libmpv-2.dll cargo build --release -p nuvio-deskt
 
 ## Release
 
-GitHub Actions bygger og pakker automatisk en Windows-zip, en exe og et
-installationsprogram, når du pusher et tag `v<version>`. Workflowet ligger i
-`.github/workflows/release.yml`.
+GitHub Actions bygger og pakker automatisk en Windows-zip, en exe, et
+installationsprogram og Android TV-APK'en, når du pusher et tag `v<version>`.
+Workflowet ligger i `.github/workflows/release.yml`.
 Det tjekker, at tagget passer til versionen i `Cargo.toml`, og bruger afsnittet
 for versionen i `CHANGELOG.md` som release-tekst.
 
@@ -271,7 +360,8 @@ Sådan laver du en release:
 5. Commit og push til `main`.
 6. Opret og push tagget `v<version>`. Workflowet bygger og publicerer releasen
    med `Nuvio-rust-<version>-windows-x64.exe`, `.zip` og
-   `Nuvio-rust-<version>-windows-x64-setup.exe`.
+   `Nuvio-rust-<version>-windows-x64-setup.exe` samt Android TV-APK'en
+   `Nuvio-TV-<version>-android-tv-arm64.apk`.
 7. Ret filstørrelserne i `docs/index.html` til størrelsen på de publicerede
    filer, og push.
 

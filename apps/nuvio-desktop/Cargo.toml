@@ -12,6 +12,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "nuvio-rust"
 path = "src/main.rs"
 
+# Nuvio TV (Android TV) preview til Windows. Den samme TV-UI kører på Android.
+[[bin]]
+name = "nuvio-tv"
+path = "src/tv_main.rs"
+
 [build-dependencies]
 slint-build = "=1.19.1"
 flate2 = "1.1"
@@ -34,3 +39,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 souvlaki = "0.9"
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", features = ["backend-android-activity-06"] }
+jni = "0.22"
+
+# Nuvio TV (Android TV) bygges med `android-tv/build-apk.sh`.

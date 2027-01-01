@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2026.12.8; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2027.1.0; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -54,6 +54,20 @@ cargo build --release -p nuvio-desktop
 - The release build should have no compiler warnings (the build script only
   warns when `libmpv-2.dll` is missing). Do not add new ones.
 - A release build takes about 1 minute when dependencies are cached.
+- Nuvio TV: `cargo build --release -p nuvio-desktop --bin nuvio-tv` (Windows
+  preview) eller `bash apps/nuvio-desktop/android-tv/build-apk.sh` (APK;
+  kræver `JAVA_HOME` til JDK 17+, `ANDROID_HOME` med platform 35,
+  build-tools 35, NDK 29 og cmake 3.22.1 samt
+  `rustup target add aarch64-linux-android`). Scriptet pakker og signerer selv
+  APK'en, fordi cargo-apk2 ikke kan bruge versionsnumre som `2026.12.8`
+  (major > 255 i versionCode). Android-delen er `#[cfg(target_os = "android")]`
+  i `tv.rs`, `src/lib.rs` og `src/player.rs`.
+- Whenever Nuvio-rust gets new features or improvements, always also build the
+  Android TV APK and put it on the same GitHub release. The release workflow
+  does this automatically in the `build-android-tv` job; build locally with
+  `bash apps/nuvio-desktop/android-tv/build-apk.sh`. Keep the signing key in
+  `apps/nuvio-desktop/android-tv/debug.keystore` unchanged so a new APK can
+  update an installed one.
 - Run the tests that cover your change (see below) and one build. Do not run
   the whole test suite or browser/UI automation for a routine change unless
   the change needs it.
@@ -61,7 +75,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 288 unit tests
+cargo test --release --workspace --lib     # 298 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -91,11 +105,17 @@ cargo test --release -p nuvio-desktop tracking     # Trakt/Simkl auth, sync and 
 | `Cargo.toml` / `Cargo.lock` | Workspace members, version, shared dependencies; lockfile is committed |
 | `rust-toolchain.toml` | Pinned MSVC toolchain |
 | `.github/workflows/ci.yml` | Release build on push/PR, fetches libmpv, uploads `nuvio-rust.exe` |
-| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, builds the Inno Setup installer, creates GitHub Release with CHANGELOG notes |
+| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, builds the Inno Setup installer, creates GitHub Release with CHANGELOG notes; `build-android-tv` builds the Android TV APK and attaches it to the same release |
 | `installer/nuvio-rust.iss` | Inno Setup 6 script for the per-user Windows installer (`Nuvio-rust-<version>-windows-x64-setup.exe`) |
 | `apps/nuvio-desktop/Cargo.toml` | App package; `[[bin]] name = "nuvio-rust"`, `[lib] name = "nuvio_desktop_lib"` |
 | `apps/nuvio-desktop/build.rs` | Embeds libmpv (gzip), compiles `ui-native/app.slint`, embeds the Windows icon |
 | `apps/nuvio-desktop/src/main.rs` | Entry point (`nuvio_desktop_lib::run()`) |
+| `apps/nuvio-desktop/src/tv.rs` | Nuvio TV (Android TV) UI: login (officiel/privat server), sider, indstillinger, event-handlere, `android_main` og `launch_player` |
+| `apps/nuvio-desktop/src/tv_settings.rs` | TV-indstillingsskema: syv sektioner, labels/noter, `rows_for`/`set_value` (enhedstests) |
+| `apps/nuvio-desktop/src/tv_main.rs` | Windows-preview af TV-UI'et (`[[bin]] name = "nuvio-tv"`); `--demo`/`NUVIO_TV_DEMO=1` viser eksempeldata uden login/server |
+| `apps/nuvio-desktop/tv-preview.cmd` | Dobbelklik på Windows: starter `target\release\nuvio-tv.exe --demo` (eller `cargo run --release ... -- --demo`) |
+| `apps/nuvio-desktop/ui-tv/app.slint` | TV-UI til fjernbetjening; `build.rs` kompilerer den til `OUT_DIR/tv_ui.rs` |
+| `apps/nuvio-desktop/android-tv/` | Android TV-projekt: `AndroidManifest.xml`, `java/com/nuvio/tv/{MainActivity,PlayerActivity}.java`, `res/` (ikon, banner, tekster, tema), `build-apk.sh` (bygger og signerer APK'en) og `debug.keystore` (fast debug-signeringsnøgle) |
 | `apps/nuvio-desktop/src/lib.rs` | Backend: auth, Supabase, addons, catalogs, streams, commands, `launch_mpv_external`, `list_gpu_adapters`; `run()` only forwards to `ui_native::run()` |
 | `apps/nuvio-desktop/src/ui_native.rs` | Native UI glue and real startup (`ui_native::run()`): state (`Ctl`), labels (`L`), views, adaptive tick timer (33 ms busy / 200 ms idle, woken by `UiSender` and `bridge.rs`), Slint callbacks, `guard(...)` |
 | `apps/nuvio-desktop/src/ui_native_win.rs` | Win32 FFI: hosts the mpv child window, hooks mouse/keys/wheel, geometry, system tray icon and menu, `local_date_at` (`SystemTimeToTzSpecificLocalTime`) |
@@ -127,7 +147,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2026.12.8; `docs/site.js` replaces them
+links, sizes, version and date for 2027.1.0; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -177,6 +197,37 @@ in step with user-facing changes.
   (`gpu_adapter`, `cache_mb`, `readahead_secs`, `upscale`, `svp`, …) and many
   UI options. Read with `load_settings_inner`, save through the `Ctl` helpers
   (for example `save_playback_edit`), never by direct SQL from the app.
+- Profiles: `profiles` / `list_json` holds the Nuvio profiles pulled by
+  `pull_profiles` at sign-in and refreshed at startup in `get_auth_status`
+  (a non-empty list replaces the cache via `adopt_pulled_profiles`, so new
+  profiles from another device show up; `AuthStatusResponse.profiles`); `profiles` /
+  `active_index` is the active profile. `select_profile(state, profile_index)`
+  validates the index (`set_active_profile`) and returns a local
+  `AuthStatusResponse` from `auth_status_from_kv` without network calls.
+  Windows (`Ctl::pick_profile` -> `apply_profile_login`) and TV
+  (`Tvm::activate_profile`) reload every per-profile part after a switch:
+  settings, language/theme, account card, Floppy/Trakt/Simkl state, Home,
+  Continue, library, watched, Live TV and addons. On a real switch
+  `select_profile` calls `clear_local_profile_cache`: the shared local cache
+  keys (`watched/keys_json`, `watched/times_json`, `library/items_json`,
+  `watch_progress/entries_json`, `addons/installed_json`) are removed so the
+  new profile's cloud pulls start clean instead of uploading the old
+  profile's data; pending sync rows stay per profile. Windows guards async
+  results with `Ctl.profile_epoch` (`HomeAck`, `WatchedKeys`,
+  `LibraryPulled`, `Addons`) and bumps `home_catalog_gen`; TV uses
+  `Tvm.profile_gen` for `HomeStarted`, `ContinueStarted`, `ProfileLibrary`,
+  `ProfileAddons` and `ProfileWatched`, pulls library, cloud addons and
+  watched keys in `spawn_profile_sync`, starts Continue after watched keys
+  and restarts Home when cloud addons arrive. Backend pulls also skip local
+  writes when the active profile changed while the request was in flight.
+  Profile PINs (`NuvioProfile.pin_enabled`) are not prompted yet. The Windows
+  player closes first so progress saves to the old profile. Windows shows the
+  switcher in a sidebar popup above the account card (when profiles > 0; with
+  one profile it still shows the profile and Kontoindstillinger) and
+  as chips in the Settings → System account card (when profiles > 1). TV has the `PAGE_PROFILES`
+  list page: shown at startup when profiles > 1, and opened by Settings →
+  System → "Skift profil…" (that row is hidden when there is only one
+  profile).
 - Addons: `addons` / `installed_json` is a JSON array of
   `{manifest_url, manifest, enabled}`; manifests are cached in
   `addon_manifests_cache` keyed by manifest URL.
@@ -708,8 +759,9 @@ in step with user-facing changes.
   `cross-axis-alignment: center;` (`alignment` only controls the horizontal
   axis), or the fixed-height logo circle and trailing icon stick to the top
   edge. Clicking the card never signs out: it calls `open-account`, which
-  sets `settings-section = "system"` and navigates to page 6, so the account
-  card under Indstillinger → System opens. The trailing icon is
+  opens the quick profile picker when there are profiles, and otherwise sets
+  `settings-section = "system"` and navigates to page 6 (the account card
+  under Indstillinger → System). The trailing icon is
   `Ico.chevron-right`. Indstillinger → System → Konto has the account
   buttons: white "Log ind" (`L.btn-sign-in`) for guests (calls `sign-out`,
   which clears the guest state and shows the login page) and red "Log ud"

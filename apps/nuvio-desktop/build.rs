@@ -56,6 +56,22 @@ fn main() {
     slint_build::compile_with_config("ui-native/app.slint", config)
         .expect("Failed to compile Slint UI");
 
+    // Nuvio TV (Android TV) har sin egen Slint-UI. Den kompileres til sin egen
+    // fil, så desktop-vinduet og TV-vinduet beholder hver sine typer.
+    let tv_input = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"))
+        .join("ui-tv")
+        .join("app.slint");
+    let tv_output = out_dir.join("tv_ui.rs");
+    let tv_inputs = slint_build::compile_with_output_path(
+        &tv_input,
+        &tv_output,
+        slint_build::CompilerConfiguration::new().with_style("fluent-dark".into()),
+    )
+    .expect("Failed to compile TV Slint UI");
+    for path in tv_inputs {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
     if target_os == "windows" && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         embed_windows_icon(&out_dir);
     }

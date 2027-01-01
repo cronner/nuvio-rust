@@ -329,7 +329,7 @@ enum Msg {
     Auth(Result<crate::AuthStatusResponse, String>),
     SignOut(Result<(), String>),
     ServerSaved(Result<(), String>),
-    HomeAck(Result<crate::HomeCatalogStartAck, String>),
+    HomeAck(u64, Result<crate::HomeCatalogStartAck, String>),
     Calendar {
         run_id: u64,
         result: Result<crate::CalendarPayload, String>,
@@ -363,7 +363,7 @@ enum Msg {
         episode: i32,
         result: Result<Value, String>,
     },
-    WatchedKeys(Result<Vec<String>, String>),
+    WatchedKeys(u64, Result<Vec<String>, String>),
     WatchedToggled(Result<bool, String>),
     FloppyConnected(Result<FloppyConnectionSummary, String>),
     FloppySynced(Result<crate::floppy::FloppySyncSummary, String>),
@@ -373,10 +373,10 @@ enum Msg {
     SimklAuthStarted(u64, Result<crate::tracking::SimklPinStart, String>),
     SimklAuthDone(u64, Result<String, String>),
     TrackingSynced(Result<crate::tracking::TrackingSyncSummary, String>),
-    LibraryPulled(Result<Vec<Value>, String>),
+    LibraryPulled(u64, Result<Vec<Value>, String>),
     LibraryToggled(String, Result<bool, String>),
     ContinueAction(Result<(), String>),
-    Addons(Result<Vec<crate::StoredAddon>, String>),
+    Addons(u64, Result<Vec<crate::StoredAddon>, String>),
     AddonAdded(Result<Vec<crate::StoredAddon>, String>),
     AddonSubs {
         generation: u64,
@@ -1941,6 +1941,46 @@ fn update_cue_model(model: &VecModel<CueItem>, items: Vec<CueItem>) -> bool {
 /// written (`set_row_data`, `insert`, `remove`). Lists that grow while the
 /// user watches (Sources rows, stream cards) therefore keep the existing row
 /// items and the scroll position instead of resetting the whole repeater.
+fn profile_display_name(p: &crate::NuvioProfile, lang_en: bool) -> String {
+    let name = p.name.trim();
+    if name.is_empty() {
+        if lang_en {
+            format!("Profile {}", p.profile_index)
+        } else {
+            format!("Profil {}", p.profile_index)
+        }
+    } else {
+        name.to_string()
+    }
+}
+
+fn profile_initial(name: &str) -> String {
+    name.chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn profile_tint(hex: &str) -> slint::Color {
+    let fallback = slint::Color::from_rgb_u8(0x1E, 0x88, 0xE5);
+    let h = hex.trim().trim_start_matches('#');
+    if !h.is_ascii() {
+        return fallback;
+    }
+    let parse = |s: &str| u8::from_str_radix(s, 16).ok();
+    match h.len() {
+        6 => match (parse(&h[0..2]), parse(&h[2..4]), parse(&h[4..6])) {
+            (Some(r), Some(g), Some(b)) => slint::Color::from_rgb_u8(r, g, b),
+            _ => fallback,
+        },
+        3 => match (parse(&h[0..1]), parse(&h[1..2]), parse(&h[2..3])) {
+            (Some(r), Some(g), Some(b)) => slint::Color::from_rgb_u8(r * 17, g * 17, b * 17),
+            _ => fallback,
+        },
+        _ => fallback,
+    }
+}
+
 fn sync_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, items: Vec<T>) {
     let old_len = model.row_count();
     let new_len = items.len();
@@ -3624,6 +3664,10 @@ fn apply_labels(app: &AppWindow, en: bool) {
         "Are you sure you want to sign out?",
     ));
     l.set_signing_out(t("Logger ud…", "Signing out…"));
+    l.set_switch_profile(t("Skift profil", "Switch profile"));
+    l.set_account_settings(t("Kontoindstillinger", "Account settings"));
+    l.set_profile_active(t("Aktiv", "Active"));
+    l.set_settings_profile(t("Profil", "Profile"));
     l.set_home_title(t("Hjem", "Home"));
     l.set_refresh(t("Opdater", "Refresh"));
     l.set_home_continue(t("Fortsæt", "Continue watching"));
@@ -4191,6 +4235,11 @@ struct Ctl {
     account_profile: String,
     account_label: String,
     account_text: String,
+    profiles: Vec<crate::NuvioProfile>,
+    active_profile_index: i32,
+    /// Increases on every profile switch or sign-out. Async results from an
+    /// older profile are dropped so they cannot overwrite the new profile.
+    profile_epoch: u64,
     // login page messages (re-rendered when the language changes)
     login_error_src: Option<LoginErr>,
     login_status_src: Option<LoginStatus>,
@@ -4870,6 +4919,137 @@ impl Ctl {
         self.app.set_account_text(shared(&self.account_text));
     }
 
+    /// Publishes the profile list to the sidebar menu and the account card.
+    fn publish_profiles(&mut self) {
+        let lang_en = self.lang_en;
+        let active = self.active_profile_index;
+        let items: Vec<ProfileItem> = self
+            .profiles
+            .iter()
+            .map(|p| {
+                let name = profile_display_name(p, lang_en);
+                ProfileItem {
+                    index: p.profile_index,
+                    name: shared(&name),
+                    initial: shared(&profile_initial(&name)),
+                    tint: profile_tint(&p.avatar_color_hex),
+                    active: p.profile_index == active,
+                }
+            })
+            .collect();
+        self.app.set_profiles(model_rc(items));
+    }
+
+    /// Switches profile and reloads every per-profile part of the UI. The
+    /// player is closed first so progress is saved to the old profile.
+    fn pick_profile(&mut self, index: i32) {
+        self.app.set_profile_menu_open(false);
+        if index == self.active_profile_index {
+            return;
+        }
+        if !self.profiles.iter().any(|p| p.profile_index == index) {
+            let msg = self.t("Profilen findes ikke.", "The profile does not exist.");
+            self.app.set_settings_status(shared(&msg));
+            return;
+        }
+        if self.player_active {
+            self.close_player();
+        }
+        match crate::select_profile(crate::bridge::app_state(), index) {
+            Ok(st) => {
+                self.apply_profile_login(&st, true);
+                let msg = self.t("Profil skiftet.", "Profile switched.");
+                self.app.set_settings_status(shared(&msg));
+            }
+            Err(e) => {
+                let msg = self.err(&e);
+                self.app.set_settings_status(shared(&msg));
+            }
+        }
+    }
+
+    /// Applies the signed-in or guest profile state: account card, profile
+    /// list, per-profile settings and services, then reloads Home, Continue,
+    /// watched keys, library and addons. `reset_first` clears all old profile
+    /// data first (used by a profile switch).
+    fn apply_profile_login(&mut self, st: &crate::AuthStatusResponse, reset_first: bool) {
+        if reset_first {
+            self.reset_session_data();
+        }
+        self.profiles = st.profiles.clone();
+        self.active_profile_index = st.active_profile_index;
+        self.publish_profiles();
+        let profile_name = st
+            .profiles
+            .iter()
+            .find(|p| p.profile_index == st.active_profile_index)
+            .map(|p| p.name.trim().to_string())
+            .unwrap_or_default();
+        self.account_email = st.email.clone();
+        self.account_is_guest = st.is_guest;
+        self.account_connected = st.signed_in;
+        self.account_profile = profile_name;
+        // The active profile may use another language, theme or playback setup.
+        let settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
+        let lang_en = settings.app_language.eq_ignore_ascii_case("en");
+        if lang_en != self.lang_en {
+            self.lang_en = lang_en;
+            self.apply_all_labels();
+        }
+        self.update_account_label();
+        self.app.set_account_lang(shared(if self.lang_en { "en" } else { "da" }));
+        self.fill_settings();
+        // The active profile may have its own Floppy settings.
+        self.floppy_last_auto_ms = 0;
+        self.floppy_syncing = false;
+        self.app.set_floppy_busy(false);
+        let floppy_ok = crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv);
+        self.app.set_floppy_connected(floppy_ok);
+        self.floppy_status_src = None;
+        self.floppy_conn_diag = None;
+        self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
+        self.render_floppy_status();
+        // The active profile may have its own Trakt/Simkl login.
+        self.tracking_cancel
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tracking_gen = self
+            .tracking_cancel
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.tracking_syncing = false;
+        self.track_play = None;
+        self.tracking_last_auto_ms = 0;
+        self.trakt_status_src = None;
+        self.simkl_status_src = None;
+        self.render_tracking_status();
+        if st.signed_in
+            && let Some(uid) = st.user_id.as_deref()
+        {
+            let state = crate::bridge::state_ref();
+            crate::ensure_sync_account(&state.kv, uid);
+        }
+        // The active profile has its own Kalender sources, progress, Live TV,
+        // watched keys, library and addons.
+        let cal_settings = crate::load_settings_inner(&crate::bridge::state_ref().kv);
+        self.apply_calendar_settings(&cal_settings);
+        self.apply_specials_setting(&cal_settings);
+        self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
+        self.clear_calendar();
+        self.reset_live_state();
+        self.enter_page(PAGE_HOME);
+        if !self.home_loading {
+            self.load_home(false);
+        }
+        self.spawn_load_watched();
+        self.load_library();
+        if let Ok(list) = crate::list_addons(crate::bridge::app_state()) {
+            self.set_addons(list);
+        }
+        if st.signed_in {
+            self.spawn_cloud_addons_pull();
+        }
+        self.reload_search_history();
+    }
+
     fn apply_all_labels(&mut self) {
         apply_labels(&self.app, self.lang_en);
         win::set_tray_lang(self.lang_en);
@@ -5466,9 +5646,10 @@ impl Ctl {
             let state = crate::bridge::app_state();
             let tx = self.tx.clone();
             let force_arg = if force { Some(true) } else { Some(false) };
+            let epoch = self.profile_epoch;
             self.rt.spawn(async move {
                 let res = crate::start_home_catalogs(app, state, force_arg).await;
-                let _ = tx.send(Msg::HomeAck(res));
+                let _ = tx.send(Msg::HomeAck(epoch, res));
             });
         }
     }
@@ -7632,6 +7813,16 @@ impl Ctl {
     }
 
     fn reset_session_data(&mut self) {
+        self.profile_epoch = self.profile_epoch.wrapping_add(1);
+        crate::bridge::state_ref()
+            .home_catalog_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.stop_history_backfill();
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.search_query_active.clear();
+        self.search_sections_seen = 0;
+        self.search_status.clear();
+        self.app.set_search_status(shared(""));
         self.home_sections.clear();
         self.home_loading = false;
         self.home_loaded = false;
@@ -7682,6 +7873,10 @@ impl Ctl {
         self.app.set_account_server(shared(""));
         self.app.set_account_label(shared(""));
         self.app.set_account_text(shared(""));
+        self.profiles.clear();
+        self.active_profile_index = 0;
+        self.publish_profiles();
+        self.app.set_profile_menu_open(false);
         self.floppy_play = None;
         self.track_play = None;
         self.tracking_cancel
@@ -7709,68 +7904,7 @@ impl Ctl {
                 if st.signed_in || st.is_guest {
                     self.login_error_src = None;
                     self.app.set_login_error(shared(""));
-                    let profile_name = st
-                        .profiles
-                        .iter()
-                        .find(|p| p.profile_index == st.active_profile_index)
-                        .map(|p| p.name.trim().to_string())
-                        .unwrap_or_default();
-                    self.account_email = st.email.clone();
-                    self.account_is_guest = st.is_guest;
-                    self.account_connected = st.signed_in;
-                    self.account_profile = profile_name;
-                    self.update_account_label();
-                    self.app.set_account_lang(shared(if self.lang_en { "en" } else { "da" }));
-                    // The active profile may have its own Floppy settings.
-                    self.floppy_last_auto_ms = 0;
-                    self.floppy_syncing = false;
-                    self.app.set_floppy_busy(false);
-                    let floppy_ok =
-                        crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv);
-                    self.app.set_floppy_connected(floppy_ok);
-                    self.floppy_status_src = None;
-                    self.floppy_conn_diag = None;
-                    self.floppy_diag_gen = self.floppy_diag_gen.wrapping_add(1);
-                    self.render_floppy_status();
-                    // The active profile may have its own Trakt/Simkl login.
-                    self.tracking_cancel
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.tracking_gen = self
-                        .tracking_cancel
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    self.tracking_syncing = false;
-                    self.track_play = None;
-                    self.tracking_last_auto_ms = 0;
-                    self.trakt_status_src = None;
-                    self.simkl_status_src = None;
-                    self.render_tracking_status();
-                    if st.signed_in
-                        && let Some(uid) = st.user_id.as_deref()
-                    {
-                        let state = crate::bridge::state_ref();
-                        crate::ensure_sync_account(&state.kv, uid);
-                    }
-                    // The active profile may have its own Kalender sources.
-                    let cal_settings =
-                        crate::load_settings_inner(&crate::bridge::state_ref().kv);
-                    self.apply_calendar_settings(&cal_settings);
-                    self.apply_specials_setting(&cal_settings);
-                    self.progress = crate::load_local_progress_inner(&crate::bridge::state_ref().kv);
-                    self.clear_calendar();
-                    self.reset_live_state();
-                    self.enter_page(PAGE_HOME);
-                    if !self.home_loading {
-                        self.load_home(false);
-                    }
-                    self.spawn_load_watched();
-                    self.load_library();
-                    if st.signed_in {
-                        let state = crate::bridge::app_state();
-                        if let Ok(list) = crate::list_addons(state) {
-                            self.set_addons(list);
-                        }
-                        self.spawn_cloud_addons_pull();
-                    }
+                    self.apply_profile_login(&st, false);
                 } else {
                     self.reset_session_data();
                     self.page = PAGE_LOGIN;
@@ -7964,18 +8098,20 @@ impl Ctl {
     fn spawn_load_watched(&mut self) {
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
+        let epoch = self.profile_epoch;
         self.rt.spawn(async move {
             let res = crate::list_watched_keys(state).await;
-            let _ = tx.send(Msg::WatchedKeys(res));
+            let _ = tx.send(Msg::WatchedKeys(epoch, res));
         });
     }
 
     fn spawn_cloud_addons_pull(&mut self) {
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
+        let epoch = self.profile_epoch;
         self.rt.spawn(async move {
             if let Ok(Some(list)) = crate::sync_addons_from_cloud(state).await {
-                let _ = tx.send(Msg::Addons(Ok(list)));
+                let _ = tx.send(Msg::Addons(epoch, Ok(list)));
             }
         });
     }
@@ -8476,9 +8612,10 @@ impl Ctl {
         self.app.set_library_status(shared(""));
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
+        let epoch = self.profile_epoch;
         self.rt.spawn(async move {
             let res = crate::pull_account_library(state).await;
-            let _ = tx.send(Msg::LibraryPulled(res));
+            let _ = tx.send(Msg::LibraryPulled(epoch, res));
         });
     }
 
@@ -15747,11 +15884,12 @@ impl Ctl {
         let state = crate::bridge::app_state();
         let tx = self.tx.clone();
         let url = url.to_string();
+        let epoch = self.profile_epoch;
         self.addons_status = self.t("Opdaterer…", "Refreshing…");
         self.app.set_addons_status(shared(&self.addons_status));
         self.rt.spawn(async move {
             let res = crate::refresh_addon(state, url).await;
-            let _ = tx.send(Msg::Addons(res));
+            let _ = tx.send(Msg::Addons(epoch, res));
         });
     }
 
@@ -15991,7 +16129,11 @@ impl Ctl {
                     self.render_login_error();
                 }
             },
-            Msg::HomeAck(res) => self.on_home_ack(res),
+            Msg::HomeAck(epoch, res) => {
+                if epoch == self.profile_epoch {
+                    self.on_home_ack(res);
+                }
+            }
             Msg::Calendar { run_id, result } => self.on_calendar(run_id, result),
             Msg::LiveLoaded { run_id, result } => self.on_live_loaded(run_id, result),
             Msg::LiveGuide { run_id, result } => self.on_live_guide(run_id, result),
@@ -16018,7 +16160,11 @@ impl Ctl {
                 episode,
                 result,
             } => self.on_next_ep_meta(content_id, season, episode, result),
-            Msg::WatchedKeys(res) => self.on_watched_keys(res),
+            Msg::WatchedKeys(epoch, res) => {
+                if epoch == self.profile_epoch {
+                    self.on_watched_keys(res);
+                }
+            }
             Msg::WatchedToggled(res) => self.on_watched_toggled(res),
             Msg::FloppyConnected(res) => self.on_floppy_connected(res),
             Msg::FloppySynced(res) => self.on_floppy_synced(res),
@@ -16032,10 +16178,18 @@ impl Ctl {
             }
             Msg::SimklAuthDone(generation, res) => self.on_simkl_auth_done(generation, res),
             Msg::TrackingSynced(res) => self.on_tracking_synced(res),
-            Msg::LibraryPulled(res) => self.on_library_pulled(res),
+            Msg::LibraryPulled(epoch, res) => {
+                if epoch == self.profile_epoch {
+                    self.on_library_pulled(res);
+                }
+            }
             Msg::LibraryToggled(id, res) => self.on_library_toggled(id, res),
             Msg::ContinueAction(res) => self.on_continue_action(res),
-            Msg::Addons(res) => self.on_addons(res, false),
+            Msg::Addons(epoch, res) => {
+                if epoch == self.profile_epoch {
+                    self.on_addons(res, false);
+                }
+            }
             Msg::AddonAdded(res) => self.on_addons(res, true),
             Msg::AddonSubs { generation, result } => {
                 if generation == self.subs_gen && self.player_active {
@@ -16535,6 +16689,9 @@ pub fn run() {
         account_profile: String::new(),
         account_label: String::new(),
         account_text: String::new(),
+        profiles: Vec::new(),
+        active_profile_index: 0,
+        profile_epoch: 0,
         login_error_src: None,
         login_status_src: None,
         update_info: None,
@@ -16833,6 +16990,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_sign_out(move || {
             guard(|| c.borrow_mut().do_sign_out());
+        });
+        let c = ctl.clone();
+        app.on_profile_picked(move |index| {
+            guard(|| c.borrow_mut().pick_profile(index));
         });
         let c = ctl.clone();
         app.on_home_refresh(move || {

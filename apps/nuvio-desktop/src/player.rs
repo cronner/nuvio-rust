@@ -1067,6 +1067,7 @@ struct ActiveSession {
     overlay_shared: Arc<LinuxOverlayShared>,
     #[cfg(target_os = "linux")]
     overlay_handle: Option<LinuxOverlayHandle>,
+    #[cfg(not(target_os = "android"))]
     media: Option<Arc<Mutex<crate::media_controls::MediaHandle>>>,
     event_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1367,6 +1368,7 @@ impl EmbeddedPlayer {
         // Windows mediekontroller: medietaster (play/pause) gaar til mpv.
         // Sessionen slaaes op under laasen, saa en medietast efter stop() ikke
         // kan ramme et frigivet mpv-haandtag.
+        #[cfg(not(target_os = "android"))]
         let media = {
             let api_cb = api.clone();
             let ended_cb = Arc::clone(&ended_flag);
@@ -1474,6 +1476,7 @@ impl EmbeddedPlayer {
             overlay_shared,
             #[cfg(target_os = "linux")]
             overlay_handle,
+            #[cfg(not(target_os = "android"))]
             media: media.as_ref().map(Arc::clone),
             event_thread: None,
         });
@@ -1483,11 +1486,14 @@ impl EmbeddedPlayer {
         let api_evt = api.clone();
         let handle_addr_evt = handle as usize;
         let upscale_plan = options.upscale;
+        #[cfg(not(target_os = "android"))]
         let media_cb = media.clone();
         let evt_jh = std::thread::spawn(move || {
             const CONTINUOUS_EMIT_INTERVAL: std::time::Duration =
                 std::time::Duration::from_millis(200);
+            #[cfg(not(target_os = "android"))]
             let mut last_media_playing: Option<bool> = None;
+            #[cfg(not(target_os = "android"))]
             let mut last_media_update: Option<std::time::Instant> = None;
             let mut cached = CachedPlayerState {
                 position_secs: start_position(start_secs),
@@ -1747,6 +1753,7 @@ impl EmbeddedPlayer {
 
                     }
 
+                    #[cfg(not(target_os = "android"))]
                     if let Some(ref media_arc) = media_cb {
                         let playing = !payload.paused && !payload.ended;
                         let changed = last_media_playing != Some(playing);
@@ -1774,13 +1781,18 @@ impl EmbeddedPlayer {
 
     /// Opdaterer titel og undertitel i Windows' medieoverlay og mediemenu.
     pub fn set_media_metadata(&self, title: &str, artist: &str) {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sess) = guard.as_ref()
-            && let Some(ref media_arc) = sess.media
-            && let Ok(mut media) = media_arc.lock()
+        #[cfg(not(target_os = "android"))]
         {
-            media.set_metadata(title, artist);
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sess) = guard.as_ref()
+                && let Some(ref media_arc) = sess.media
+                && let Ok(mut media) = media_arc.lock()
+            {
+                media.set_metadata(title, artist);
+            }
         }
+        #[cfg(target_os = "android")]
+        let _ = (title, artist);
     }
 
     /// Gives keyboard focus back to the video surface (the main window hosts the video).
@@ -1999,6 +2011,7 @@ impl EmbeddedPlayer {
         let taken = self.session.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut sess) = taken {
             sess.stop_flag.store(true, Ordering::SeqCst);
+            #[cfg(not(target_os = "android"))]
             if let Some(ref media_arc) = sess.media
                 && let Ok(mut media) = media_arc.lock()
             {

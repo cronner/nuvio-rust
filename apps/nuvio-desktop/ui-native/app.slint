@@ -39,6 +39,15 @@ export struct ContinueItem {
     badge-tone: int,
 }
 
+// One profile in the sidebar profile switcher and in the account card.
+export struct ProfileItem {
+    index: int,
+    name: string,
+    initial: string,
+    tint: color,
+    active: bool,
+}
+
 // One day cell in the Kalender month grid.
 export struct CalendarCell {
     day: string,
@@ -338,6 +347,10 @@ export global L {
     in property <string> sign-out: "";
     in property <string> sign-out-confirm: "";
     in property <string> signing-out: "";
+    in property <string> switch-profile: "";
+    in property <string> account-settings: "";
+    in property <string> profile-active: "";
+    in property <string> settings-profile: "";
     // Home
     in property <string> home-title: "";
     in property <string> refresh: "";
@@ -3486,6 +3499,7 @@ component SettingsView inherits Rectangle {
     in property <string> account-text;
     in property <bool> account-connected;
     in property <string> account-server;
+    in property <[ProfileItem]> profiles;
     in property <string> version-text;
     in property <bool> is-guest: true;
     in property <string> lang-da-label;
@@ -3685,6 +3699,7 @@ component SettingsView inherits Rectangle {
     callback trakt-disconnect();
     callback simkl-disconnect();
     callback sign-out();
+    callback profile-picked(int);
     callback open-addons();
     in property <[HomeLayoutItem]> home-layout;
     callback home-layout-move(string, int);
@@ -6620,6 +6635,28 @@ component SettingsView inherits Rectangle {
                                     font-size: 14px;
                                     horizontal-alignment: left;
                                 }
+                                // Profile switcher: one click switches profile and
+                                // reloads settings, library, Continue and addons.
+                                if (root.profiles.length > 1) : VerticalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: L.settings-profile;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: left;
+                                    }
+                                    FlexboxLayout {
+                                        spacing: 8px;
+                                        flex-wrap: FlexboxLayoutWrap.wrap;
+                                        for p in root.profiles : ChoiceChip {
+                                            text: p.name;
+                                            active: p.active;
+                                            min-w: 110px;
+                                            clicked => { root.profile-picked(p.index); }
+                                        }
+                                    }
+                                }
                                 if (root.account-connected && root.account-server != "") : Rectangle {
                                     background: rgba(111, 227, 161, 0.06);
                                     border-radius: Theme.radius-control;
@@ -8382,9 +8419,10 @@ component AppSidebar inherits Rectangle {
             clicked => { root.navigate(6); }
         }
         Rectangle { vertical-stretch: 1; }
-        // Account card = button: click opens Settings → System (the Konto
-        // card), where you sign in or out; the card never signs out by
-        // itself. Same 46 px height and radius as NavButton. One layout for
+        // Account card = button: click opens the quick profile picker with
+        // Kontoindstillinger, or Settings → System when there are no
+        // profiles; the card never signs out by itself. Same 46 px height and
+        // radius as NavButton. One layout for
         // both states: the logo circle keeps its place in the 68 px rail and
         // the label + chevron appear to the right when the sidebar opens.
         Rectangle {
@@ -8464,6 +8502,8 @@ export component AppWindow inherits Window {
     in-out property <string> addon-url;
     in property <string> account-label;
     in property <string> account-lang;
+    in property <[ProfileItem]> profiles;
+    in-out property <bool> profile-menu-open: false;
     in property <bool> is-guest: true;
     in-out property <bool> sign-out-busy: false;
     in property <string> description-lang: "da";
@@ -8696,6 +8736,7 @@ export component AppWindow inherits Window {
     callback reset-server();
     callback lang-toggle();
     callback sign-out();
+    callback profile-picked(int);
     callback home-refresh();
     callback home-cols-changed(int);
     callback continue-refresh();
@@ -8826,6 +8867,10 @@ export component AppWindow inherits Window {
         height: 0;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
+                if (root.profile-menu-open) {
+                    root.profile-menu-open = false;
+                    return accept;
+                }
                 root.escape-pressed();
                 return accept;
             }
@@ -9074,6 +9119,7 @@ export component AppWindow inherits Window {
             if (root.page == 6) : SettingsView {
                 vertical-stretch: 1;
                 account-text: root.account-text;
+                profiles: root.profiles;
                 account-connected: root.account-connected;
                 account-server: root.account-server;
                 version-text: root.version-text;
@@ -9239,6 +9285,7 @@ export component AppWindow inherits Window {
                 trakt-disconnect => { root.trakt-disconnect(); }
                 simkl-disconnect => { root.simkl-disconnect(); }
                 sign-out => { root.sign-out(); }
+                profile-picked(index) => { root.profile-picked(index); }
                 open-addons => { root.open-addons(); }
                 home-layout: root.home-layout;
                 home-layout-move(key, delta) => { root.home-layout-move(key, delta); }
@@ -9271,10 +9318,130 @@ export component AppWindow inherits Window {
             account-label: root.account-label;
             navigate(p) => { root.navigate(p); }
             open-account => {
-                // The account card opens Indstillinger → System, where the
-                // Konto card has the sign-out button with its confirmation.
-                root.settings-section = "system";
-                root.navigate(6);
+                // Åbn den hurtige profilvælger, også når der kun er én profil,
+                // så Kontoindstillinger altid er ét klik væk. Uden profiler
+                // åbnes Indstillinger → System med Konto-kortet.
+                if (root.profiles.length > 0) {
+                    root.profile-menu-open = true;
+                } else {
+                    root.settings-section = "system";
+                    root.navigate(6);
+                }
+            }
+        }
+        // Quick profile switcher above the account card in the sidebar.
+        if (root.profile-menu-open) : Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: rgba(0, 0, 0, 0.55);
+            TouchArea {
+                clicked => { root.profile-menu-open = false; }
+            }
+            Rectangle {
+                x: 82px;
+                y: root.height - self.height - 24px;
+                width: 300px;
+                height: 116px + root.profiles.length * 56px;
+                border-radius: 14px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                drop-shadow-blur: 18px;
+                drop-shadow-offset-y: 6px;
+                drop-shadow-color: rgba(0, 0, 0, 0.45);
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text {
+                        text: L.switch-profile;
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: left;
+                        height: 20px;
+                    }
+                    for p in root.profiles : Rectangle {
+                        height: 48px;
+                        border-radius: 10px;
+                        background: p.active ? Theme.surface-alt : (row-ta.has-hover ? rgba(255, 255, 255, 0.06) : transparent);
+                        border-width: p.active ? 1px : 0px;
+                        border-color: Theme.accent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: p.tint;
+                                Text {
+                                    text: p.initial;
+                                    color: #FFFFFF;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: parent.width;
+                                    height: parent.height;
+                                }
+                            }
+                            Text {
+                                text: p.name;
+                                color: Theme.text;
+                                font-size: 14px;
+                                font-weight: p.active ? 700 : 500;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            if (p.active) : Text {
+                                text: L.profile-active;
+                                color: Theme.accent;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                        row-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.profile-menu-open = false;
+                                if (!p.active) { root.profile-picked(p.index); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    Rectangle {
+                        height: 40px;
+                        border-radius: 10px;
+                        background: acct-ta.has-hover ? rgba(255, 255, 255, 0.08) : transparent;
+                        Text {
+                            text: L.account-settings;
+                            color: Theme.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            x: 8px;
+                            y: 0;
+                            height: parent.height;
+                            vertical-alignment: center;
+                        }
+                        acct-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.profile-menu-open = false;
+                                root.settings-section = "system";
+                                root.navigate(6);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
