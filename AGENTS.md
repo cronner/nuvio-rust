@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2027.1.1; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2027.1.2; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -81,7 +81,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 301 unit tests
+cargo test --release --workspace --lib     # 303 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -153,7 +153,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2027.1.1; `docs/site.js` replaces them
+links, sizes, version and date for 2027.1.2; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.
@@ -711,6 +711,24 @@ in step with user-facing changes.
 
 ## UI rules
 
+- Poster memory: decoded images are only kept for the page that is showing.
+  `Ctl::sync_page_images` (called from `tick`) runs `clear_page_images` on the
+  page that was left (grids, Continue rows, detail backdrop/episodes/cast are
+  reset to `Image::default()` and their URLs removed from `Ctl.images`) and
+  `restore_page_images` on the new page (loads cached images and re-queues the
+  rest from the disk cache). `on_image` patches only the active page, drops
+  results whose cache entry is gone, and page builders (`rebuild_home`,
+  `rebuild_library`, `push_search_section`, the detail builders, `cw_row`) take
+  a load flag so hidden pages do not request images. `open_detail` drops the
+  previous detail images first (`clear_detail_images`), and
+  `drop_search_results` drops the old search images. Keep this when adding a
+  new image-bearing page or a new `self.page = ...` path; the player's
+  `next_thumb_url` entry is kept when a page is cleared. On Nuvio TV, `rebuild`
+  requests only the rows/cards in the visible window (plus a small forward
+  buffer); `decode_scaled_rgba` uses `tv_poster_decode_width(scale)`,
+  `MAX_TV_IMAGES` caps the cache with LRU eviction (`evict_images`), and
+  `images`/`img_requested`/`img_last_used` are cleared on profile switch, sign
+  out, and when a page without posters is shown.
 - All UI lives in `apps/nuvio-desktop/ui-native/app.slint`. Rust sets data via
   properties, models and the two exported globals:
   - `L`: every user-visible string. Fill it in `apply_labels()` /
@@ -1600,7 +1618,8 @@ in step with user-facing changes.
   `continue_tests`, `home_layout_tests`, `calendar_tests`, `live_tv_tests`,
   `subtitle_source_tests`, `playback_language_tests`; plus `mod tests` in
   `player_assets.rs`, `services.rs`, `floppy.rs`, `tracking.rs`,
-  `video_options.rs`, `updater.rs`, `crates/nuvio-integrations/src/addons.rs`,
+  `video_options.rs`, `updater.rs`, `tv.rs` (plakatrevision og
+  dekodingsbredde), `crates/nuvio-integrations/src/addons.rs`,
   `crates/nuvio-integrations/src/trakt.rs`,
   `crates/nuvio-integrations/src/simkl.rs` and
   `crates/nuvio-integrations/src/live_tv.rs`.

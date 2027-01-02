@@ -773,6 +773,74 @@ struct ImgEntry {
     last_used: u64,
 }
 
+/// Looks up a decoded image, or queues it for download. The same cache is
+/// used for every page; `sync_page_images` drops a page's entries when the
+/// page is left so the bitmaps do not stay alive in hidden views.
+fn image_lookup(
+    images: &mut HashMap<String, ImgEntry>,
+    pending: &mut VecDeque<(String, u32)>,
+    url: Option<&str>,
+    max_w: u32,
+    frame: u64,
+) -> Image {
+    let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Image::default();
+    };
+    if let Some(entry) = images.get_mut(u) {
+        entry.last_used = frame;
+        return entry.image.clone();
+    }
+    images.insert(
+        u.to_string(),
+        ImgEntry {
+            state: 0,
+            image: Image::default(),
+            last_used: frame,
+        },
+    );
+    pending.push_back((u.to_string(), max_w));
+    Image::default()
+}
+
+fn image_url_opt(url: &Option<String>) -> Option<String> {
+    url.as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+}
+
+/// Re-queues the images of a card grid after it was stripped by
+/// `CardGrid::clear_images`. Images still in the disk cache show at once;
+/// the rest arrive through `on_image`.
+fn restore_grid_images(
+    grid: &mut CardGrid,
+    images: &mut HashMap<String, ImgEntry>,
+    pending: &mut VecDeque<(String, u32)>,
+    frame: u64,
+) {
+    let urls: Vec<String> = grid
+        .sections
+        .iter()
+        .flat_map(|s| s.urls.iter().filter_map(image_url_opt))
+        .collect();
+    for url in urls {
+        let image = image_lookup(images, pending, Some(url.as_str()), 300, frame);
+        if image.size().width > 0 {
+            grid.apply_image(&url, &image);
+        }
+    }
+}
+
+/// Clears a grid and drops its images from the cache. Use this for every
+/// path that empties a grid (refresh, filter, language rebuild) so the URLs
+/// do not linger in `Ctl.images` after the grid no longer lists them.
+fn drop_grid_cache(grid: &mut CardGrid, images: &mut HashMap<String, ImgEntry>) {
+    for url in grid.urls() {
+        images.remove(&url);
+    }
+    grid.clear();
+}
+
 struct GridSection {
     items: Vec<CardItem>,
     urls: Vec<Option<String>>,
@@ -802,6 +870,29 @@ impl CardGrid {
         self.sections.clear();
         self.index.clear();
         self.model.set_vec(Vec::<Section>::new());
+    }
+
+    /// Drops the decoded posters while keeping the cards (titles and URLs), so
+    /// the grid can reload them from the disk cache when the page returns.
+    fn clear_images(&mut self, removed: &mut Vec<String>) {
+        for sec in &mut self.sections {
+            for item in &mut sec.items {
+                item.image = Image::default();
+            }
+            if let Some(m) = sec.row_models.first() {
+                for (i, item) in sec.items.iter().enumerate() {
+                    m.set_row_data(i, item.clone());
+                }
+            }
+            removed.extend(sec.urls.iter().filter_map(image_url_opt));
+        }
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.sections
+            .iter()
+            .flat_map(|s| s.urls.iter().filter_map(image_url_opt))
+            .collect()
     }
 
     fn index_section(&mut self, sec_idx: usize) {
@@ -4586,6 +4677,9 @@ struct Ctl {
     pending_images: VecDeque<(String, u32)>,
     loading_images: usize,
     frame: u64,
+    /// The page whose images are currently loaded in the views (see
+    /// `sync_page_images`).
+    images_page: i32,
 }
 
 /// Minimum interval between UI ticks while nothing is animating or loading.
@@ -5158,36 +5252,304 @@ impl Ctl {
 
     // ----- images -----
 
-    fn image_for(&mut self, url: Option<&str>, max_w: u32) -> Image {
-        let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) else {
-            return Image::default();
+    // ----- page image lifetime -----
+
+    /// Clears the search result grid and drops its images from the cache
+    /// (used when a new search replaces the old results on the same page).
+    fn drop_search_results(&mut self) {
+        drop_grid_cache(&mut self.search_grid, &mut self.images);
+        self.search_live.clear();
+        self.restore_history_images();
+    }
+
+    fn drop_cw_images(&mut self, removed: &mut Vec<String>) {
+        for (i, item) in self.cw_items.iter_mut().enumerate() {
+            item.image = Image::default();
+            self.cw_model.set_row_data(i, item.clone());
+        }
+        for (i, item) in self.home_cw_items.iter_mut().enumerate() {
+            item.image = Image::default();
+            self.home_cw_model.set_row_data(i, item.clone());
+        }
+        removed.extend(self.cw_urls.iter().filter_map(image_url_opt));
+        removed.extend(self.home_cw_urls.iter().filter_map(image_url_opt));
+    }
+
+    fn drop_detail_images(&mut self, removed: &mut Vec<String>) {
+        self.detail_grid.clear_images(removed);
+        for ep in &self.detail_episodes {
+            if let Some(u) = image_url_opt(&ep.thumb) {
+                removed.push(u);
+            }
+        }
+        for (i, item) in self.episodes_items.iter_mut().enumerate() {
+            item.image = Image::default();
+            self.episodes_model.set_row_data(i, item.clone());
+        }
+        for (i, (u, item)) in self.detail_cast_entries.iter_mut().enumerate() {
+            if let Some(url) = image_url_opt(u) {
+                removed.push(url);
+            }
+            item.image = Image::default();
+            item.has_image = false;
+            self.detail_cast_model.set_row_data(i, item.clone());
+        }
+        if let Some(u) = image_url_opt(&self.detail_backdrop_url) {
+            removed.push(u);
+        }
+        self.app.set_detail_backdrop(Image::default());
+    }
+
+    fn clear_detail_images(&mut self) {
+        let mut removed: Vec<String> = Vec::new();
+        self.drop_detail_images(&mut removed);
+        for url in removed {
+            self.images.remove(&url);
+        }
+    }
+
+    /// Releases the decoded posters held by `page` (the page that was just
+    /// left) while keeping the card data and URLs in place.
+    fn clear_page_images(&mut self, page: i32) {
+        let mut removed: Vec<String> = Vec::new();
+        match page {
+            PAGE_HOME => {
+                self.home_grid.clear_images(&mut removed);
+                self.drop_cw_images(&mut removed);
+            }
+            PAGE_CONTINUE => self.drop_cw_images(&mut removed),
+            PAGE_SEARCH => self.search_grid.clear_images(&mut removed),
+            PAGE_LIBRARY => self.library_grid.clear_images(&mut removed),
+            PAGE_DETAIL => self.drop_detail_images(&mut removed),
+            _ => {}
+        }
+        // The player's next-episode thumbnail can share a URL with the page
+        // being left; keep that one entry alive so the thumbnail still loads.
+        let keep_thumb = self.next_thumb_url.clone();
+        for url in removed {
+            if keep_thumb.as_deref() == Some(url.as_str()) {
+                continue;
+            }
+            self.images.remove(&url);
+        }
+    }
+
+    fn restore_cw_images(&mut self, home_only: bool) {
+        let urls: Vec<Option<String>> = if home_only {
+            self.home_cw_urls.clone()
+        } else {
+            self.cw_urls.clone()
         };
         let frame = self.frame;
-        if let Some(entry) = self.images.get_mut(u) {
-            entry.last_used = frame;
-            return entry.image.clone();
+        for (i, url) in urls.iter().enumerate() {
+            let Some(u) = image_url_opt(url) else {
+                continue;
+            };
+            let image = image_lookup(
+                &mut self.images,
+                &mut self.pending_images,
+                Some(u.as_str()),
+                500,
+                frame,
+            );
+            if image.size().width == 0 {
+                continue;
+            }
+            if !home_only && let Some(item) = self.cw_items.get_mut(i) {
+                item.image = image.clone();
+                self.cw_model.set_row_data(i, item.clone());
+            }
+            if i < self.home_cw_items.len()
+                && let Some(item) = self.home_cw_items.get_mut(i)
+            {
+                item.image = image;
+                self.home_cw_model.set_row_data(i, item.clone());
+            }
         }
-        self.images.insert(
-            u.to_string(),
-            ImgEntry {
-                state: 0,
-                image: Image::default(),
-                last_used: frame,
-            },
+    }
+
+    fn restore_detail_images(&mut self) {
+        let frame = self.frame;
+        if let Some(u) = image_url_opt(&self.detail_backdrop_url) {
+            let image = image_lookup(
+                &mut self.images,
+                &mut self.pending_images,
+                Some(u.as_str()),
+                1000,
+                frame,
+            );
+            if image.size().width > 0 {
+                self.app.set_detail_backdrop(image);
+            }
+        }
+        let thumbs: Vec<Option<String>> = self
+            .detail_episodes
+            .iter()
+            .map(|ep| ep.thumb.clone())
+            .collect();
+        for (i, thumb) in thumbs.iter().enumerate() {
+            let Some(u) = image_url_opt(thumb) else {
+                continue;
+            };
+            let image = image_lookup(
+                &mut self.images,
+                &mut self.pending_images,
+                Some(u.as_str()),
+                300,
+                frame,
+            );
+            if image.size().width == 0 {
+                continue;
+            }
+            if let Some(item) = self.episodes_items.get_mut(i) {
+                item.image = image;
+                self.episodes_model.set_row_data(i, item.clone());
+            }
+        }
+        let photos: Vec<Option<String>> = self
+            .detail_cast_entries
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        for (i, photo) in photos.iter().enumerate() {
+            let Some(u) = image_url_opt(photo) else {
+                continue;
+            };
+            let image = image_lookup(
+                &mut self.images,
+                &mut self.pending_images,
+                Some(u.as_str()),
+                160,
+                frame,
+            );
+            if image.size().width == 0 {
+                continue;
+            }
+            if let Some((_, item)) = self.detail_cast_entries.get_mut(i) {
+                item.image = image;
+                item.has_image = true;
+                self.detail_cast_model.set_row_data(i, item.clone());
+            }
+        }
+        restore_grid_images(
+            &mut self.detail_grid,
+            &mut self.images,
+            &mut self.pending_images,
+            frame,
         );
-        self.pending_images.push_back((u.to_string(), max_w));
-        Image::default()
+    }
+
+    /// Re-requests the images the newly shown page needs. Cached images are
+    /// applied at once; the others arrive through `on_image`.
+    fn restore_page_images(&mut self, page: i32) {
+        let frame = self.frame;
+        match page {
+            PAGE_HOME => {
+                restore_grid_images(
+                    &mut self.home_grid,
+                    &mut self.images,
+                    &mut self.pending_images,
+                    frame,
+                );
+                self.restore_cw_images(true);
+            }
+            PAGE_CONTINUE => self.restore_cw_images(false),
+            PAGE_SEARCH => {
+                restore_grid_images(
+                    &mut self.search_grid,
+                    &mut self.images,
+                    &mut self.pending_images,
+                    frame,
+                );
+                self.restore_history_images();
+            }
+            PAGE_LIBRARY => {
+                restore_grid_images(
+                    &mut self.library_grid,
+                    &mut self.images,
+                    &mut self.pending_images,
+                    frame,
+                );
+            }
+            PAGE_DETAIL => self.restore_detail_images(),
+            _ => {}
+        }
+    }
+
+    /// Drops the cached next-episode thumbnail (the banner keeps its own
+    /// reference while it is visible).
+    fn clear_next_thumb(&mut self) {
+        if let Some(url) = image_url_opt(&self.next_thumb_url) {
+            self.images.remove(&url);
+        }
+        self.next_thumb_url = None;
+    }
+
+    /// Re-requests recent-search thumbnails after a page switch. A late image
+    /// that arrived while another page was showing was not patched into the
+    /// history cards (see `on_image`), so reload it here.
+    fn restore_history_images(&mut self) {
+        let frame = self.frame;
+        let urls = self.history_urls.clone();
+        for (i, url) in urls.iter().enumerate() {
+            let Some(u) = image_url_opt(url) else {
+                continue;
+            };
+            let image = image_lookup(
+                &mut self.images,
+                &mut self.pending_images,
+                Some(u.as_str()),
+                300,
+                frame,
+            );
+            if image.size().width == 0 {
+                continue;
+            }
+            if let Some(card) = self.history_cards.get_mut(i)
+                && !card.has_image
+            {
+                card.image = image;
+                card.has_image = true;
+                let row = i / HISTORY_COLS.max(1);
+                let col = i % HISTORY_COLS.max(1);
+                if let Some(m) = self.history_rows.get(row) {
+                    m.set_row_data(col, card.clone());
+                }
+            }
+        }
+    }
+
+    /// Called from `tick`: when the page changed, release the posters of the
+    /// old page and load the ones the new page needs.
+    fn sync_page_images(&mut self) {
+        let page = self.page;
+        if page == self.images_page {
+            return;
+        }
+        let old = self.images_page;
+        self.images_page = page;
+        self.clear_page_images(old);
+        self.restore_page_images(page);
+    }
+
+    fn image_for(&mut self, url: Option<&str>, max_w: u32) -> Image {
+        image_lookup(
+            &mut self.images,
+            &mut self.pending_images,
+            url,
+            max_w,
+            self.frame,
+        )
     }
 
     fn pump_images(&mut self) {
         while self.loading_images < 6 && !self.pending_images.is_empty() {
             let (url, max_w) = self.pending_images.pop_front().expect("pending image");
-            let already = self
-                .images
-                .get(&url)
-                .map(|e| e.state != 0)
-                .unwrap_or(false);
-            if already {
+            let Some(entry) = self.images.get(&url) else {
+                // The page was left before the image was fetched.
+                continue;
+            };
+            if entry.state != 0 {
                 continue;
             }
             if let Some(e) = self.images.get_mut(&url) {
@@ -5209,6 +5571,11 @@ impl Ctl {
 
     fn on_image(&mut self, url: &str, result: Result<ImgPayload, String>) {
         self.loading_images = self.loading_images.saturating_sub(1);
+        // The page that requested the image was left and released it; drop
+        // the late result instead of keeping it alive in hidden views.
+        if !self.images.contains_key(url) {
+            return;
+        }
         let built: Option<Image> = match result {
             Ok(ImgPayload::Rgba(rgba, w, h)) if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 => {
                 let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
@@ -5225,125 +5592,130 @@ impl Ctl {
                     entry.image = image.clone();
                     entry.last_used = frame;
                 }
-                self.home_grid.apply_image(url, &image);
-                self.search_grid.apply_image(url, &image);
-                self.library_grid.apply_image(url, &image);
-                // continue watching row
-                for (i, u) in self.cw_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url)
-                        && let Some(item) = self.cw_items.get_mut(i)
-                    {
-                        item.image = image.clone();
-                        self.cw_model.set_row_data(i, item.clone());
-                    }
-                }
-                for (i, u) in self.home_cw_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url)
-                        && let Some(item) = self.home_cw_items.get_mut(i)
-                    {
-                        item.image = image.clone();
-                        self.home_cw_model.set_row_data(i, item.clone());
-                    }
-                }
-                // calendar episode posters
-                for (i, u) in self.calendar_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url)
-                        && let Some(item) = self.calendar_items.get_mut(i)
-                    {
-                        item.image = image.clone();
-                        item.has_image = true;
-                        self.calendar_episode_model.set_row_data(i, item.clone());
-                    }
-                }
-                // recent search cards
-                for (i, u) in self.history_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url)
-                        && let Some(card) = self.history_cards.get_mut(i)
-                        && !card.has_image
-                    {
-                        card.image = image.clone();
-                        card.has_image = true;
-                        let row = i / HISTORY_COLS.max(1);
-                        let col = i % HISTORY_COLS.max(1);
-                        if let Some(m) = self.history_rows.get(row) {
-                            m.set_row_data(col, card.clone());
-                        }
-                    }
-                }
-                // detail backdrop
-                if self.detail_backdrop_url.as_deref() == Some(url) {
-                    self.app.set_detail_backdrop(image.clone());
-                }
                 // next-episode card thumbnail
                 if self.next_thumb_url.as_deref() == Some(url) {
                     self.banner.set_thumb(image.clone());
                 }
-                // detail cast photos
-                for (i, (u, item)) in self.detail_cast_entries.iter_mut().enumerate() {
-                    if u.as_deref() == Some(url) && !item.has_image {
-                        item.image = image.clone();
-                        item.has_image = true;
-                        self.detail_cast_model.set_row_data(i, item.clone());
+                // Patch only the views of the page that is showing. The other
+                // pages released their bitmaps when they were left (see
+                // sync_page_images), so patching them here would keep hidden
+                // images alive.
+                match self.page {
+                    PAGE_HOME => {
+                        self.home_grid.apply_image(url, &image);
+                        for (i, u) in self.home_cw_urls.iter().enumerate() {
+                            if u.as_deref() == Some(url)
+                                && let Some(item) = self.home_cw_items.get_mut(i)
+                            {
+                                item.image = image.clone();
+                                self.home_cw_model.set_row_data(i, item.clone());
+                            }
+                        }
                     }
-                }
-                // detail "More Like This" / collection posters
-                self.detail_grid.apply_image(url, &image);
-                // episode thumbnails
-                for (i, ep) in self.detail_episodes.iter().enumerate() {
-                    if ep.thumb.as_deref() == Some(url)
-                        && let Some(item) = self.episodes_items.get_mut(i)
-                    {
-                        item.image = image.clone();
-                        self.episodes_model.set_row_data(i, item.clone());
+                    PAGE_CONTINUE => {
+                        for (i, u) in self.cw_urls.iter().enumerate() {
+                            if u.as_deref() == Some(url)
+                                && let Some(item) = self.cw_items.get_mut(i)
+                            {
+                                item.image = image.clone();
+                                self.cw_model.set_row_data(i, item.clone());
+                            }
+                        }
                     }
-                }
-                // addon logos: rebuild the row once the logo image is ready
-                if self.addon_logos.iter().any(|u| u.as_deref() == Some(url)) {
-                    self.rebuild_addons();
-                }
-                // live tv channel logos: patch the rows in place in both the
-                // channel list and the guide (keeps the ListView scroll
-                // positions and the visible programme blocks).
-                for (i, u) in self.live_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url)
-                        && let Some(mut item) = self.live_model.row_data(i)
-                        && !item.has_image
-                    {
-                        item.image = image.clone();
-                        item.has_image = true;
-                        self.live_model.set_row_data(i, item);
+                    PAGE_SEARCH => {
+                        self.search_grid.apply_image(url, &image);
+                        // recent search cards
+                        for (i, u) in self.history_urls.iter().enumerate() {
+                            if u.as_deref() == Some(url)
+                                && let Some(card) = self.history_cards.get_mut(i)
+                                && !card.has_image
+                            {
+                                card.image = image.clone();
+                                card.has_image = true;
+                                let row = i / HISTORY_COLS.max(1);
+                                let col = i % HISTORY_COLS.max(1);
+                                if let Some(m) = self.history_rows.get(row) {
+                                    m.set_row_data(col, card.clone());
+                                }
+                            }
+                        }
                     }
-                }
-                for (i, u) in self.live_guide_urls.iter().enumerate() {
-                    if u.as_deref() == Some(url)
-                        && let Some(mut item) = self.live_guide_model.row_data(i)
-                        && !item.has_image
-                    {
-                        item.image = image.clone();
-                        item.has_image = true;
-                        self.live_guide_model.set_row_data(i, item);
+                    PAGE_LIBRARY => {
+                        self.library_grid.apply_image(url, &image);
                     }
-                }
-                // evict least recently used images when the cache gets big
-                if self.images.len() > 360 {
-                    let mut ready: Vec<(String, u64)> = self
-                        .images
-                        .iter()
-                        .filter(|(_, e)| e.state == 2 || e.state == 3)
-                        .map(|(k, e)| (k.clone(), e.last_used))
-                        .collect();
-                    ready.sort_by_key(|(_, f)| *f);
-                    let remove = self.images.len().saturating_sub(300);
-                    for (k, _) in ready.into_iter().take(remove) {
-                        self.images.remove(&k);
+                    PAGE_DETAIL => {
+                        self.detail_grid.apply_image(url, &image);
+                        if self.detail_backdrop_url.as_deref() == Some(url) {
+                            self.app.set_detail_backdrop(image.clone());
+                        }
+                        for (i, (u, item)) in self.detail_cast_entries.iter_mut().enumerate() {
+                            if u.as_deref() == Some(url) && !item.has_image {
+                                item.image = image.clone();
+                                item.has_image = true;
+                                self.detail_cast_model.set_row_data(i, item.clone());
+                            }
+                        }
+                        for (i, ep) in self.detail_episodes.iter().enumerate() {
+                            if ep.thumb.as_deref() == Some(url)
+                                && let Some(item) = self.episodes_items.get_mut(i)
+                            {
+                                item.image = image.clone();
+                                self.episodes_model.set_row_data(i, item.clone());
+                            }
+                        }
                     }
+                    PAGE_CALENDAR => {
+                        for (i, u) in self.calendar_urls.iter().enumerate() {
+                            if u.as_deref() == Some(url)
+                                && let Some(item) = self.calendar_items.get_mut(i)
+                            {
+                                item.image = image.clone();
+                                item.has_image = true;
+                                self.calendar_episode_model.set_row_data(i, item.clone());
+                            }
+                        }
+                    }
+                    PAGE_LIVE => {
+                        // live tv channel logos: patch the rows in place in both
+                        // the channel list and the guide (keeps the ListView
+                        // scroll positions and the visible programme blocks).
+                        for (i, u) in self.live_urls.iter().enumerate() {
+                            if u.as_deref() == Some(url)
+                                && let Some(mut item) = self.live_model.row_data(i)
+                                && !item.has_image
+                            {
+                                item.image = image.clone();
+                                item.has_image = true;
+                                self.live_model.set_row_data(i, item);
+                            }
+                        }
+                        for (i, u) in self.live_guide_urls.iter().enumerate() {
+                            if u.as_deref() == Some(url)
+                                && let Some(mut item) = self.live_guide_model.row_data(i)
+                                && !item.has_image
+                            {
+                                item.image = image.clone();
+                                item.has_image = true;
+                                self.live_guide_model.set_row_data(i, item);
+                            }
+                        }
+                    }
+                    PAGE_ADDONS => {
+                        // addon logos: rebuild the row once the logo is ready
+                        if self.addon_logos.iter().any(|u| u.as_deref() == Some(url)) {
+                            self.rebuild_addons();
+                        }
+                    }
+                    _ => {}
                 }
             }
             None => {
                 if let Some(entry) = self.images.get_mut(url) {
                     entry.state = 3;
                 }
-                self.retry_cw_image(url);
+                if matches!(self.page, PAGE_HOME | PAGE_CONTINUE) {
+                    self.retry_cw_image(url);
+                }
             }
         }
     }
@@ -5355,6 +5727,9 @@ impl Ctl {
     fn retry_cw_image(&mut self, failed_url: &str) {
         let mut updates: Vec<(usize, String)> = Vec::new();
         for (pos, order) in self.cw_cards.keys().copied().enumerate() {
+            if self.page == PAGE_HOME && pos >= crate::HOME_CONTINUE_LIMIT {
+                continue;
+            }
             if self.cw_urls.get(pos).and_then(|u| u.as_deref()) != Some(failed_url) {
                 continue;
             }
@@ -5456,6 +5831,7 @@ impl Ctl {
     }
 
     fn rebuild_home(&mut self) {
+        let load_images = self.page == PAGE_HOME;
         let mut sections: Vec<SectionDto> = self.home_sections.values().cloned().collect();
         sections.sort_by_key(|s| s.order);
         let cols = self.home_cols_now();
@@ -5474,7 +5850,11 @@ impl Ctl {
                     item.media_type.clone()
                 };
                 let poster = url_opt(&item.poster);
-                let image = self.image_for(poster.as_deref(), 300);
+                let image = if load_images {
+                    self.image_for(poster.as_deref(), 300)
+                } else {
+                    Image::default()
+                };
                 let mut caption_parts: Vec<String> = Vec::new();
                 if let Some(rel) = item.release_info.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     caption_parts.push(rel.to_string());
@@ -5502,13 +5882,22 @@ impl Ctl {
             }
             list.push((self.home_section_title(sec), sec.addon_name.clone(), items, urls));
         }
+        let old_urls = self.home_grid.urls();
         self.home_grid.set_sections(list);
+        if load_images {
+            let new_urls: HashSet<String> = self.home_grid.urls().into_iter().collect();
+            for url in old_urls {
+                if !new_urls.contains(&url) {
+                    self.images.remove(&url);
+                }
+            }
+        }
         self.refresh_home_order();
     }
 
     /// Builds one Slint Continue card row from the card data and returns it
     /// with the chosen artwork URL.
-    fn cw_row(&mut self, card: &CwCardDto) -> (ContinueItem, Option<String>) {
+    fn cw_row(&mut self, card: &CwCardDto, load_image: bool) -> (ContinueItem, Option<String>) {
         let key = cw_key(card);
         // Landscape artwork first: episode thumb and backdrop are 16:9,
         // the poster is only a last resort for the landscape card. A URL that
@@ -5517,7 +5906,11 @@ impl Ctl {
         let img_url = cw_image_candidates(card)
             .into_iter()
             .find(|u| self.images.get(u).is_none_or(|entry| entry.state != 3));
-        let image = self.image_for(img_url.as_deref(), 500);
+        let image = if load_image {
+            self.image_for(img_url.as_deref(), 500)
+        } else {
+            Image::default()
+        };
         let code = match (card.season, card.episode) {
             (Some(s), Some(e)) => format!("S{s}E{e}"),
             _ => String::new(),
@@ -5565,11 +5958,19 @@ impl Ctl {
         let cards: Vec<CwCardDto> = self.cw_cards.values().cloned().collect();
         let mut items = Vec::new();
         let mut urls = Vec::new();
+        // Only the Continue page shows all cards; Home shows the first
+        // HOME_CONTINUE_LIMIT tiles. Loading 500 px artwork for all (up to
+        // 300) cards while Home is showing wasted a lot of memory.
+        let load_all_images = self.page == PAGE_CONTINUE;
+        let load_home_images = self.page == PAGE_HOME;
         self.cw_by_key.clear();
         for (idx, card) in cards.iter().enumerate() {
             let key = cw_key(card);
             self.cw_by_key.insert(key, *orders.get(idx).unwrap_or(&idx));
-            let (item, img_url) = self.cw_row(card);
+            let (item, img_url) = self.cw_row(
+                card,
+                load_all_images || (load_home_images && idx < crate::HOME_CONTINUE_LIMIT),
+            );
             items.push(item);
             urls.push(img_url);
         }
@@ -5596,7 +5997,9 @@ impl Ctl {
         }
         let old_url = self.cw_urls[pos].clone();
         let old_image = self.cw_items.get(pos).map(|item| item.image.clone());
-        let (mut item, new_url) = self.cw_row(card);
+        let load_image = self.page == PAGE_CONTINUE
+            || (self.page == PAGE_HOME && pos < crate::HOME_CONTINUE_LIMIT);
+        let (mut item, new_url) = self.cw_row(card, load_image);
         // Keep the previous artwork while a new URL loads, so the tile does
         // not blink to an empty background. `on_image` patches the row as
         // soon as the new image is ready.
@@ -5652,6 +6055,14 @@ impl Ctl {
 
     /// Clears the Continue-watching cards and cancels any in-flight refresh.
     fn clear_cw(&mut self) {
+        for url in self
+            .cw_urls
+            .iter()
+            .chain(self.home_cw_urls.iter())
+            .filter_map(image_url_opt)
+        {
+            self.images.remove(&url);
+        }
         self.cw_gen = self.cw_gen.wrapping_add(1);
         self.cw_pending = false;
         self.cw_seeds_pending = false;
@@ -5713,7 +6124,7 @@ impl Ctl {
         self.home_status.clear();
         if force {
             self.home_sections.clear();
-            self.home_grid.clear();
+            drop_grid_cache(&mut self.home_grid, &mut self.images);
         }
         self.refresh_home_layout_settings();
         self.refresh_home_order();
@@ -7513,7 +7924,7 @@ impl Ctl {
                 self.play_target = None;
                 self.active_source = None;
                 self.next_ep = None;
-                self.next_thumb_url = None;
+                self.clear_next_thumb();
                 self.next_released = None;
                 self.next_aired = true;
                 self.next_dismissed = false;
@@ -7910,6 +8321,11 @@ impl Ctl {
         self.home_loaded = false;
         self.home_status.clear();
         self.home_grid.clear();
+        self.images.clear();
+        self.pending_images.clear();
+        self.loading_images = 0;
+        self.images_page = PAGE_LOGIN;
+        self.app.set_detail_backdrop(Image::default());
         self.clear_cw();
         self.clear_calendar();
         self.reset_live_state();
@@ -8468,8 +8884,7 @@ impl Ctl {
         // Query cleared: drop old results so the recent-search list shows.
         self.search_seq += 1;
         self.search_sections_seen = 0;
-        self.search_grid.clear();
-        self.search_live.clear();
+        self.drop_search_results();
         self.search_status.clear();
         self.app.set_search_status(shared(""));
         self.start_history_backfill();
@@ -8486,8 +8901,7 @@ impl Ctl {
         self.search_poster_best = None;
         self.search_seq += 1;
         self.search_sections_seen = 0;
-        self.search_grid.clear();
-        self.search_live.clear();
+        self.drop_search_results();
         self.search_status = self.t("Søger…", "Searching…");
         self.app.set_search_status(shared(&self.search_status));
         let state = crate::bridge::app_state();
@@ -8526,6 +8940,7 @@ impl Ctl {
     /// Adds one search result section to the grid. Titles and badges follow the
     /// selected language, so this is also used when the language changes.
     fn push_search_section(&mut self, sec: &SectionDto) {
+        let load_images = self.page == PAGE_SEARCH;
         let mut items = Vec::new();
         let mut urls = Vec::new();
         for item in &sec.items {
@@ -8535,7 +8950,11 @@ impl Ctl {
                 item.media_type.clone()
             };
             let poster = url_opt(&item.poster);
-            let image = self.image_for(poster.as_deref(), 300);
+            let image = if load_images {
+                self.image_for(poster.as_deref(), 300)
+            } else {
+                Image::default()
+            };
             let mut caption_parts: Vec<String> = Vec::new();
             if let Some(rel) = item.release_info.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 caption_parts.push(rel.to_string());
@@ -8583,7 +9002,7 @@ impl Ctl {
         if self.search_live.is_empty() {
             return;
         }
-        self.search_grid.clear();
+        drop_grid_cache(&mut self.search_grid, &mut self.images);
         let live = self.search_live.clone();
         for sec in &live {
             self.push_search_section(sec);
@@ -8754,6 +9173,7 @@ impl Ctl {
     }
 
     fn rebuild_library(&mut self) {
+        let load_images = self.page == PAGE_LIBRARY;
         let items = self.library_items.clone();
         let query = self.library_query.trim().to_lowercase();
         let sort_key = normalize_library_sort(&self.library_sort);
@@ -8808,7 +9228,11 @@ impl Ctl {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .filter(|s| !s.trim().is_empty());
-            let image = self.image_for(poster.as_deref(), 300);
+            let image = if load_images {
+                self.image_for(poster.as_deref(), 300)
+            } else {
+                Image::default()
+            };
             let is_series = ctype == "series" || ctype == "tv";
             let watched = self.card_watched(&id);
             let card = CardItem {
@@ -8876,7 +9300,16 @@ impl Ctl {
             let cards = entries.drain(..).map(|(_, c, _, _, _)| c).collect();
             list.push((self.t(label_da, label_en), String::new(), cards, urls));
         }
+        let old_urls = self.library_grid.urls();
         self.library_grid.set_sections(list);
+        if load_images {
+            let new_urls: HashSet<String> = self.library_grid.urls().into_iter().collect();
+            for url in old_urls {
+                if !new_urls.contains(&url) {
+                    self.images.remove(&url);
+                }
+            }
+        }
     }
 
     // ----- detail -----
@@ -9034,6 +9467,9 @@ impl Ctl {
         self.app.set_detail_busy(true);
         self.app.set_detail_status(shared(""));
         self.app.set_detail_episodes_loading(false);
+        // Drop the previous title's images (also when moving from one detail
+        // page to another) before the new ones load.
+        self.clear_detail_images();
         self.clear_detail_extras();
         self.app.set_detail_seasons(model_rc(Vec::<SharedString>::new()));
         self.app.set_detail_season_index(0);
@@ -9117,7 +9553,11 @@ impl Ctl {
         let bg = vstr(meta, &["background", "banner"])
             .or_else(|| preview.as_ref().and_then(|p| p.banner.clone()));
         let backdrop_url = url_opt(&bg);
-        let image = self.image_for(backdrop_url.as_deref(), 1000);
+        let image = if self.page == PAGE_DETAIL {
+            self.image_for(backdrop_url.as_deref(), 1000)
+        } else {
+            Image::default()
+        };
         self.detail_backdrop_url = backdrop_url;
         self.app.set_detail_backdrop(image);
         let overview = vstr(meta, &["description", "overview"])
@@ -9232,9 +9672,14 @@ impl Ctl {
     fn clear_detail_extras(&mut self) {
         self.detail_tab = 0;
         self.app.set_detail_tab(0);
+        for (u, _) in &self.detail_cast_entries {
+            if let Some(url) = image_url_opt(u) {
+                self.images.remove(&url);
+            }
+        }
         self.detail_cast_entries.clear();
         self.detail_cast_model.set_vec(Vec::new());
-        self.detail_grid.clear();
+        drop_grid_cache(&mut self.detail_grid, &mut self.images);
         let empty = shared("");
         self.app.set_detail_facts(empty.clone());
         self.app.set_detail_crew(empty);
@@ -9249,6 +9694,7 @@ impl Ctl {
     /// Fills the detail page from the TMDB/MDBList enrichment that
     /// `fetch_meta_details` already adds to the metadata.
     fn apply_detail_extras(&mut self, id: &str, meta: &Value, is_series: bool) {
+        let load_images = self.page == PAGE_DETAIL;
         self.app.set_detail_facts(shared(&detail_facts_line(
             meta,
             is_series,
@@ -9333,7 +9779,11 @@ impl Ctl {
                 .map(str::trim)
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .map(str::to_string);
-            let image = self.image_for(photo.as_deref(), 160);
+            let image = if load_images {
+                self.image_for(photo.as_deref(), 160)
+            } else {
+                Image::default()
+            };
             let has_image = photo
                 .as_deref()
                 .is_some_and(|u| self.images.get(u).is_some_and(|e| e.state == 2));
@@ -9374,6 +9824,20 @@ impl Ctl {
                         has_image: false,
                     },
                 ));
+            }
+        }
+        let old_cast_urls: Vec<String> = self
+            .detail_cast_entries
+            .iter()
+            .filter_map(|(u, _)| image_url_opt(u))
+            .collect();
+        let new_cast_urls: HashSet<String> = entries
+            .iter()
+            .filter_map(|(u, _)| image_url_opt(u))
+            .collect();
+        for url in old_cast_urls {
+            if !new_cast_urls.contains(&url) {
+                self.images.remove(&url);
             }
         }
         self.detail_cast_entries = entries;
@@ -9444,7 +9908,7 @@ impl Ctl {
         }
         self.app.set_detail_trailers(model_rc(trailers));
 
-        self.detail_grid.clear();
+        drop_grid_cache(&mut self.detail_grid, &mut self.images);
         let current_tmdb = meta
             .get("tmdb_id")
             .and_then(|v| {
@@ -9513,7 +9977,11 @@ impl Ctl {
                 .map(str::trim)
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .map(str::to_string);
-            let image = self.image_for(poster.as_deref(), 300);
+            let image = if self.page == PAGE_DETAIL {
+                self.image_for(poster.as_deref(), 300)
+            } else {
+                Image::default()
+            };
             // Keep the preview so the card context menu can add the title to
             // the library with its poster and the detail page opens at once.
             if let Ok(meta) = serde_json::from_value::<MetaDto>(v.clone()) {
@@ -9627,16 +10095,39 @@ impl Ctl {
             return;
         };
         let season = d.seasons.get(self.detail_season).cloned();
+        let old_thumbs: Vec<String> = self
+            .detail_episodes
+            .iter()
+            .filter_map(|ep| image_url_opt(&ep.thumb))
+            .collect();
         let Some(season) = season else {
+            for url in old_thumbs {
+                self.images.remove(&url);
+            }
             self.detail_episodes.clear();
             self.episodes_items.clear();
             self.episodes_model.set_vec(Vec::new());
             self.app.set_detail_episodes_loading(false);
             return;
         };
+        let new_thumbs: HashSet<String> = season
+            .episodes
+            .iter()
+            .filter_map(|ep| image_url_opt(&ep.thumb))
+            .collect();
+        for url in old_thumbs {
+            if !new_thumbs.contains(&url) {
+                self.images.remove(&url);
+            }
+        }
+        let load_images = self.page == PAGE_DETAIL;
         let mut items = Vec::new();
         for ep in &season.episodes {
-            let image = self.image_for(ep.thumb.as_deref(), 300);
+            let image = if load_images {
+                self.image_for(ep.thumb.as_deref(), 300)
+            } else {
+                Image::default()
+            };
             let watched = self
                 .watched
                 .contains(&crate::watched_key(&d.content_id, Some(ep.season), Some(ep.episode)));
@@ -11944,7 +12435,7 @@ impl Ctl {
     fn init_next_episode(&mut self, target: &PlayTarget) {
         self.next_ep = None;
         self.next_prefetched = false;
-        self.next_thumb_url = None;
+        self.clear_next_thumb();
         self.next_released = None;
         self.next_aired = true;
         self.next_dismissed = false;
@@ -12016,6 +12507,11 @@ impl Ctl {
         };
         self.banner.set_title_text(shared(&title));
         let thumb = thumb.filter(|u| !u.trim().is_empty());
+        if self.next_thumb_url != thumb
+            && let Some(old) = image_url_opt(&self.next_thumb_url)
+        {
+            self.images.remove(&old);
+        }
         let img = self.image_for(thumb.as_deref(), 360);
         self.banner.set_has_thumb(thumb.is_some());
         self.banner.set_thumb(img);
@@ -13497,7 +13993,7 @@ impl Ctl {
         self.next_auto_pending = false;
         self.consecutive_auto_plays = 0;
         self.next_ep = None;
-        self.next_thumb_url = None;
+        self.clear_next_thumb();
         self.next_released = None;
         self.next_aired = true;
         self.next_dismissed = false;
@@ -15200,7 +15696,7 @@ impl Ctl {
     fn after_home_layout_changed(&mut self, payload: crate::HomeLayoutPayload) {
         self.apply_home_layout(payload);
         self.home_sections.clear();
-        self.home_grid.clear();
+        drop_grid_cache(&mut self.home_grid, &mut self.images);
         self.home_loaded = false;
         self.home_loading = false;
         self.home_status.clear();
@@ -15868,7 +16364,7 @@ impl Ctl {
         self.home_loaded = false;
         self.home_loading = false;
         self.home_sections.clear();
-        self.home_grid.clear();
+        drop_grid_cache(&mut self.home_grid, &mut self.images);
         self.home_status.clear();
         self.clear_cw();
         self.update_home_flags();
@@ -16383,6 +16879,9 @@ impl Ctl {
                 Err(_) => break,
             }
         }
+        // Release the posters of the page just left and load the ones the
+        // new page needs.
+        self.sync_page_images();
         if self.search_focus_pending && self.page == PAGE_SEARCH {
             self.search_focus_pending = false;
             self.search_focus_tick = self.search_focus_tick.wrapping_add(1);
@@ -17039,6 +17538,7 @@ pub fn run() {
         pending_images: VecDeque::new(),
         loading_images: 0,
         frame: 0,
+        images_page: PAGE_LOGIN,
     }));
 
     ctl.borrow_mut().reload_search_history();

@@ -113,6 +113,11 @@ const CARDS_PER_GRID_ROW: usize = 7;
 const VISIBLE_CARDS: usize = 6;
 /// Synlige rækker i en liste (indstillinger, afsnit, streams).
 const VISIBLE_LIST_ROWS: usize = 7;
+/// Højst så mange dekodede plakater i hukommelsen på TV'et (ældste ryger
+/// først). Rækker uden for skærmen henter deres billeder igen, når de vises.
+const MAX_TV_IMAGES: usize = 140;
+/// Bredde på en plakat i logiske punkter (matcher `PosterCard` i app.slint).
+const TV_POSTER_W: f32 = 172.0;
 
 // ---------------------------------------------------------------------------
 // Hændelser fra backend (samme form som desktop-UI'et læser).
@@ -438,6 +443,42 @@ fn model_rc<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 
 fn shared(s: &str) -> SharedString {
     SharedString::from(s.to_string())
+}
+
+/// Bredde et plakatbillede dekodes til: plakatens fysiske bredde på skærmen
+/// (172 logiske punkter gange skærmens skalering), højst 360 px.
+fn tv_poster_decode_width(scale: f32) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    ((TV_POSTER_W * scale).ceil() as u32).clamp(160, 360)
+}
+
+/// Vælger de billeder, der skal fjernes, for at komme ned på `limit` stk.
+/// Billeder i `keep` (dem der er synlige nu) bliver altid, og de mindst
+/// nyligt brugte ryger først.
+fn tv_images_to_evict(
+    loaded: &[(String, u64)],
+    keep: &HashSet<String>,
+    limit: usize,
+) -> Vec<String> {
+    if loaded.len() <= limit {
+        return Vec::new();
+    }
+    let mut old: Vec<&(String, u64)> = loaded.iter().filter(|(u, _)| !keep.contains(u)).collect();
+    old.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    let mut len = loaded.len();
+    for (url, _) in old {
+        if len <= limit {
+            break;
+        }
+        out.push(url.clone());
+        len -= 1;
+    }
+    out
 }
 
 fn decode_scaled_rgba(bytes: &[u8], max_w: u32) -> Result<(Vec<u8>, u32, u32), String> {
@@ -1160,6 +1201,9 @@ struct Tvm {
     img_ready: Arc<Mutex<HashMap<String, (Vec<u8>, u32, u32)>>>,
     images: HashMap<String, Image>,
     img_requested: HashSet<String>,
+    img_last_used: HashMap<String, u64>,
+    img_tick: u64,
+    img_w: u32,
     icons: NavIcons,
     timer: Option<Timer>,
     #[cfg(target_os = "android")]
@@ -1561,6 +1605,9 @@ impl Tvm {
         self.cw_stage.clear();
         self.cw_pending = false;
         self.previews.clear();
+        self.images.clear();
+        self.img_requested.clear();
+        self.img_last_used.clear();
         self.search_seq += 1;
         self.search_query.clear();
         self.search_on_query = true;
@@ -1857,13 +1904,17 @@ impl Tvm {
     // ----- billeder -----
 
     fn request_image(&mut self, url: &str) {
-        if url.is_empty()
-            || self.images.contains_key(url)
-            || self.img_requested.contains(url)
-        {
+        if url.is_empty() {
+            return;
+        }
+        let tick = self.img_tick;
+        if self.images.contains_key(url) || self.img_requested.contains(url) {
+            self.img_last_used.insert(url.to_string(), tick);
             return;
         }
         self.img_requested.insert(url.to_string());
+        self.img_last_used.insert(url.to_string(), tick);
+        let width = if self.img_w == 0 { 360 } else { self.img_w };
         let client = self.img_client.clone();
         let tx = self.tx.clone();
         let ready = self.img_ready.clone();
@@ -1879,7 +1930,8 @@ impl Tvm {
                 return;
             };
             let bytes = bytes.to_vec();
-            let decoded = tokio::task::spawn_blocking(move || decode_scaled_rgba(&bytes, 360)).await;
+            let decoded =
+                tokio::task::spawn_blocking(move || decode_scaled_rgba(&bytes, width)).await;
             if let Ok(Ok((rgba, w, h))) = decoded {
                 if let Ok(mut map) = ready.lock() {
                     map.insert(url, (rgba, w, h));
@@ -1887,6 +1939,30 @@ impl Tvm {
                 let _ = tx.send(Msg::ImageReady);
             }
         });
+    }
+
+    /// Slip plakater, der ikke længere er synlige (eller alle, når `limit` er
+    /// 0). En plakat, der stadig hentes, smides væk i `drain_images`, fordi
+    /// dens URL samtidig fjernes fra `img_requested` og `img_last_used`.
+    fn evict_images(&mut self, keep: &HashSet<String>, limit: usize) {
+        if self.demo || self.images.len() <= limit {
+            return;
+        }
+        let loaded: Vec<(String, u64)> = self
+            .images
+            .keys()
+            .map(|u| {
+                (
+                    u.clone(),
+                    self.img_last_used.get(u).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        for url in tv_images_to_evict(&loaded, keep, limit) {
+            self.images.remove(&url);
+            self.img_requested.remove(&url);
+            self.img_last_used.remove(&url);
+        }
     }
 
     fn drain_images(&mut self) -> bool {
@@ -1899,14 +1975,21 @@ impl Tvm {
         if items.is_empty() {
             return false;
         }
+        let mut changed = false;
         for (url, (rgba, w, h)) in items {
+            // Billedet blev smidt væk, mens det blev hentet (profilskift
+            // eller en række, der er scrollet ud af skærmen).
+            if !self.img_last_used.contains_key(&url) && !self.img_requested.contains(&url) {
+                continue;
+            }
             if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
                 continue;
             }
             let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
             self.images.insert(url, Image::from_rgba8(buffer));
+            changed = true;
         }
-        true
+        changed
     }
 
     // ----- navigation -----
@@ -4903,6 +4986,9 @@ impl Tvm {
                             "Server saved. Sign in again.",
                         );
                         self.page = PAGE_LOGIN;
+                        self.images.clear();
+                        self.img_requested.clear();
+                        self.img_last_used.clear();
                         self.nav_focus = None;
                         self.login_focus = 2;
                     }
@@ -4924,6 +5010,9 @@ impl Tvm {
                     self.active_profile_index = 0;
                     self.profile_from = 0;
                     self.page = PAGE_LOGIN;
+                    self.images.clear();
+                    self.img_requested.clear();
+                    self.img_last_used.clear();
                     self.nav_focus = None;
                     self.login_focus = 0;
                     self.login_error.clear();
@@ -4978,6 +5067,9 @@ impl Tvm {
                     self.addons = list;
                     self.home_sections.clear();
                     self.previews.clear();
+                    self.images.clear();
+                    self.img_requested.clear();
+                    self.img_last_used.clear();
                     self.home_done = false;
                     self.home_loading = true;
                     self.start_home();
@@ -5592,16 +5684,63 @@ impl Tvm {
         } else {
             Vec::new()
         };
-        for row in &rows {
-            for card in &row.cards {
-                self.request_image(&card.image_url);
-            }
-        }
         let row_focus_active = self.nav_focus.is_none()
             && is_rows_page
             && !(self.page == PAGE_SEARCH && self.search_on_query);
         let focus_row = self.row_focus.0;
         let focus_col = self.row_focus.1;
+        if is_rows_page {
+            // Hent kun plakater til de rækker og kort, der er (eller er på vej
+            // ind i) billedet. Den gamle kode hentede alle kort i alle rækker
+            // på én gang (op til 18 x 50 = 900 plakater).
+            let want_w = tv_poster_decode_width(self.ui().window().scale_factor());
+            if !self.demo && self.img_w != want_w {
+                // Første kørsel eller ny skærmtæthed: billeder, der allerede
+                // er dekodet i en anden bredde, hentes igen i den nye.
+                self.img_w = want_w;
+                self.images.clear();
+                self.img_requested.clear();
+                self.img_last_used.clear();
+            }
+            let win_logical_h = {
+                let ui = self.ui();
+                let s = ui.window().size();
+                let scale = ui.window().scale_factor().max(0.5);
+                (s.height as f32 / scale).max(ROW_H)
+            };
+            let first_row = (self.rows_scroll.max(0.0) / ROW_H).floor() as usize;
+            let last_row =
+                (first_row + (win_logical_h / ROW_H).ceil() as usize + 1).min(rows.len());
+            self.img_tick = self.img_tick.wrapping_add(1);
+            let mut keep: HashSet<String> = HashSet::new();
+            for (ri, row) in rows.iter().enumerate().take(last_row).skip(first_row) {
+                let focused = row_focus_active && ri == focus_row;
+                let (lo, hi) = if focused && !row.cards.is_empty() {
+                    let col = focus_col.min(row.cards.len() - 1);
+                    // col_offset i rebuild viser kolonnerne col-5..=col, så
+                    // hele det synlige vindue til venstre skal med.
+                    (
+                        col.saturating_sub(VISIBLE_CARDS - 1),
+                        (col + VISIBLE_CARDS + 2).min(row.cards.len()),
+                    )
+                } else {
+                    (0, (VISIBLE_CARDS + 2).min(row.cards.len()))
+                };
+                for card in row.cards.get(lo..hi).into_iter().flatten() {
+                    if !card.image_url.is_empty() {
+                        keep.insert(card.image_url.clone());
+                        self.request_image(&card.image_url);
+                    }
+                }
+            }
+            self.evict_images(&keep, MAX_TV_IMAGES);
+        } else {
+            // Andre sider (detalje, afspiller, indstillinger) viser ingen
+            // plakater: slip dem, så især afspilleren har hukommelsen for sig
+            // selv.
+            let keep: HashSet<String> = HashSet::new();
+            self.evict_images(&keep, 0);
+        }
         let rows_model: Vec<PosterRow> = rows
             .iter()
             .enumerate()
@@ -6029,6 +6168,35 @@ impl Tvm {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poster_decode_width_follows_screen_scale() {
+        assert_eq!(tv_poster_decode_width(1.0), 172);
+        assert_eq!(tv_poster_decode_width(1.5), 258);
+        assert_eq!(tv_poster_decode_width(2.0), 344);
+        assert_eq!(tv_poster_decode_width(4.0), 360);
+        assert_eq!(tv_poster_decode_width(0.0), 172);
+        assert_eq!(tv_poster_decode_width(f32::NAN), 172);
+    }
+
+    #[test]
+    fn evict_order_keeps_visible_and_drops_oldest_first() {
+        let loaded: Vec<(String, u64)> = [("a", 1), ("b", 5), ("c", 2), ("d", 4), ("e", 3)]
+            .into_iter()
+            .map(|(u, t)| (u.to_string(), t))
+            .collect();
+        let keep: HashSet<String> = ["a".to_string()].into_iter().collect();
+        assert_eq!(
+            tv_images_to_evict(&loaded, &keep, 2),
+            vec!["c".to_string(), "e".to_string(), "d".to_string()]
+        );
+        assert!(tv_images_to_evict(&loaded, &keep, 5).is_empty());
+    }
+}
+
 /// Oversætter sprogkoder og sprognavne (da/dan/Danish/dansk) til én kode, så
 /// undertekster kan matches mod de foretrukne sprog.
 #[cfg(target_os = "android")]
@@ -6166,6 +6334,9 @@ fn build_tv(
         img_ready: Arc::new(Mutex::new(HashMap::new())),
         images: HashMap::new(),
         img_requested: HashSet::new(),
+        img_last_used: HashMap::new(),
+        img_tick: 0,
+        img_w: 0,
         icons: load_icons(),
         timer: None,
         #[cfg(target_os = "android")]

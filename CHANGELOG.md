@@ -5,6 +5,24 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2027.1.2] - 2027-01-02
+
+### Ændret
+
+- **Lavere RAM-forbrug i Windows-appen**: forsidens, søgningens,
+  bibliotekets, detaljesidens og «Fortsæt»-sidens plakater fylder ikke længere
+  i hukommelsen hele tiden. Når man forlader en side, slippes dens dekodede
+  billeder (både i visningen og i billedcachen), og de hentes igen fra
+  diskcachen, når siden vises igen. «Fortsæt» henter kun 500 px-billeder til de
+  ni kort på forsiden; resten hentes først på «Fortsæt»-siden. Sene
+  billedsvar til en side, man er gået væk fra, bliver kasseret.
+- **Lavere RAM-forbrug i Nuvio TV**: TV'et henter kun plakater til de rækker
+  og kort, der er synlige på skærmen (plus et lille forspring), i stedet for
+  alle kort i alle rækker på én gang. Billederne dekodes i skærmens faktiske
+  plakatbredde (højst 360 px), der er en grænse på 140 plakater i hukommelsen
+  (de ældste ryger først), og plakaterne frigives helt ved profilskift, log ud
+  og når man åbner en side uden plakater (fx afspilleren).
+
 ## [2027.1.1] - 2027-01-02
 
 ### Tilføjet
