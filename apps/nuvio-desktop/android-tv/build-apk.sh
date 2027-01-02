@@ -95,7 +95,9 @@ build_so() {
     local key upper bindgen_args
     key="$(printf '%s' "$triple" | tr '-' '_')"
     upper="$(printf '%s' "$triple" | tr 'a-z-' 'A-Z_')"
-    bindgen_args="--sysroot=$(native "$prebuilt/sysroot") -isystem $(native "$prebuilt/lib/clang/$clang_ver/include") -isystem $(native "$prebuilt/sysroot/usr/include") -isystem $(native "$prebuilt/sysroot/usr/include/$sysroot_triple")"
+    # libc++-headere skal ligge før C-headerne, ellers fejler Skia-bindgen på
+    # 32-bit arm (rust-skia har ingen forbyggede binærer til armv7).
+    bindgen_args="--sysroot=$(native "$prebuilt/sysroot") -isystem $(native "$prebuilt/sysroot/usr/include/c++/v1") -isystem $(native "$prebuilt/lib/clang/$clang_ver/include") -isystem $(native "$prebuilt/sysroot/usr/include/$sysroot_triple") -isystem $(native "$prebuilt/sysroot/usr/include")"
     echo "==> Bygger libnuvio_desktop_lib.so (release, $triple)"
     (
         export "CC_${key}=$(native "$cc")"
