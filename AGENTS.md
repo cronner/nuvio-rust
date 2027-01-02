@@ -27,7 +27,7 @@ License: GPL-3.0-or-later (see `LICENSE`).
 | UI | Slint `=1.19.1`, style `fluent-dark`, no WebView |
 | Playback | libmpv via hand-written FFI in `player.rs` (`libloading`, no bindgen) |
 | Binary | `target/release/nuvio-rust.exe` (package `nuvio-desktop`, lib `nuvio_desktop_lib`) |
-| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2027.1.0; `YYYY.M.PATCH` release-date versions) |
+| Version | `[workspace.package]` in the root `Cargo.toml` (currently 2027.1.1; `YYYY.M.PATCH` release-date versions) |
 | Database | `%APPDATA%\NuvioRust\nuvio.sqlite3` (SQLite, WAL) |
 | Cache | `%LOCALAPPDATA%\NuvioRust\Cache` (redb + `img_cache/`) |
 | Crash log | `%LOCALAPPDATA%\NuvioRust\crash.log` |
@@ -58,13 +58,19 @@ cargo build --release -p nuvio-desktop
   preview) eller `bash apps/nuvio-desktop/android-tv/build-apk.sh` (APK;
   kræver `JAVA_HOME` til JDK 17+, `ANDROID_HOME` med platform 35,
   build-tools 35, NDK 29 og cmake 3.22.1 samt
-  `rustup target add aarch64-linux-android`). Scriptet pakker og signerer selv
+  `rustup target add aarch64-linux-android armv7-linux-androideabi`).
+  Scriptet bygger en universal-APK med både arm64-v8a og armeabi-v7a, pakker og signerer selv
   APK'en, fordi cargo-apk2 ikke kan bruge versionsnumre som `2026.12.8`
   (major > 255 i versionCode). Android-delen er `#[cfg(target_os = "android")]`
-  i `tv.rs`, `src/lib.rs` og `src/player.rs`.
+  i `tv.rs`, `src/lib.rs`, `src/player.rs` og `src/player_assets.rs`; Java-
+  kilderne i `android-tv/java/com/nuvio/tv/` kan kun kompileres af Android-
+  workflowet (der er ingen Android SDK/JDK/NDK på Windows-maskinen).
 - Whenever Nuvio-rust gets new features or improvements, always also build the
   Android TV APK and put it on the same GitHub release. The release workflow
-  does this automatically in the `build-android-tv` job; build locally with
+  does this automatically in the `build-android-tv` job and attaches
+  `Nuvio-TV-<version>-android-tv-universal.apk` (arm64-v8a + armeabi-v7a),
+  the fixed copy `Nuvio-TV-android-tv.apk` (for the `releases/latest/download`
+  link) and later `SHA256SUMS`; build locally with
   `bash apps/nuvio-desktop/android-tv/build-apk.sh`. Keep the signing key in
   `apps/nuvio-desktop/android-tv/debug.keystore` unchanged so a new APK can
   update an installed one.
@@ -75,7 +81,7 @@ cargo build --release -p nuvio-desktop
 ## Tests
 
 ```bash
-cargo test --release --workspace --lib     # 298 unit tests
+cargo test --release --workspace --lib     # 301 unit tests
 cargo test --release -p nuvio-desktop --lib video_options::tests
 cargo test --release -p nuvio-desktop --lib player::player_tests
 cargo test --release -p nuvio-desktop --lib live_tv_tests   # Live TV catalog store
@@ -105,17 +111,17 @@ cargo test --release -p nuvio-desktop tracking     # Trakt/Simkl auth, sync and 
 | `Cargo.toml` / `Cargo.lock` | Workspace members, version, shared dependencies; lockfile is committed |
 | `rust-toolchain.toml` | Pinned MSVC toolchain |
 | `.github/workflows/ci.yml` | Release build on push/PR, fetches libmpv, uploads `nuvio-rust.exe` |
-| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, builds the Inno Setup installer, creates GitHub Release with CHANGELOG notes; `build-android-tv` builds the Android TV APK and attaches it to the same release |
+| `.github/workflows/release.yml` | Tag `v*` release: checks tag/version, fetches libmpv, builds, zips, builds the Inno Setup installer, creates GitHub Release with CHANGELOG notes, `SHA256SUMS` and the Android TV APKs (universal arm64+armv7 and fixed copy); `build-android-tv` builds both Rust Android targets; `update-website` runs `.github/scripts/update-site-release.mjs` and commits version/date/links/sizes to `docs/index.html` on `main` |
 | `installer/nuvio-rust.iss` | Inno Setup 6 script for the per-user Windows installer (`Nuvio-rust-<version>-windows-x64-setup.exe`) |
 | `apps/nuvio-desktop/Cargo.toml` | App package; `[[bin]] name = "nuvio-rust"`, `[lib] name = "nuvio_desktop_lib"` |
 | `apps/nuvio-desktop/build.rs` | Embeds libmpv (gzip), compiles `ui-native/app.slint`, embeds the Windows icon |
 | `apps/nuvio-desktop/src/main.rs` | Entry point (`nuvio_desktop_lib::run()`) |
-| `apps/nuvio-desktop/src/tv.rs` | Nuvio TV (Android TV) UI: login (officiel/privat server), sider, indstillinger, event-handlere, `android_main` og `launch_player` |
+| `apps/nuvio-desktop/src/tv.rs` | Nuvio TV (Android TV) UI: login (officiel/privat server), sider (bl.a. Live TV), indstillinger, event-handlere, selvopdatering, afspiller-hændelser (fremskridt, undertekster, næste afsnit), Trakt/Simkl/Floppy, `android_main`, `launch_player` og JNI til `PlayerActivity`/`setSubtitles` |
 | `apps/nuvio-desktop/src/tv_settings.rs` | TV-indstillingsskema: syv sektioner, labels/noter, `rows_for`/`set_value` (enhedstests) |
 | `apps/nuvio-desktop/src/tv_main.rs` | Windows-preview af TV-UI'et (`[[bin]] name = "nuvio-tv"`); `--demo`/`NUVIO_TV_DEMO=1` viser eksempeldata uden login/server |
 | `apps/nuvio-desktop/tv-preview.cmd` | Dobbelklik på Windows: starter `target\release\nuvio-tv.exe --demo` (eller `cargo run --release ... -- --demo`) |
 | `apps/nuvio-desktop/ui-tv/app.slint` | TV-UI til fjernbetjening; `build.rs` kompilerer den til `OUT_DIR/tv_ui.rs` |
-| `apps/nuvio-desktop/android-tv/` | Android TV-projekt: `AndroidManifest.xml`, `java/com/nuvio/tv/{MainActivity,PlayerActivity}.java`, `res/` (ikon, banner, tekster, tema), `build-apk.sh` (bygger og signerer APK'en) og `debug.keystore` (fast debug-signeringsnøgle) |
+| `apps/nuvio-desktop/android-tv/` | Android TV-projekt: `AndroidManifest.xml`, `java/com/nuvio/tv/{MainActivity,PlayerActivity,ApkInstaller,ApkProvider}.java` (`PlayerActivity` har undertekst-overlay, lydspor, spol/pause og `nativeEvent` tilbage til Rust; `ApkInstaller`/`ApkProvider` åbner installationsvinduet til selvopdatering), `res/` (ikon, banner, tekster, tema), `build-apk.sh` (bygger universal arm64+armv7-APK og signerer den) og `debug.keystore` (fast debug-signeringsnøgle) |
 | `apps/nuvio-desktop/src/lib.rs` | Backend: auth, Supabase, addons, catalogs, streams, commands, `launch_mpv_external`, `list_gpu_adapters`; `run()` only forwards to `ui_native::run()` |
 | `apps/nuvio-desktop/src/ui_native.rs` | Native UI glue and real startup (`ui_native::run()`): state (`Ctl`), labels (`L`), views, adaptive tick timer (33 ms busy / 200 ms idle, woken by `UiSender` and `bridge.rs`), Slint callbacks, `guard(...)` |
 | `apps/nuvio-desktop/src/ui_native_win.rs` | Win32 FFI: hosts the mpv child window, hooks mouse/keys/wheel, geometry, system tray icon and menu, `local_date_at` (`SystemTimeToTzSpecificLocalTime`) |
@@ -126,7 +132,7 @@ cargo test --release -p nuvio-desktop tracking     # Trakt/Simkl auth, sync and 
 | `apps/nuvio-desktop/src/bridge.rs` | Native replacement for the Tauri bits the backend used: `AppHandle`, `UiEvent` channel (`Json` for `emit`, typed `PlayerState` from `emit_player_state` so the 5 Hz mpv updates skip serde_json), `FromApp` state access |
 | `apps/nuvio-desktop/src/crash_log.rs` | Panic hook, `crash.log`, `note()` event log |
 | `apps/nuvio-desktop/src/media_controls.rs` | Windows SMTC media controls |
-| `apps/nuvio-desktop/src/player_assets.rs` | Subtitle cue parsing |
+| `apps/nuvio-desktop/src/player_assets.rs` | Subtitle cue parsing (AutoSync-liste og tidslinje med start/slut til TV-afspilleren, valgfri SDH-fjernelse) |
 | `apps/nuvio-desktop/src/{services,connected,skip,plugins_repo,metrics,updater}.rs` | Addon/service calls, connected-account and skip-chapter settings types, plugin repo, metrics, GitHub updater |
 | `apps/nuvio-desktop/src/player_overlay_linux.rs` | Linux-only overlay (not part of Windows releases) |
 | `apps/nuvio-desktop/ui-native/app.slint` | Entire Slint UI: components, global `L` (labels), global `Ico` (icons), views, `AppWindow`, `PlayerBar` (~5,000 lines) |
@@ -147,7 +153,7 @@ the tool folders `.freebuff/` and `.cloud-attachments/` are ignored by git.
 
 The website in `docs/` is plain HTML, CSS and JavaScript in Danish with the
 same facts as `README.md`. `docs/index.html` holds static fallback download
-links, sizes, version and date for 2027.1.0; `docs/site.js` replaces them
+links, sizes, version and date for 2027.1.1; `docs/site.js` replaces them
 with the latest GitHub Release at runtime. Bump the fallback values and asset
 links in `docs/index.html` when a release is cut, and keep `docs/index.html`
 in step with user-facing changes.

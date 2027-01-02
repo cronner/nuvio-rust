@@ -5,6 +5,59 @@ Formatet følger [Keep a Changelog](https://keepachangelog.com/da/1.1.0/).
 
 ## [Unreleased]
 
+## [2027.1.1] - 2027-01-02
+
+### Tilføjet
+
+- **Nuvio TV på Android 8 og både 32- og 64-bit**: APK'en er nu en
+  universal-APK med både 64-bit (`arm64-v8a`) og 32-bit (`armeabi-v7a`), så
+  den samme fil virker på ældre og nyere Android TV-bokse (Android 8/API 26
+  og nyere). Release-filen heder `Nuvio-TV-<version>-android-tv-universal.apk`,
+  og der lægges også en fast kopi `Nuvio-TV-android-tv.apk`, så adressen
+  `releases/latest/download/Nuvio-TV-android-tv.apk` altid henter den nyeste.
+- **Opdatering direkte på TV'et**: Nuvio TV tjekker GitHub ved start, viser en
+  note øverst, når der er en ny version, og henter og åbner Androids
+  installationsvindue under Indstillinger → System → «Opdater app». Første gang
+  skal «Installér ukendte apps» tillades for Nuvio TV.
+- **TV-afspilleren**: viser undertekster hentet fra undertekst-addons (eller
+  OpenSubtitles) ud fra de foretrukne sprog og med samme stil som på desktop
+  (størrelse, farver, kant, skygge, placering og skrifttype), vælger lydspor
+  efter lydsprogene, skifter lydspor med Op og slår undertekster til/fra med
+  Ned. Afspilleren fortsætter fra den gemte position og gemmer fremskridt
+  løbende til Fortsæt og Nuvio-kontoen (det manglende led mellem TV og
+  serveren), markerer afsnit/film som set ved 90 % og starter næste afsnit
+  automatisk, når et afsnit er slut.
+- **Live TV på TV'et**: ny side i venstre bjælke med kanaler fra en M3U-liste
+  (URL gemmes på TV'et), aktuel udsendelse fra TV-guiden, «Opdater kanaler»,
+  «Skift M3U-URL…» og afspilning af kanaler i den indbyggede afspiller.
+- **Trakt, Simkl og Floppy på TV'et**: under Indstillinger → Tjenester kan du
+  skrive Trakt Client ID/Client Secret og Simkl Client ID, forbinde med kode
+  eller PIN, slå scrobble, set-historik og positioner til/fra, forbinde og
+  synkronisere Floppy samt afbryde tjenesterne. TV-afspilleren sender
+  scrobble og Floppy-hændelser, og tjenesterne synkroniseres automatisk hvert
+  minut.
+- **Opdater profiler uden genstart**: på TV'et under Indstillinger → System (og i profilvælgeren når
+  kontoen har flere profiler) rækken «Opdater profiler», som
+  henter profillisten igen fra kontoen. På Windows er «Opdater profiler» lagt
+  i profilvælgeren nederst i sidepanelet. Profillisten hentes fortsat også
+  automatisk ved opstart.
+- **32-bit byg i release-workflowet**: Android-jobbet bygger nu både
+  `aarch64-linux-android` og `armv7-linux-androideabi`, lægger `SHA256SUMS`
+  på releasen og opdaterer automatisk `docs/index.html` med version, dato,
+  links og filstørrelser efter hver udgivelse.
+
+### Ændret
+
+- **Hjemmesiden**: ny sektion om Nuvio TV med download af APK'en (32- og
+  64-bit, Android 8+), Downloader/adb-vejledning og den faste APK-adresse.
+- **Release-workflowet** uploader nu både universal-APK'en og den faste APK-kopi
+  sammen med Windows-filerne og opdaterer hjemmesiden bagefter.
+
+### Rettet
+
+- **TV-fremskridt**: Nuvio-serveren har hele tiden gemt fremskridt, men
+  TV-afspilleren sendte aldrig positionen tilbage. Nu gør den.
+
 ## [2027.1.0] - 2027-01-01
 
 ### Tilføjet

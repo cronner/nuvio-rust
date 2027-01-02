@@ -6,10 +6,15 @@
 
   const REPO = "cronner/nuvio-rust";
 
-  // Only the three release assets the download links point at. Other .exe
-  // files in a future release (another architecture, a tool) are ignored.
+  // The release assets the download links point at: the three Windows files
+  // and the universal Android TV APK. Other files in the release (installer
+  // variants for another architecture, SHA256SUMS, the fixed-name APK copy)
+  // are ignored here.
   function assetKind(name) {
     const lower = String(name || "").toLowerCase();
+    if (lower.endsWith(".apk")) {
+      return lower.includes("android-tv") ? "apk" : null;
+    }
     if (!lower.endsWith(".exe") && !lower.endsWith(".zip")) return null;
     if (lower.endsWith("-setup.exe")) return "setup";
     if (lower.startsWith("nuvio-rust-") && lower.includes("-windows-x64")) {
@@ -17,6 +22,33 @@
       if (lower.endsWith(".zip")) return "zip";
     }
     return null;
+  }
+
+  // Releases carry the APK twice: the versioned universal APK and a
+  // fixed-name copy for releases/latest/download. Prefer the versioned one
+  // so the link text and the download URL match the shown version.
+  function apkRank(name) {
+    const lower = String(name || "").toLowerCase();
+    if (lower.includes("universal")) return 3;
+    if (/^nuvio-tv-\d/.test(lower)) return 2;
+    return 1;
+  }
+
+  function pickAssets(assets) {
+    const chosen = {};
+    for (const asset of assets || []) {
+      if (!asset || !asset.browser_download_url) continue;
+      const kind = assetKind(asset.name);
+      if (!kind) continue;
+      if (kind === "apk") {
+        if (!chosen.apk || apkRank(asset.name) > apkRank(chosen.apk.name)) {
+          chosen.apk = asset;
+        }
+      } else if (!chosen[kind]) {
+        chosen[kind] = asset;
+      }
+    }
+    return chosen;
   }
 
   async function loadLatestRelease() {
@@ -51,9 +83,10 @@
       }
     }
 
-    for (const asset of rel.assets || []) {
-      const kind = assetKind(asset.name);
-      if (!kind || !asset.browser_download_url) continue;
+    const assets = pickAssets(rel.assets);
+    for (const kind of ["setup", "exe", "zip", "apk"]) {
+      const asset = assets[kind];
+      if (!asset) continue;
       document.querySelectorAll(`[data-asset="${kind}"]`).forEach((el) => {
         el.href = asset.browser_download_url;
       });

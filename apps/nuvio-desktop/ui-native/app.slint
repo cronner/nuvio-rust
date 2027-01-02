@@ -350,6 +350,8 @@ export global L {
     in property <string> switch-profile: "";
     in property <string> account-settings: "";
     in property <string> profile-active: "";
+    in property <string> profile-refresh: "";
+    in property <string> profile-refreshing: "";
     in property <string> settings-profile: "";
     // Home
     in property <string> home-title: "";
@@ -8504,6 +8506,9 @@ export component AppWindow inherits Window {
     in property <string> account-lang;
     in property <[ProfileItem]> profiles;
     in-out property <bool> profile-menu-open: false;
+    // "Opdater profiler" row in the quick profile picker.
+    in-out property <bool> profile-refreshing: false;
+    in-out property <string> profile-refresh-error: "";
     in property <bool> is-guest: true;
     in-out property <bool> sign-out-busy: false;
     in property <string> description-lang: "da";
@@ -8737,6 +8742,7 @@ export component AppWindow inherits Window {
     callback lang-toggle();
     callback sign-out();
     callback profile-picked(int);
+    callback profiles-refresh();
     callback home-refresh();
     callback home-cols-changed(int);
     callback continue-refresh();
@@ -9322,6 +9328,7 @@ export component AppWindow inherits Window {
                 // så Kontoindstillinger altid er ét klik væk. Uden profiler
                 // åbnes Indstillinger → System med Konto-kortet.
                 if (root.profiles.length > 0) {
+                    root.profile-refresh-error = "";
                     root.profile-menu-open = true;
                 } else {
                     root.settings-section = "system";
@@ -9343,7 +9350,7 @@ export component AppWindow inherits Window {
                 x: 82px;
                 y: root.height - self.height - 24px;
                 width: 300px;
-                height: 116px + root.profiles.length * 56px;
+                height: 160px + root.profiles.length * 56px + (root.profile-refresh-error != "" ? 26px : 0px);
                 border-radius: 14px;
                 background: Theme.surface;
                 border-width: 1px;
@@ -9417,6 +9424,37 @@ export component AppWindow inherits Window {
                     Rectangle {
                         height: 1px;
                         background: Theme.border;
+                    }
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 10px;
+                        background: (ref-ta.has-hover && !root.profile-refreshing) ? rgba(255, 255, 255, 0.08) : transparent;
+                        Text {
+                            text: root.profile-refreshing ? L.profile-refreshing : L.profile-refresh;
+                            color: root.profile-refreshing ? Theme.muted : Theme.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            x: 8px;
+                            y: 0px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                        }
+                        ref-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if (!root.profile-refreshing) {
+                                    root.profiles-refresh();
+                                }
+                            }
+                        }
+                    }
+                    if (root.profile-refresh-error != "") : Text {
+                        text: root.profile-refresh-error;
+                        color: Theme.negative;
+                        font-size: 12px;
+                        height: 18px;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                     Rectangle {
                         height: 40px;

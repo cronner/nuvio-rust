@@ -863,7 +863,8 @@ export component TvApp inherits Window {
     forward-focus: keys;
 
     // Shell: 0 = login, 1 = home, 2 = continue, 3 = search, 4 = library,
-    // 5 = settings, 6 = addons, 7 = detail, 8 = streams, 9 = profiles.
+    // 5 = settings, 6 = addons, 7 = detail, 8 = streams, 9 = profiles,
+    // 10 = live tv.
     in-out property <int> page: 0;
     in-out property <[TvNav]> nav-items;
     in-out property <string> header-title;
@@ -1026,7 +1027,7 @@ export component TvApp inherits Window {
                     rows-scroll-y: root.set-scroll-y;
                 }
 
-                if (root.page == 6 || root.page == 8 || root.page == 9) : ListPage {
+                if (root.page == 6 || root.page == 8 || root.page == 9 || root.page == 10) : ListPage {
                     width: root.width - 240px;
                     height: root.height - 78px;
                     rows: root.list-rows;

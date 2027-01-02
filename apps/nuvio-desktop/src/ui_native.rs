@@ -327,6 +327,7 @@ enum BarAct {
 
 enum Msg {
     Auth(Result<crate::AuthStatusResponse, String>),
+    ProfilesRefreshed(u64, Result<crate::AuthStatusResponse, String>),
     SignOut(Result<(), String>),
     ServerSaved(Result<(), String>),
     HomeAck(u64, Result<crate::HomeCatalogStartAck, String>),
@@ -3667,6 +3668,8 @@ fn apply_labels(app: &AppWindow, en: bool) {
     l.set_switch_profile(t("Skift profil", "Switch profile"));
     l.set_account_settings(t("Kontoindstillinger", "Account settings"));
     l.set_profile_active(t("Aktiv", "Active"));
+    l.set_profile_refresh(t("Opdater profiler", "Refresh profiles"));
+    l.set_profile_refreshing(t("Henter profiler…", "Loading profiles…"));
     l.set_settings_profile(t("Profil", "Profile"));
     l.set_home_title(t("Hjem", "Home"));
     l.set_refresh(t("Opdater", "Refresh"));
@@ -4240,6 +4243,9 @@ struct Ctl {
     /// Increases on every profile switch or sign-out. Async results from an
     /// older profile are dropped so they cannot overwrite the new profile.
     profile_epoch: u64,
+    // "Opdater profiler" row in the quick profile picker.
+    profile_refreshing: bool,
+    profile_refresh_error: String,
     // login page messages (re-rendered when the language changes)
     login_error_src: Option<LoginErr>,
     login_status_src: Option<LoginStatus>,
@@ -4966,6 +4972,78 @@ impl Ctl {
                 self.app.set_settings_status(shared(&msg));
             }
         }
+    }
+
+    /// Pulls the profile list from the server again without switching profile
+    /// or restarting the app ("Opdater profiler" in the quick profile picker).
+    fn refresh_profiles_now(&mut self) {
+        if self.profile_refreshing {
+            return;
+        }
+        self.profile_refreshing = true;
+        self.profile_refresh_error.clear();
+        self.push_profile_refresh_state();
+        let epoch = self.profile_epoch;
+        let state = crate::bridge::app_state();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::refresh_profiles(state).await;
+            let _ = tx.send(Msg::ProfilesRefreshed(epoch, res));
+        });
+    }
+
+    fn push_profile_refresh_state(&mut self) {
+        self.app.set_profile_refreshing(self.profile_refreshing);
+        self.app
+            .set_profile_refresh_error(shared(&self.profile_refresh_error));
+    }
+
+    fn on_profiles_refreshed(
+        &mut self,
+        epoch: u64,
+        res: Result<crate::AuthStatusResponse, String>,
+    ) {
+        if epoch != self.profile_epoch {
+            return;
+        }
+        self.profile_refreshing = false;
+        match res {
+            Ok(st) => {
+                self.profile_refresh_error.clear();
+                if st.signed_in || st.is_guest {
+                    if st.active_profile_index != self.active_profile_index {
+                        // The active profile no longer exists on the server.
+                        // Follow the backend fallback and reload the new profile.
+                        self.app.set_profile_menu_open(false);
+                        self.apply_profile_login(&st, true);
+                        let msg = self.t("Profilen blev skiftet.", "The profile was switched.");
+                        self.app.set_settings_status(shared(&msg));
+                    } else {
+                        self.profiles = st.profiles.clone();
+                        self.active_profile_index = st.active_profile_index;
+                        self.publish_profiles();
+                        self.account_email = st.email.clone();
+                        self.account_is_guest = st.is_guest;
+                        self.account_connected = st.signed_in;
+                        let profile_name = st
+                            .profiles
+                            .iter()
+                            .find(|p| p.profile_index == st.active_profile_index)
+                            .map(|p| p.name.trim().to_string())
+                            .unwrap_or_default();
+                        self.account_profile = profile_name;
+                        self.update_account_label();
+                    }
+                }
+            }
+            Err(_) => {
+                self.profile_refresh_error = self.t(
+                    "Kunne ikke hente profilerne. Prøv igen.",
+                    "Could not refresh the profiles. Try again.",
+                );
+            }
+        }
+        self.push_profile_refresh_state();
     }
 
     /// Applies the signed-in or guest profile state: account card, profile
@@ -7814,6 +7892,10 @@ impl Ctl {
 
     fn reset_session_data(&mut self) {
         self.profile_epoch = self.profile_epoch.wrapping_add(1);
+        self.profile_refreshing = false;
+        self.profile_refresh_error.clear();
+        self.app.set_profile_refreshing(false);
+        self.app.set_profile_refresh_error(shared(""));
         crate::bridge::state_ref()
             .home_catalog_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -16088,6 +16170,7 @@ impl Ctl {
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Auth(res) => self.on_auth(res),
+            Msg::ProfilesRefreshed(epoch, res) => self.on_profiles_refreshed(epoch, res),
             Msg::SignOut(res) => match res {
                 Ok(()) => {
                     self.app.set_sign_out_busy(false);
@@ -16692,6 +16775,8 @@ pub fn run() {
         profiles: Vec::new(),
         active_profile_index: 0,
         profile_epoch: 0,
+        profile_refreshing: false,
+        profile_refresh_error: String::new(),
         login_error_src: None,
         login_status_src: None,
         update_info: None,
@@ -16994,6 +17079,10 @@ pub fn run() {
         let c = ctl.clone();
         app.on_profile_picked(move |index| {
             guard(|| c.borrow_mut().pick_profile(index));
+        });
+        let c = ctl.clone();
+        app.on_profiles_refresh(move || {
+            guard(|| c.borrow_mut().refresh_profiles_now());
         });
         let c = ctl.clone();
         app.on_home_refresh(move || {

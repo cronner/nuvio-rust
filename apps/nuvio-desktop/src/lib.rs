@@ -20,14 +20,94 @@ mod plugins_repo;
 mod skip;
 mod updater;
 
-// Nuvio TV på Android: selvopdatering af APK'en er ikke bygget ind endnu.
+// Nuvio TV på Android: åbner systemets installationsvindue for en hentet
+// APK. JavaVM og activity-pointerne kommer fra android_main i tv.rs.
 #[cfg(target_os = "android")]
 mod android_apk {
+    use jni::objects::{Global, JClass};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::OnceLock;
+
+    static VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    // Java-klasserne slås op på android_main-tråden, hvor app'ens ClassLoader
+    // virker, og gemmes som globale referencer. Tokio-tråde kan ikke selv slå
+    // app-klasser op med FindClass.
+    static PLAYER_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
+    static INSTALLER_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
+
+    pub(crate) fn set_context(vm: *mut c_void, activity: *mut c_void) {
+        VM.store(vm, Ordering::Release);
+        ACTIVITY.store(activity, Ordering::Release);
+        cache_classes(vm);
+    }
+
+    fn cache_classes(vm_ptr: *mut c_void) {
+        use jni::jni_str;
+        use jni::JavaVM;
+
+        if vm_ptr.is_null() {
+            return;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            if let Ok(class) = env.load_class(jni_str!("com.nuvio.tv.PlayerActivity")) {
+                let _ = PLAYER_CLASS.set(env.new_global_ref(class)?);
+            }
+            if let Ok(class) = env.load_class(jni_str!("com.nuvio.tv.ApkInstaller")) {
+                let _ = INSTALLER_CLASS.set(env.new_global_ref(class)?);
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn player_class() -> Option<&'static Global<JClass<'static>>> {
+        PLAYER_CLASS.get()
+    }
+
+    fn installer_class() -> Option<&'static Global<JClass<'static>>> {
+        INSTALLER_CLASS.get()
+    }
+
     pub async fn install_apk(
         _app: &crate::bridge::AppHandle,
-        _apk_path: &std::path::Path,
+        apk_path: &std::path::Path,
     ) -> Result<(), String> {
-        Err("Selvopdatering virker ikke endnu på Nuvio TV.".to_string())
+        use jni::JavaVM;
+        use jni::jni_sig;
+        use jni::jni_str;
+        use jni::objects::{JObject, JValue};
+
+        let vm_ptr = VM.load(Ordering::Acquire);
+        let activity_ptr = ACTIVITY.load(Ordering::Acquire);
+        if vm_ptr.is_null() || activity_ptr.is_null() {
+            return Err("Opdatering virker ikke på dette TV.".to_string());
+        }
+        let Some(class) = installer_class() else {
+            return Err("Opdatering virker ikke på dette TV.".to_string());
+        };
+        let path = apk_path.to_string_lossy().to_string();
+        let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+        let result = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+            let activity = unsafe {
+                JObject::from_raw(&*env, activity_ptr as jni::sys::jobject)
+            };
+            let path_s = env.new_string(&path)?;
+            let ret = env.call_static_method(
+                class,
+                jni_str!("install"),
+                jni_sig!("(Landroid/content/Context;Ljava/lang/String;)I"),
+                &[JValue::from(&activity), JValue::from(&path_s)],
+            )?;
+            ret.i()
+        });
+        match result {
+            Ok(0) => Ok(()),
+            Ok(1) => Err("permission".to_string()),
+            Ok(_) => Err("Kunne ikke åbne installationen på TV'et.".to_string()),
+            Err(e) => Err(format!("Kunne ikke åbne installationen på TV'et: {e}")),
+        }
     }
 }
 
@@ -1117,6 +1197,59 @@ async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatusRespons
         } else {
             cached_profiles
         },
+        active_profile_index,
+    })
+}
+
+/// Pulls the profile list from the server again on demand (the "Opdater" row
+/// in the profile picker on Windows and the profile refresh on Nuvio TV).
+/// Keeps the cached list when the server cannot be reached or returns no
+/// profiles; an active profile that no longer exists falls back to the first
+/// profile. A guest or a signed-out app gets the current auth status back.
+async fn refresh_profiles(state: State<'_, AppState>) -> Result<AuthStatusResponse, String> {
+    let Some(saved_session) = load_session_inner(&state.kv) else {
+        return get_auth_status(state).await;
+    };
+    let (client, server) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ensure_supabase_client(&state),
+    )
+    .await
+    .map_err(|_| "Could not connect to the server in time.".to_string())?
+    .map_err(|e| format!("Could not connect to the server: {e}"))?;
+    let active_sess = if let Some(cur) = client.current_session() {
+        cur
+    } else {
+        client.import_session(saved_session.clone());
+        saved_session
+    };
+    let pulled = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.pull_profiles(),
+    )
+    .await
+    .map_err(|_| "The server did not answer in time.".to_string())?
+    .map_err(|e| format!("Could not fetch profiles: {e}"))?;
+    if pulled.is_empty() {
+        return Err("The server returned no profiles.".to_string());
+    }
+    let active_profile_index = state
+        .kv
+        .namespace("profiles")
+        .get_int("active_index")
+        .ok()
+        .flatten()
+        .unwrap_or(1) as i32;
+    let active_profile_index =
+        adopt_pulled_profiles(&state.kv, active_profile_index, pulled);
+    let user = active_sess.user.clone();
+    Ok(AuthStatusResponse {
+        signed_in: true,
+        is_guest: false,
+        email: user.as_ref().and_then(|u| u.email.clone()),
+        user_id: user.as_ref().map(|u| u.id.clone()),
+        server: Some(server),
+        profiles: load_profiles_inner(&state.kv),
         active_profile_index,
     })
 }

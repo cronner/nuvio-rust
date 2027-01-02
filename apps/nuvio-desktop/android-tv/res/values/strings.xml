@@ -5,4 +5,12 @@
     <string name="player_no_url">Ingen stream-URL.</string>
     <string name="player_error">Kunne ikke afspille streamen.</string>
     <string name="player_back_hint">Tryk Tilbage for at stoppe.</string>
+    <string name="update_allow_install">Tillad «Installér ukendte apps» til Nuvio TV, og prøv igen.</string>
+    <string name="player_audio_track">Lyd: %1$s</string>
+    <string name="player_audio_none">Ingen lydspor fundet</string>
+    <string name="player_audio_default">Standard</string>
+    <string name="player_subs_on">Undertekster: til</string>
+    <string name="player_subs_off">Undertekster: fra</string>
+    <string name="player_subs_none">Ingen undertekster fundet</string>
+    <string name="player_resume">Fortsætter fra %1$s</string>
 </resources>

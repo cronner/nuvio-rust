@@ -714,6 +714,25 @@ kbd {
   font-weight: 600;
 }
 
+/* ---------- Nuvio TV ---------- */
+
+.tv-download {
+  margin: 4px 0 2px;
+}
+.tv-note {
+  margin: 14px 0 14px;
+  color: var(--muted-2);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+.tv-note code,
+.apk-link code {
+  overflow-wrap: anywhere;
+}
+.tv-steps {
+  margin-bottom: 14px;
+}
+
 /* ---------- Update ---------- */
 
 .update-grid {

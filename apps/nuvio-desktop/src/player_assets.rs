@@ -9,13 +9,81 @@ pub struct SubtitleCueItem {
     pub text: String,
 }
 
+/// En undertekstlinje med både start- og sluttid, klar til visning i den
+/// indbyggede Android TV-afspiller.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubtitleCueSpan {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
+struct RawCue {
+    start_ms: i64,
+    end_ms: Option<i64>,
+    text: String,
+}
+
 /// Parses SRT, WebVTT, ASS/SSA, or TTML/DFXP subtitle text into sorted cue entries for AutoSync.
 pub fn parse_subtitle_cues(raw: &str) -> Vec<SubtitleCueItem> {
+    parse_raw_cues(raw)
+        .into_iter()
+        .enumerate()
+        .map(|(index, cue)| SubtitleCueItem {
+            index,
+            time_ms: cue.start_ms,
+            time_label: format_cue_clock(cue.start_ms),
+            text: cue.text,
+        })
+        .collect()
+}
+
+/// Som `parse_subtitle_cues`, men beholder sluttiden og kan fjerne
+/// SDH-markeringer som `[musik]` og `(grin)`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn parse_subtitle_spans(raw: &str, strip_sdh: bool) -> Vec<SubtitleCueSpan> {
+    let mut cues = parse_raw_cues(raw);
+    if strip_sdh {
+        for cue in &mut cues {
+            cue.text = strip_sdh_markers(&cue.text);
+        }
+        cues.retain(|cue| !cue.text.is_empty());
+    }
+    let count = cues.len();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = cues[i].start_ms.max(0);
+        // Mangler sluttiden (eller er den ugyldig), vises linjen indtil den
+        // næste begynder, dog højst otte sekunder.
+        let fallback = if i + 1 < count {
+            cues[i + 1].start_ms.min(start + 8000)
+        } else {
+            start + 5000
+        };
+        let end = match cues[i].end_ms {
+            Some(end) if end > start => end,
+            _ => fallback.max(start + 500),
+        };
+        out.push(SubtitleCueSpan {
+            start_ms: start,
+            end_ms: end,
+            text: cues[i].text.clone(),
+        });
+    }
+    out
+}
+
+fn parse_raw_cues(raw: &str) -> Vec<RawCue> {
     let cleaned = raw
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let sample: String = cleaned.chars().take(4096).collect::<String>().to_ascii_lowercase();
+    let sample: String = cleaned
+        .chars()
+        .take(4096)
+        .collect::<String>()
+        .to_ascii_lowercase();
     let mut cues = if sample.contains("[events]") && sample.contains("dialogue:") {
         parse_ass_cues(&cleaned)
     } else if (sample.contains("<tt") || sample.contains("ttml")) && sample.contains("<p") {
@@ -23,23 +91,41 @@ pub fn parse_subtitle_cues(raw: &str) -> Vec<SubtitleCueItem> {
     } else {
         parse_timed_text_cues(&cleaned)
     };
+    cues.sort_by_key(|cue| cue.start_ms);
+    // Ugyldige eller manglende sluttider gøres til `None`, så de kan udfyldes
+    // ud fra næste linje.
+    for cue in &mut cues {
+        if let Some(end) = cue.end_ms
+            && end <= cue.start_ms
+        {
+            cue.end_ms = None;
+        }
+    }
+    cues
+}
 
-    cues.sort_by_key(|(ms, _)| *ms);
-    cues.into_iter()
-        .enumerate()
-        .map(|(index, (time_ms, text))| SubtitleCueItem {
-            index,
-            time_ms,
-            time_label: format_cue_clock(time_ms),
-            text,
-        })
-        .collect()
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn strip_sdh_markers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth_square = 0usize;
+    let mut depth_round = 0usize;
+    for ch in input.chars() {
+        match ch {
+            '[' => depth_square += 1,
+            ']' => depth_square = depth_square.saturating_sub(1),
+            '(' => depth_round += 1,
+            ')' => depth_round = depth_round.saturating_sub(1),
+            _ if depth_square == 0 && depth_round == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// SRT and WebVTT share `start --> end` timing lines. Scanning line by line
 /// also skips WebVTT headers, NOTE/STYLE blocks and cue ids without breaking on
 /// blank lines that contain spaces.
-fn parse_timed_text_cues(text: &str) -> Vec<(i64, String)> {
+fn parse_timed_text_cues(text: &str) -> Vec<RawCue> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let timing = |line: &str| -> Option<(i64, Option<i64>)> {
         let (start_raw, end_raw) = line.split_once("-->")?;
@@ -67,7 +153,11 @@ fn parse_timed_text_cues(text: &str) -> Vec<(i64, String)> {
         }
         let body = strip_tags_and_ass(&parts.join(" "));
         if !body.is_empty() {
-            cues.push((start_ms, body));
+            cues.push(RawCue {
+                start_ms,
+                end_ms,
+                text: body,
+            });
         }
         i = j.max(i + 1);
     }
@@ -82,7 +172,7 @@ fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// ASS/SSA events. Reads the `Format:` line so custom field orders work,
 /// instead of assuming the default ten columns with Text at the end.
-fn parse_ass_cues(text: &str) -> Vec<(i64, String)> {
+fn parse_ass_cues(text: &str) -> Vec<RawCue> {
     let mut cues = Vec::new();
     let mut in_events = false;
     let mut field_count = 10usize;
@@ -133,20 +223,25 @@ fn parse_ass_cues(text: &str) -> Vec<(i64, String)> {
         let Some(start_ms) = parse_timestamp_ms(parts[start_idx].trim()) else {
             continue;
         };
-        if let Some(end_ms) = parts.get(end_idx).and_then(|v| parse_timestamp_ms(v.trim()))
+        let end_ms = parts.get(end_idx).and_then(|v| parse_timestamp_ms(v.trim()));
+        if let Some(end_ms) = end_ms
             && end_ms <= start_ms
         {
             continue;
         }
         let body = strip_tags_and_ass(parts[text_idx]);
         if !body.is_empty() {
-            cues.push((start_ms, body));
+            cues.push(RawCue {
+                start_ms,
+                end_ms,
+                text: body,
+            });
         }
     }
     cues
 }
 
-fn parse_ttml_cues(text: &str) -> Vec<(i64, String)> {
+fn parse_ttml_cues(text: &str) -> Vec<RawCue> {
     let lower = text.to_ascii_lowercase();
     let mut cues = Vec::new();
     let mut pos = 0usize;
@@ -182,15 +277,19 @@ fn parse_ttml_cues(text: &str) -> Vec<(i64, String)> {
         let Some(start_ms) = parse_ttml_timestamp(start_raw) else {
             continue;
         };
-        let end_ms = attr_value(attrs, "end")
-            .and_then(parse_ttml_timestamp)
-            .unwrap_or(start_ms + 3000);
-        if end_ms <= start_ms {
+        let end_ms = attr_value(attrs, "end").and_then(parse_ttml_timestamp);
+        if let Some(end_ms) = end_ms
+            && end_ms <= start_ms
+        {
             continue;
         }
         let body = strip_tags_and_ass(body_raw);
         if !body.is_empty() {
-            cues.push((start_ms, body));
+            cues.push(RawCue {
+                start_ms,
+                end_ms,
+                text: body,
+            });
         }
     }
     cues
@@ -422,5 +521,33 @@ mod tests {
         assert_eq!(format_cue_clock(-1), "00:00");
         assert_eq!(format_cue_clock(61_000), "01:01");
         assert_eq!(format_cue_clock(3_661_000), "01:01:01");
+    }
+
+    #[test]
+    fn spans_keep_end_times_and_strip_sdh() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,250\n[music] Hello (softly)\n\n2\n00:00:04,000 --> 00:00:05,000\nSecond\n";
+        let spans = parse_subtitle_spans(srt, true);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start_ms, 1_000);
+        assert_eq!(spans[0].end_ms, 3_250);
+        assert_eq!(spans[0].text, "Hello");
+        assert_eq!(spans[1].text, "Second");
+
+        let no_strip = parse_subtitle_spans(srt, false);
+        assert_eq!(no_strip[0].text, "[music] Hello (softly)");
+
+        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.00,0:00:04.50,Default,,0,0,0,,Hej\n";
+        let spans = parse_subtitle_spans(ass, false);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].end_ms, 4_500);
+    }
+
+    #[test]
+    fn spans_fill_missing_end_from_next_cue() {
+        let vtt = "WEBVTT\n\n00:01.000 --> \nFirst\n\n00:03.000 --> 00:04.000\nSecond\n";
+        let spans = parse_subtitle_spans(vtt, false);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].end_ms, 3_000);
+        assert_eq!(spans[1].end_ms, 4_000);
     }
 }

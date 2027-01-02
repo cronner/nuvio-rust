@@ -8,6 +8,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Selvopdatering: hent og installér en nyere APK fra appen. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Android TV: Leanback er påkrævet, touchskærm er ikke. -->
     <uses-feature
@@ -52,6 +54,13 @@
             android:exported="false"
             android:screenOrientation="landscape"
             android:theme="@style/Theme.NuvioTv.Player" />
+
+        <!-- Giver installationsvinduet læseadgang til den hentede APK. -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="com.nuvio.tv.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

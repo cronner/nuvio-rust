@@ -24,8 +24,58 @@ use nuvio_core::integrations::addons::{AddonClient, AddonManifest, MetaPreview};
 use nuvio_core::storage::{AppPaths, CacheStore, KvStore};
 
 use crate::tv_settings::{self, Kind, RowView};
+use nuvio_core::integrations::floppy::FloppyTarget;
+#[cfg(target_os = "android")]
+use nuvio_core::integrations::floppy::FloppyAction;
+#[cfg(target_os = "android")]
+use nuvio_core::supabase::WatchProgressSyncEntry;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 include!(concat!(env!("OUT_DIR"), "/tv_ui.rs"));
+
+/// Antal millisekunder mellem hver gemning af afspillerens position.
+#[cfg(target_os = "android")]
+const PLAY_SAVE_INTERVAL_MS: i64 = 10_000;
+
+/// Den aktuelle afspillersession (0 = ingen). Undertekster og lydspor bruger
+/// den til at kende forskel mellem to afspilninger.
+#[cfg(target_os = "android")]
+static PLAYER_SESSION: AtomicU64 = AtomicU64::new(0);
+
+/// Hændelser fra PlayerActivity (Java-tråden) til TV-UI'ets tick.
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy)]
+struct PlayerEvent {
+    kind: i32,
+    token: i64,
+    position_ms: i64,
+    duration_ms: i64,
+}
+
+#[cfg(target_os = "android")]
+static PLAYER_EVENTS: Mutex<Vec<PlayerEvent>> = Mutex::new(Vec::new());
+
+/// Kaldes fra PlayerActivity.java: 0 = startet, 1 = pause, 2 = fortsat,
+/// 3 = position, 4 = slut, 5 = stoppet (Tilbage).
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nuvio_tv_PlayerActivity_nativeEvent(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    kind: i32,
+    token: i64,
+    position_ms: i64,
+    duration_ms: i64,
+) {
+    if let Ok(mut q) = PLAYER_EVENTS.lock() {
+        q.push(PlayerEvent {
+            kind,
+            token,
+            position_ms,
+            duration_ms,
+        });
+    }
+}
 
 const PAGE_LOGIN: i32 = 0;
 const PAGE_HOME: i32 = 1;
@@ -37,13 +87,15 @@ const PAGE_ADDONS: i32 = 6;
 const PAGE_DETAIL: i32 = 7;
 const PAGE_STREAMS: i32 = 8;
 const PAGE_PROFILES: i32 = 9;
+const PAGE_LIVE: i32 = 10;
 
 /// Siderne i venstre navigation, i samme rækkefølge som knapperne.
-const NAV_PAGES: [i32; 6] = [
+const NAV_PAGES: [i32; 7] = [
     PAGE_HOME,
     PAGE_CONTINUE,
     PAGE_SEARCH,
     PAGE_LIBRARY,
+    PAGE_LIVE,
     PAGE_SETTINGS,
     PAGE_ADDONS,
 ];
@@ -227,6 +279,37 @@ struct StreamCtx {
     episode_title: Option<String>,
 }
 
+/// En igangværende Trakt- eller Simkl-forbindelse, hvor brugeren skal skrive
+/// en kode på tjenestens hjemmeside.
+#[derive(Clone)]
+struct TrackingWait {
+    provider: &'static str,
+    code: String,
+    url: String,
+}
+
+/// Afspillerens aktive session. Bruges til at gemme fremskridt, markere set,
+/// sende scrobble og finde næste afsnit, når afspilleren melder tilbage.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct PlayCtx {
+    token: i64,
+    content_id: String,
+    content_type: String,
+    title: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+    video_id: String,
+    progress_key: String,
+    position_ms: i64,
+    duration_ms: i64,
+    started: bool,
+    paused: bool,
+    last_save_ms: i64,
+    auto_marked: bool,
+    scrobble: bool,
+    floppy: Option<FloppyTarget>,
+}
+
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 struct StreamEntry {
@@ -251,6 +334,7 @@ enum EditPurpose {
     Password,
     Search,
     AddonUrl,
+    LiveUrl,
     SettingText { id: &'static str },
 }
 
@@ -268,9 +352,33 @@ enum Msg {
         result: Result<Value, String>,
     },
     StreamsStarted(Result<(), String>),
+    LiveLoaded(Result<crate::LiveLoadResult, String>),
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    LiveLink {
+        title: String,
+        result: Result<(String, HashMap<String, String>), String>,
+    },
     ProfileLibrary(u64, Result<Vec<Value>, String>),
     ProfileAddons(u64, Result<Option<Vec<crate::StoredAddon>>, String>),
     ProfileWatched(u64, Result<Vec<String>, String>),
+    ProfilesRefreshed(Result<crate::AuthStatusResponse, String>),
+    UpdateChecked(Result<crate::updater::AppUpdateInfo, String>),
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    UpdateInstalled(Result<(), String>),
+    TrackingCode {
+        provider: &'static str,
+        auth_gen: u64,
+        code: String,
+        url: String,
+    },
+    TrackingAuthDone {
+        provider: &'static str,
+        auth_gen: u64,
+        result: Result<String, String>,
+    },
+    TrackingSynced(Result<crate::tracking::TrackingSyncSummary, String>, bool),
+    FloppyConnected(Result<(), String>),
+    FloppySynced(Result<crate::floppy::FloppySyncSummary, String>, bool),
     ImageReady,
 }
 
@@ -290,11 +398,20 @@ enum DetailAct {
     ToggleLibrary,
 }
 
+#[derive(Clone)]
+enum LiveAct {
+    None,
+    Refresh,
+    ChangeUrl,
+    Play(String),
+}
+
 struct NavIcons {
     home: Image,
     cont: Image,
     search: Image,
     library: Image,
+    live: Image,
     settings: Image,
     addons: Image,
 }
@@ -308,6 +425,7 @@ fn load_icons() -> NavIcons {
         cont: svg(include_bytes!("../ui-native/icons/continue.svg")),
         search: svg(include_bytes!("../ui-native/icons/search.svg")),
         library: svg(include_bytes!("../ui-native/icons/library.svg")),
+        live: svg(include_bytes!("../ui-native/icons/live-tv.svg")),
         settings: svg(include_bytes!("../ui-native/icons/settings.svg")),
         addons: svg(include_bytes!("../ui-native/icons/add.svg")),
     }
@@ -1104,6 +1222,39 @@ struct Tvm {
     // Bibliotek
     library_items: Vec<LibraryItem>,
 
+    // Live TV
+    live_catalog: crate::LiveCatalog,
+    live_status: String,
+    live_loading: bool,
+
+    // Afspiller, undertekster og næste afsnit
+    play_ctx: Option<PlayCtx>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    play_token: i64,
+    auto_play_streams: bool,
+    watched_keys: HashSet<String>,
+
+    // Opdatering af appen
+    update_info: Option<crate::updater::AppUpdateInfo>,
+    update_checking: bool,
+    update_busy: bool,
+    update_checked: bool,
+    update_error: String,
+    update_status: String,
+
+    // Profilopdatering
+    profiles_refreshing: bool,
+    profiles_refresh_error: String,
+
+    // Trakt, Simkl og Floppy
+    tracking_wait: Option<TrackingWait>,
+    tracking_gen: u64,
+    tracking_cancel: Arc<AtomicU64>,
+    tracking_syncing: bool,
+    tracking_last_auto_ms: i64,
+    floppy_syncing: bool,
+    floppy_last_auto_ms: i64,
+
     // Indstillinger
     set_sec: usize,
     set_focus_nav: bool,
@@ -1219,6 +1370,20 @@ impl Tvm {
         self.streams_status.clear();
         self.streams_idle_status.clear();
         self.set_status.clear();
+        self.play_ctx = None;
+        self.auto_play_streams = false;
+        self.watched_keys.clear();
+        self.update_info = None;
+        self.update_checking = false;
+        self.update_busy = false;
+        self.update_checked = false;
+        self.update_error.clear();
+        self.update_status.clear();
+        self.profiles_refreshing = false;
+        self.profiles_refresh_error.clear();
+        self.tracking_wait = None;
+        self.tracking_syncing = false;
+        self.floppy_syncing = false;
         #[cfg(not(target_os = "android"))]
         if let Ok(start) = std::env::var("NUVIO_TV_DEMO_PAGE") {
             self.demo_goto(&start);
@@ -1254,6 +1419,12 @@ impl Tvm {
                 self.set_row = 0;
             }
             "addons" => self.page = PAGE_ADDONS,
+            "live" => {
+                self.page = PAGE_LIVE;
+                self.nav_focus = None;
+                self.list_focus = 0;
+                self.list_scroll = 0.0;
+            }
             "detail" => {
                 self.open_detail(DetailTarget {
                     media_type: "series".to_string(),
@@ -1406,8 +1577,22 @@ impl Tvm {
         self.streams_loading = false;
         self.streams_status.clear();
         self.streams_idle_status.clear();
+        self.live_loading = false;
+        self.live_status.clear();
+        self.load_live();
         self.addons_status.clear();
         self.set_status.clear();
+        self.play_ctx = None;
+        self.auto_play_streams = false;
+        self.watched_keys.clear();
+        self.tracking_wait = None;
+        self.tracking_gen = self.tracking_gen.wrapping_add(1);
+        self.tracking_cancel
+            .store(self.tracking_gen, Ordering::Relaxed);
+        self.tracking_syncing = false;
+        self.floppy_syncing = false;
+        #[cfg(target_os = "android")]
+        PLAYER_SESSION.store(0, Ordering::Relaxed);
         self.set_focus_nav = true;
         self.edit = None;
         if self.demo {
@@ -1428,6 +1613,9 @@ impl Tvm {
                 crate::list_addons(crate::bridge::app_state()).unwrap_or_default();
             self.spawn_profile_sync(profile_gen);
             self.start_home();
+        }
+        if !self.demo {
+            self.check_update();
         }
         self.dirty = true;
     }
@@ -1741,6 +1929,7 @@ impl Tvm {
         self.rows_scroll = 0.0;
         self.list_focus = 0;
         self.list_scroll = 0.0;
+        self.auto_play_streams = false;
         match page {
             PAGE_HOME => {
                 if !self.home_done && !self.home_loading {
@@ -1768,6 +1957,12 @@ impl Tvm {
                 }
                 self.addons_status.clear();
             }
+            PAGE_LIVE => {
+                self.load_live();
+                if !self.live_loading {
+                    self.live_status.clear();
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -1788,6 +1983,7 @@ impl Tvm {
                 self.list_scroll = 0.0;
             }
             PAGE_STREAMS => {
+                self.auto_play_streams = false;
                 self.page = PAGE_DETAIL;
                 self.nav_focus = None;
                 self.list_focus = 0;
@@ -1919,6 +2115,14 @@ impl Tvm {
                             let _ = tx.send(Msg::Addons(list, String::new()));
                         });
                     }
+                }
+            }
+            EditPurpose::LiveUrl => {
+                let url = text.trim().to_string();
+                if url.is_empty() {
+                    self.live_status = self.t("Skriv en M3U-URL.", "Enter an M3U URL.");
+                } else {
+                    self.start_live_load(url);
                 }
             }
             EditPurpose::SettingText { id } => {
@@ -2078,7 +2282,585 @@ impl Tvm {
         if self.profiles.len() <= 1 {
             rows.retain(|r| r.id != "switch_profile");
         }
+        for row in rows.iter_mut() {
+            match row.id {
+                "update" => self.fill_update_row(row),
+                "trakt_connect" => self.fill_provider_row(row, "trakt"),
+                "simkl_connect" => self.fill_provider_row(row, "simkl"),
+                "floppy_connect" | "floppy_sync" | "floppy_disconnect" => {
+                    self.fill_floppy_row(row)
+                }
+                _ => {}
+            }
+        }
         rows
+    }
+
+    fn fill_update_row(&self, row: &mut RowView) {
+        row.value_label.clear();
+        if self.demo {
+            row.note = self.t(
+                "Opdatering er slået fra i demotilstand.",
+                "Updates are off in demo mode.",
+            );
+            return;
+        }
+        if self.update_busy {
+            row.note = self.t(
+                "Henter opdatering og åbner installationsvinduet…",
+                "Downloading the update and opening the installer…",
+            );
+            return;
+        }
+        if self.update_checking {
+            row.value_label = self.t("Tjekker…", "Checking…");
+            row.note = self.t("Tjekker for ny version…", "Checking for a new version…");
+            return;
+        }
+        if let Some(info) = &self.update_info {
+            if info.update_available {
+                row.value_label = format!(
+                    "{} {}",
+                    self.t("Ny version", "New version"),
+                    info.latest_version
+                );
+                row.note = if self.update_status.is_empty() {
+                    self.t(
+                        "Tryk OK for at hente og installere den nye version.",
+                        "Press OK to download and install the new version.",
+                    )
+                } else {
+                    self.update_status.clone()
+                };
+            } else {
+                row.value_label = self.t("Opdateret", "Up to date");
+                row.note = if self.update_status.is_empty() {
+                    self.t(
+                        "Du har den nyeste version.",
+                        "You have the newest version.",
+                    )
+                } else {
+                    self.update_status.clone()
+                };
+            }
+            return;
+        }
+        if !self.update_error.is_empty() {
+            row.value_label = self.t("Prøv igen", "Try again");
+            row.note = self.t(
+                "Kunne ikke tjekke for opdatering. Tryk OK for at prøve igen.",
+                "Could not check for updates. Press OK to try again.",
+            );
+            return;
+        }
+        row.note = self.t(
+            "Tryk OK for at tjekke for ny version.",
+            "Press OK to check for a new version.",
+        );
+    }
+
+    fn update_banner(&self) -> String {
+        if self.demo || self.update_busy || self.update_checking {
+            return String::new();
+        }
+        let Some(info) = &self.update_info else {
+            return String::new();
+        };
+        if !info.update_available {
+            return String::new();
+        }
+        if self.lang_en {
+            format!(
+                "New version {} – Settings → System → Update",
+                info.latest_version
+            )
+        } else {
+            format!(
+                "Ny version {} – Indstillinger → System → Opdater",
+                info.latest_version
+            )
+        }
+    }
+
+    fn check_update(&mut self) {
+        if self.demo
+            || self.update_checking
+            || self.update_checked
+            || !crate::updater::app_updates_enabled()
+        {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error.clear();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::updater::check_for_updates().await;
+            let _ = tx.send(Msg::UpdateChecked(res));
+        });
+        self.dirty = true;
+    }
+
+    fn install_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        if !info.update_available {
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = info;
+            self.update_status = self.t(
+                "Opdatering virker kun på Android TV.",
+                "Updates work on Android TV only.",
+            );
+            self.set_status = self.update_status.clone();
+            self.dirty = true;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let Some(url) = info.asset_url.clone().filter(|u| !u.trim().is_empty()) else {
+                self.update_status = self.t(
+                    "Der findes ingen APK til den nye version.",
+                    "No APK is available for the new version.",
+                );
+                self.set_status = self.update_status.clone();
+                self.dirty = true;
+                return;
+            };
+            self.update_busy = true;
+            self.update_status.clear();
+            self.dirty = true;
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                let res = crate::install_app_update(
+                    crate::bridge::app_handle(),
+                    crate::bridge::app_state(),
+                    url,
+                    info.asset_size,
+                )
+                .await;
+                let _ = tx.send(Msg::UpdateInstalled(res));
+            });
+        }
+    }
+
+    fn provider_connected(&self, provider: &str) -> (bool, String) {
+        if self.demo {
+            return (false, String::new());
+        }
+        let kv = &crate::bridge::state_ref().kv;
+        let pid = crate::active_profile_idx(kv);
+        if provider == "trakt" {
+            (
+                crate::tracking::trakt_connected(kv, pid),
+                crate::tracking::trakt_username(kv, pid),
+            )
+        } else {
+            (
+                crate::tracking::simkl_connected(kv, pid),
+                crate::tracking::simkl_username(kv, pid),
+            )
+        }
+    }
+
+    fn fill_provider_row(&self, row: &mut RowView, provider: &'static str) {
+        let name = if provider == "trakt" { "Trakt" } else { "Simkl" };
+        if self.demo {
+            row.label = format!("{} {}", self.t("Forbind", "Connect"), name);
+            row.note = self.t(
+                "Tjenester virker ikke i demotilstand.",
+                "Services do not work in demo mode.",
+            );
+            return;
+        }
+        if let Some(wait) = self.tracking_wait.as_ref().filter(|w| w.provider == provider) {
+            row.label = format!("{} {} ({})", self.t("Afbryd", "Cancel"), name, wait.code);
+            row.value_label = wait.code.clone();
+            row.note = format!(
+                "{} {} {}",
+                self.t("Gå til", "Go to"),
+                wait.url,
+                self.t(
+                    "og skriv koden ovenfor.",
+                    "and enter the code shown above."
+                )
+            );
+            return;
+        }
+        let (connected, username) = self.provider_connected(provider);
+        if connected {
+            row.label = format!("{} {}", self.t("Afbryd", "Disconnect"), name);
+            row.value_label = self.t("Forbundet", "Connected");
+            row.note = if username.trim().is_empty() {
+                self.t("Forbundet.", "Connected.")
+            } else {
+                format!("{} {}", self.t("Forbundet som", "Connected as"), username)
+            };
+        } else {
+            row.label = format!("{} {}", self.t("Forbind", "Connect"), name);
+            row.value_label.clear();
+            row.note = if provider == "trakt" {
+                self.t(
+                    "Skriv Trakt Client ID og Client Secret ovenfor, og tryk OK. Du får en kode fra Trakt.",
+                    "Enter the Trakt Client ID and Client Secret above and press OK. You get a code from Trakt.",
+                )
+            } else {
+                self.t(
+                    "Skriv Simkl Client ID ovenfor, og tryk OK. Du får en PIN-kode fra Simkl.",
+                    "Enter the Simkl Client ID above and press OK. You get a PIN code from Simkl.",
+                )
+            };
+        }
+    }
+
+    fn fill_floppy_row(&self, row: &mut RowView) {
+        if self.demo {
+            row.note = self.t(
+                "Tjenester virker ikke i demotilstand.",
+                "Services do not work in demo mode.",
+            );
+            return;
+        }
+        let enabled = crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv);
+        match row.id {
+            "floppy_connect" => {
+                row.label = if enabled {
+                    "Tjek Floppy-forbindelse".to_string()
+                } else {
+                    self.t("Forbind Floppy", "Connect Floppy")
+                };
+                row.value_label = if self.floppy_syncing {
+                    self.t("Arbejder…", "Working…")
+                } else if enabled {
+                    self.t("Forbundet", "Connected")
+                } else {
+                    String::new()
+                };
+                row.note = self.t(
+                    "Tjekker server og token og forbinder Floppy. Skriv server og app-token ovenfor først.",
+                    "Checks the server and token and connects Floppy. Enter the server and app token above first.",
+                );
+            }
+            "floppy_sync" => {
+                row.value_label = if self.floppy_syncing {
+                    self.t("Synkroniserer…", "Syncing…")
+                } else {
+                    String::new()
+                };
+                row.note = self.t(
+                    "Henter set-historik og positioner fra Floppy med det samme.",
+                    "Fetches watched history and positions from Floppy right away.",
+                );
+            }
+            _ => {
+                row.value_label.clear();
+            }
+        }
+    }
+
+    fn tracking_error_text(&self, code: &str) -> String {
+        let code = code.trim();
+        if let Some(rest) = code.strip_prefix("trakt_request_failed: ") {
+            return format!(
+                "{}{rest}",
+                self.t("Kunne ikke kontakte Trakt: ", "Could not reach Trakt: ")
+            );
+        }
+        if let Some(rest) = code.strip_prefix("simkl_request_failed: ") {
+            return format!(
+                "{}{rest}",
+                self.t("Kunne ikke kontakte Simkl: ", "Could not reach Simkl: ")
+            );
+        }
+        match code {
+            "trakt_missing_credentials" => self.t(
+                "Skriv Trakt Client ID og Client Secret først.",
+                "Enter the Trakt Client ID and Client Secret first.",
+            ),
+            "simkl_missing_credentials" => self.t(
+                "Skriv Simkl Client ID først.",
+                "Enter the Simkl Client ID first.",
+            ),
+            "trakt_expired" | "simkl_expired" => self.t(
+                "Koden udløb. Prøv igen.",
+                "The code expired. Try again.",
+            ),
+            "trakt_denied" => self.t("Adgang blev afvist.", "Access was denied."),
+            other => format!(
+                "{}{}",
+                self.t("Kunne ikke forbinde: ", "Could not connect: "),
+                other
+            ),
+        }
+    }
+
+    fn begin_tracking(&mut self, provider: &'static str) {
+        if self.tracking_wait.is_some() {
+            self.set_status = self.t(
+                "En forbindelse er allerede i gang. Afbryd den først.",
+                "A connection is already in progress. Cancel it first.",
+            );
+            self.dirty = true;
+            return;
+        }
+        if provider == "trakt" {
+            if self.settings.trakt.client_id.trim().is_empty() {
+                self.set_status = self.t(
+                    "Skriv Trakt Client ID først.",
+                    "Enter the Trakt Client ID first.",
+                );
+                self.dirty = true;
+                return;
+            }
+            if self.settings.trakt.client_secret.trim().is_empty() {
+                self.set_status = self.t(
+                    "Skriv Trakt Client Secret først.",
+                    "Enter the Trakt Client Secret first.",
+                );
+                self.dirty = true;
+                return;
+            }
+        } else if self.settings.simkl.client_id.trim().is_empty() {
+            self.set_status = self.t(
+                "Skriv Simkl Client ID først.",
+                "Enter the Simkl Client ID first.",
+            );
+            self.dirty = true;
+            return;
+        }
+        self.tracking_gen = self.tracking_gen.wrapping_add(1);
+        let auth_gen = self.tracking_gen;
+        let cancel = self.tracking_cancel.clone();
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        self.set_status = if provider == "trakt" {
+            self.t("Kontakter Trakt…", "Contacting Trakt…")
+        } else {
+            self.t("Kontakter Simkl…", "Contacting Simkl…")
+        };
+        if provider == "trakt" {
+            let client_id = self.settings.trakt.client_id.trim().to_string();
+            let client_secret = self.settings.trakt.client_secret.trim().to_string();
+            let redirect = self.settings.trakt.redirect_uri.clone();
+            self.rt.spawn(async move {
+                match crate::tracking::trakt_begin_device_auth(
+                    kv.clone(),
+                    &client_id,
+                    &client_secret,
+                    &redirect,
+                )
+                .await
+                {
+                    Ok(start) => {
+                        let _ = tx.send(Msg::TrackingCode {
+                            provider: "trakt",
+                            auth_gen,
+                            code: start.user_code.clone(),
+                            url: start.verification_url.clone(),
+                        });
+                        let res = crate::tracking::trakt_wait_device_auth(
+                            kv,
+                            start.device_code,
+                            start.interval_secs,
+                            start.expires_in_secs,
+                            cancel,
+                            auth_gen,
+                        )
+                        .await;
+                        let _ = tx.send(Msg::TrackingAuthDone {
+                            provider: "trakt",
+                            auth_gen,
+                            result: res,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::TrackingAuthDone {
+                            provider: "trakt",
+                            auth_gen,
+                            result: Err(e),
+                        });
+                    }
+                }
+            });
+        } else {
+            let client_id = self.settings.simkl.client_id.trim().to_string();
+            self.rt.spawn(async move {
+                match crate::tracking::simkl_begin_pin(kv.clone(), &client_id).await {
+                    Ok(start) => {
+                        let _ = tx.send(Msg::TrackingCode {
+                            provider: "simkl",
+                            auth_gen,
+                            code: start.user_code.clone(),
+                            url: start.verification_url.clone(),
+                        });
+                        let res = crate::tracking::simkl_wait_pin(
+                            kv,
+                            start.user_code,
+                            start.interval_secs,
+                            start.expires_in_secs,
+                            cancel,
+                            auth_gen,
+                        )
+                        .await;
+                        let _ = tx.send(Msg::TrackingAuthDone {
+                            provider: "simkl",
+                            auth_gen,
+                            result: res,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::TrackingAuthDone {
+                            provider: "simkl",
+                            auth_gen,
+                            result: Err(e),
+                        });
+                    }
+                }
+            });
+        }
+        self.dirty = true;
+    }
+
+    fn cancel_tracking_wait(&mut self) {
+        self.tracking_gen = self.tracking_gen.wrapping_add(1);
+        self.tracking_cancel
+            .store(self.tracking_gen, Ordering::Relaxed);
+        self.tracking_wait = None;
+        self.set_status = self.t(
+            "Forbindelsen blev afbrudt.",
+            "The connection was cancelled.",
+        );
+        self.dirty = true;
+    }
+
+    fn disconnect_tracking(&mut self, provider: &'static str) {
+        self.tracking_gen = self.tracking_gen.wrapping_add(1);
+        self.tracking_cancel
+            .store(self.tracking_gen, Ordering::Relaxed);
+        self.tracking_wait = None;
+        let kv = crate::bridge::state_ref().kv.clone();
+        let res = if provider == "trakt" {
+            match crate::tracking::disconnect_trakt(&kv) {
+                Ok(Some((creds, token))) => {
+                    self.rt.spawn(async move {
+                        crate::tracking::revoke_trakt(creds, token).await;
+                    });
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            crate::tracking::disconnect_simkl(&kv)
+        };
+        match res {
+            Ok(()) => {
+                self.reload_settings();
+                self.set_status = if provider == "trakt" {
+                    self.t("Trakt er afbrudt.", "Trakt is disconnected.")
+                } else {
+                    self.t("Simkl er afbrudt.", "Simkl is disconnected.")
+                };
+            }
+            Err(e) => self.set_status = e,
+        }
+        self.dirty = true;
+    }
+
+    fn start_tracking_sync(&mut self, manual: bool) {
+        if self.demo || self.tracking_syncing {
+            return;
+        }
+        if !crate::tracking::enabled(&crate::bridge::state_ref().kv) {
+            if manual {
+                self.set_status = self.t(
+                    "Forbind Trakt eller Simkl først.",
+                    "Connect Trakt or Simkl first.",
+                );
+                self.dirty = true;
+            }
+            return;
+        }
+        self.tracking_syncing = true;
+        if manual {
+            self.set_status = self.t(
+                "Synkroniserer Trakt/Simkl…",
+                "Syncing Trakt/Simkl…",
+            );
+        }
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::tracking::sync_now(kv).await;
+            let _ = tx.send(Msg::TrackingSynced(res, manual));
+        });
+        self.dirty = true;
+    }
+
+    fn start_floppy_sync(&mut self, manual: bool) {
+        if self.demo || self.floppy_syncing {
+            return;
+        }
+        if !crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv) {
+            if manual {
+                self.set_status = self.t("Forbind Floppy først.", "Connect Floppy first.");
+                self.dirty = true;
+            }
+            return;
+        }
+        self.floppy_syncing = true;
+        if manual {
+            self.set_status = self.t("Synkroniserer Floppy…", "Syncing Floppy…");
+        }
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::floppy::sync_now(kv).await;
+            let _ = tx.send(Msg::FloppySynced(res, manual));
+        });
+        self.dirty = true;
+    }
+
+    fn auto_sync_tick(&mut self) {
+        if self.demo {
+            return;
+        }
+        let now = crate::now_unix_ms();
+        let (track_on, floppy_on) = {
+            let kv = &crate::bridge::state_ref().kv;
+            (
+                crate::tracking::enabled(kv),
+                crate::floppy::floppy_enabled(kv),
+            )
+        };
+        if track_on
+            && !self.tracking_syncing
+            && now.saturating_sub(self.tracking_last_auto_ms) >= 60_000
+        {
+            self.tracking_last_auto_ms = now;
+            self.start_tracking_sync(false);
+        }
+        if floppy_on
+            && !self.floppy_syncing
+            && now.saturating_sub(self.floppy_last_auto_ms) >= 60_000
+        {
+            self.floppy_last_auto_ms = now;
+            self.start_floppy_sync(false);
+        }
+    }
+
+    fn refresh_after_sync(&mut self) {
+        self.load_library();
+        let profile_gen = self.profile_gen;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::list_watched_keys(crate::bridge::app_state()).await;
+            let _ = tx.send(Msg::ProfileWatched(profile_gen, res));
+        });
     }
 
     fn apply_setting_value(&mut self, id: &'static str, value: &str) {
@@ -2193,6 +2975,7 @@ impl Tvm {
                 self.save_server(None);
                 self.dirty = true;
             }
+            "refresh_profiles" => self.refresh_profiles(),
             "switch_profile" => {
                 if self.profiles.len() > 1 {
                     self.profile_from = PAGE_SETTINGS;
@@ -2209,6 +2992,132 @@ impl Tvm {
                 }
                 self.dirty = true;
             }
+            "update" => {
+                if self.demo {
+                    let msg = self.t(
+                        "Opdatering er slået fra i demotilstand.",
+                        "Updates are off in demo mode.",
+                    );
+                    self.update_status = msg.clone();
+                    self.set_status = msg;
+                } else if self.update_busy || self.update_checking {
+                } else if self
+                    .update_info
+                    .as_ref()
+                    .is_some_and(|info| info.update_available)
+                {
+                    self.install_update();
+                } else if !crate::updater::app_updates_enabled() {
+                    let msg = self.t("Opdatering er slået fra.", "Updates are turned off.");
+                    self.update_status = msg.clone();
+                    self.set_status = msg;
+                } else {
+                    self.update_checked = false;
+                    self.update_info = None;
+                    self.update_error.clear();
+                    self.update_status.clear();
+                    self.set_status = self.t(
+                        "Tjekker for ny version…",
+                        "Checking for a new version…",
+                    );
+                    self.check_update();
+                }
+                self.dirty = true;
+            }
+            "trakt_connect" | "simkl_connect" => {
+                let provider: &'static str = if id == "trakt_connect" { "trakt" } else { "simkl" };
+                if self.demo {
+                    self.set_status = self.t(
+                        "Tjenester virker ikke i demotilstand.",
+                        "Services do not work in demo mode.",
+                    );
+                    self.dirty = true;
+                } else if self
+                    .tracking_wait
+                    .as_ref()
+                    .is_some_and(|w| w.provider == provider)
+                {
+                    self.cancel_tracking_wait();
+                } else if self.provider_connected(provider).0 {
+                    self.disconnect_tracking(provider);
+                } else {
+                    self.begin_tracking(provider);
+                }
+            }
+            "floppy_connect" => {
+                if self.demo {
+                    self.set_status = self.t(
+                        "Tjenester virker ikke i demotilstand.",
+                        "Services do not work in demo mode.",
+                    );
+                    self.dirty = true;
+                } else if self.floppy_syncing {
+                } else {
+                    let url = self.settings.floppy.server_url.trim().to_string();
+                    let token = self.settings.floppy.token.trim().to_string();
+                    if url.is_empty() || token.is_empty() {
+                        self.set_status = self.t(
+                            "Skriv Floppy-server og app-token først.",
+                            "Enter the Floppy server and app token first.",
+                        );
+                        self.dirty = true;
+                    } else {
+                        self.floppy_syncing = true;
+                        self.set_status = self.t(
+                            "Forbinder til Floppy…",
+                            "Connecting to Floppy…",
+                        );
+                        let kv = crate::bridge::state_ref().kv.clone();
+                        let tx = self.tx.clone();
+                        self.rt.spawn(async move {
+                            let res = crate::floppy::connect(kv, &url, &token)
+                                .await
+                                .map(|_| ());
+                            let _ = tx.send(Msg::FloppyConnected(res));
+                        });
+                        self.dirty = true;
+                    }
+                }
+            }
+            "floppy_sync" => {
+                if self.demo {
+                    self.set_status = self.t(
+                        "Tjenester virker ikke i demotilstand.",
+                        "Services do not work in demo mode.",
+                    );
+                    self.dirty = true;
+                } else {
+                    self.start_floppy_sync(true);
+                }
+            }
+            "floppy_disconnect" => {
+                if self.demo {
+                    self.set_status = self.t(
+                        "Tjenester virker ikke i demotilstand.",
+                        "Services do not work in demo mode.",
+                    );
+                    self.dirty = true;
+                } else if !crate::floppy::floppy_enabled(&crate::bridge::state_ref().kv) {
+                    self.set_status = self.t(
+                        "Floppy er ikke forbundet.",
+                        "Floppy is not connected.",
+                    );
+                    self.dirty = true;
+                } else {
+                    let kv = crate::bridge::state_ref().kv.clone();
+                    match crate::floppy::disconnect(&kv) {
+                        Ok(()) => {
+                            self.reload_settings();
+                            self.set_status = self.t(
+                                "Floppy er afbrudt.",
+                                "Floppy is disconnected.",
+                            );
+                        }
+                        Err(e) => self.set_status = e,
+                    }
+                    self.dirty = true;
+                }
+            }
             "sign_out" => self.do_sign_out(),
             _ => {}
         }
@@ -2222,6 +3131,7 @@ impl Tvm {
         self.nav_focus = None;
         self.list_focus = 0;
         self.list_scroll = 0.0;
+        self.auto_play_streams = false;
         if self.demo {
             self.detail = Some(demo_detail(&target));
             self.detail_raw = None;
@@ -2412,6 +3322,7 @@ impl Tvm {
         self.nav_focus = None;
         self.list_focus = 0;
         self.list_scroll = 0.0;
+        self.auto_play_streams = false;
         self.streams.clear();
         self.streams_loading = true;
         self.streams_idle_status.clear();
@@ -2545,24 +3456,114 @@ impl Tvm {
             self.dirty = true;
             return;
         }
+        self.auto_play_streams = false;
         #[cfg(target_os = "android")]
         {
-            let title = self
-                .streams_ctx
-                .as_ref()
-                .map(|c| c.title.clone())
-                .unwrap_or_default();
-            match launch_player(&self.android_app, &entry.url, &entry.headers, &title) {
+            let Some(ctx) = self.streams_ctx.clone() else {
+                self.streams_status = self.t(
+                    "Vælg et afsnit eller en film først.",
+                    "Pick an episode or a movie first.",
+                );
+                self.dirty = true;
+                return;
+            };
+            let kv = crate::bridge::state_ref().kv.clone();
+            self.play_token = self.play_token.wrapping_add(1);
+            let token = self.play_token;
+            let progress_key = match (ctx.season, ctx.episode) {
+                (Some(s), Some(e)) => format!("{}_s{}e{}", ctx.id, s, e),
+                _ => ctx.id.clone(),
+            };
+            let video_id = match (ctx.season, ctx.episode) {
+                (Some(s), Some(e)) => format!("{}:{}:{}", ctx.id, s, e),
+                _ => ctx.id.clone(),
+            };
+            // Fortsæt fra den gemte position, men kun når den hverken er
+            // næsten færdig eller helt i starten.
+            let resume_ms = crate::load_local_progress_inner(&kv)
+                .get(&progress_key)
+                .filter(|e| {
+                    e.duration > 10_000
+                        && e.position >= 5_000
+                        && (e.position as f64 / e.duration as f64)
+                            < crate::CONTINUE_COMPLETE_FRACTION
+                })
+                .map(|e| e.position.clamp(0, e.duration.saturating_sub(1_000)))
+                .unwrap_or(0);
+            let floppy = if crate::floppy::floppy_enabled(&kv) {
+                crate::floppy::target_for_play(
+                    &ctx.id,
+                    &ctx.media_type,
+                    &ctx.title,
+                    ctx.episode_title.as_deref().unwrap_or(""),
+                    ctx.season,
+                    ctx.episode,
+                    None,
+                )
+            } else {
+                None
+            };
+            let scrobble = crate::tracking::has_scrobble(&kv);
+            let title = ctx.title.clone();
+            let settings = self.settings.clone();
+            let audio_langs = [
+                settings.preferred_audio_lang.trim(),
+                settings.secondary_preferred_audio_lang.trim(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+            self.play_ctx = Some(PlayCtx {
+                token,
+                content_id: ctx.id.clone(),
+                content_type: ctx.media_type.clone(),
+                title: ctx.title.clone(),
+                season: ctx.season,
+                episode: ctx.episode,
+                video_id,
+                progress_key,
+                position_ms: resume_ms,
+                duration_ms: 0,
+                started: false,
+                paused: false,
+                last_save_ms: 0,
+                auto_marked: false,
+                scrobble,
+                floppy,
+            });
+            PLAYER_SESSION.store(token.max(0) as u64, Ordering::Relaxed);
+            match launch_player(
+                &self.android_app,
+                &entry.url,
+                &entry.headers,
+                &title,
+                resume_ms,
+                token,
+                &audio_langs,
+            ) {
                 Ok(()) => {
                     self.streams_status = self.t("Åbner afspiller…", "Opening player…");
+                    if settings.auto_subtitle_select {
+                        self.spawn_subtitles(
+                            token,
+                            ctx,
+                            entry.url.clone(),
+                            entry.headers.clone(),
+                            settings,
+                        );
+                    }
                 }
                 Err(e) => {
+                    self.play_ctx = None;
+                    PLAYER_SESSION.store(0, Ordering::Relaxed);
                     self.streams_status = e;
                 }
             }
         }
         #[cfg(not(target_os = "android"))]
         {
+            let _ = entry;
             self.streams_status = if self.demo {
                 self.t(
                     "Demotilstand: afspilning virker kun på Android TV.",
@@ -2576,6 +3577,387 @@ impl Tvm {
             };
         }
         self.dirty = true;
+    }
+
+    /// Henter undertekster til den aktuelle stream i baggrunden og sender dem
+    /// til afspilleren. Sproget vælges ud fra de foretrukne sprog i
+    /// indstillingerne.
+    #[cfg(target_os = "android")]
+    fn spawn_subtitles(
+        &mut self,
+        session: i64,
+        ctx: StreamCtx,
+        stream_url: String,
+        headers: Vec<(String, String)>,
+        settings: crate::DesktopSettings,
+    ) {
+        let pref1 = settings.preferred_sub_lang.trim().to_ascii_lowercase();
+        let pref2 = settings
+            .secondary_preferred_sub_lang
+            .trim()
+            .to_ascii_lowercase();
+        if pref1.is_empty() && pref2.is_empty() {
+            return;
+        }
+        let headers_map: HashMap<String, String> = headers.into_iter().collect();
+        let strip_sdh = settings.subtitle_strip_sdh;
+        let style = serde_json::json!({
+            "fontSizeSp": settings.subtitle_style.font_size_sp,
+            "bold": settings.subtitle_style.bold,
+            "outline": settings.subtitle_style.outline_enabled,
+            "outlineColor": settings.subtitle_style.outline_color,
+            "shadow": settings.subtitle_style.shadow_enabled,
+            "background": if settings
+                .subtitle_style
+                .background_color
+                .eq_ignore_ascii_case("#00000000")
+            {
+                ""
+            } else {
+                settings.subtitle_style.background_color.as_str()
+            },
+            "textColor": settings.subtitle_style.text_color,
+            "bottomOffset": settings.subtitle_style.bottom_offset,
+            "fontName": settings
+                .subtitle_style
+                .font_name
+                .clone()
+                .unwrap_or_default(),
+        })
+        .to_string();
+        let vm_ptr = self.android_app.vm_as_ptr() as usize;
+        self.rt.spawn(async move {
+            let source = crate::SubtitleSource {
+                url: Some(stream_url),
+                headers: if headers_map.is_empty() {
+                    None
+                } else {
+                    Some(headers_map)
+                },
+                video_hash: None,
+                video_size: None,
+                filename: None,
+            };
+            let list = match crate::player_fetch_addon_subtitles(
+                crate::bridge::app_state(),
+                ctx.media_type.clone(),
+                ctx.id.clone(),
+                source,
+            )
+            .await
+            {
+                Ok(list) => list,
+                Err(e) => {
+                    crate::crash_log::note(&format!("tv: kunne ikke hente undertekster: {e}"));
+                    return;
+                }
+            };
+            if PLAYER_SESSION.load(Ordering::Relaxed) != session.max(0) as u64 {
+                return;
+            }
+            let Some(sub) = pick_subtitle(&list, &pref1, &pref2) else {
+                return;
+            };
+            let raw = match crate::bridge::app_state()
+                .addons_http
+                .fetch_subtitle_text_with_headers(&sub.url, None)
+                .await
+            {
+                Ok(text) => text,
+                Err(e) => {
+                    crate::crash_log::note(&format!("tv: kunne ikke hente undertekstfil: {e}"));
+                    return;
+                }
+            };
+            let spans = crate::player_assets::parse_subtitle_spans(&raw, strip_sdh);
+            if spans.is_empty() {
+                crate::crash_log::note("tv: undertekstfilen indeholdt ingen linjer");
+                return;
+            }
+            if PLAYER_SESSION.load(Ordering::Relaxed) != session.max(0) as u64 {
+                return;
+            }
+            let cues: Vec<Value> = spans
+                .iter()
+                .map(|cue| {
+                    serde_json::json!({
+                        "start": cue.start_ms,
+                        "end": cue.end_ms,
+                        "text": cue.text,
+                    })
+                })
+                .collect();
+            let cues_json = Value::Array(cues).to_string();
+            if let Err(e) = set_player_subtitles_jni(vm_ptr, session, &cues_json, &style) {
+                crate::crash_log::note(&format!("tv: kunne ikke sende undertekster til afspilleren: {e}"));
+            }
+        });
+    }
+
+    /// Tømmer køen af hændelser fra PlayerActivity.
+    #[cfg(target_os = "android")]
+    fn drain_player_events(&mut self) {
+        let events: Vec<PlayerEvent> = match PLAYER_EVENTS.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        for ev in events {
+            self.on_player_event(ev);
+            self.dirty = true;
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn on_player_event(&mut self, ev: PlayerEvent) {
+        let Some(ctx) = self.play_ctx.as_mut() else {
+            return;
+        };
+        if ctx.token != ev.token {
+            return;
+        }
+        if ev.position_ms >= 0 {
+            ctx.position_ms = ev.position_ms;
+        }
+        if ev.duration_ms > 0 {
+            ctx.duration_ms = ev.duration_ms;
+        }
+        if ctx.duration_ms > 0 {
+            ctx.position_ms = ctx.position_ms.clamp(0, ctx.duration_ms);
+        }
+        match ev.kind {
+            0 => {
+                if !ctx.started {
+                    ctx.started = true;
+                    ctx.paused = false;
+                    self.send_track_scrobble(crate::tracking::ScrobbleAction::Start, false);
+                    self.send_floppy(FloppyAction::Start, false);
+                }
+            }
+            1 => {
+                if ctx.started && !ctx.paused {
+                    ctx.paused = true;
+                    self.save_play_progress(true);
+                    self.send_track_scrobble(crate::tracking::ScrobbleAction::Pause, false);
+                    self.send_floppy(FloppyAction::Pause, false);
+                }
+            }
+            2 => {
+                if ctx.started && ctx.paused {
+                    ctx.paused = false;
+                    self.send_track_scrobble(crate::tracking::ScrobbleAction::Start, false);
+                    self.send_floppy(FloppyAction::Start, false);
+                }
+            }
+            3 => self.save_play_progress(false),
+            4 => {
+                if let Some(ctx) = self.play_ctx.as_mut()
+                    && ctx.duration_ms > 0
+                {
+                    ctx.position_ms = ctx.duration_ms;
+                }
+                self.save_play_progress(true);
+                self.send_track_scrobble(crate::tracking::ScrobbleAction::Stop, true);
+                self.send_floppy(FloppyAction::Stop, true);
+                if let Some(done) = self.play_ctx.take() {
+                    self.finish_playback(done, true);
+                }
+            }
+            _ => {
+                self.save_play_progress(true);
+                let (completed, mostly_unstarted, started) = match self.play_ctx.as_ref() {
+                    Some(ctx) => (
+                        ctx.duration_ms > 0
+                            && (ctx.position_ms as f64 / ctx.duration_ms as f64)
+                                >= crate::CONTINUE_COMPLETE_FRACTION,
+                        ctx.duration_ms <= 0
+                            || (ctx.position_ms as f64 / ctx.duration_ms as f64) < 0.01,
+                        ctx.started,
+                    ),
+                    None => (false, false, false),
+                };
+                if started {
+                    let action = if !completed && mostly_unstarted {
+                        crate::tracking::ScrobbleAction::Pause
+                    } else {
+                        crate::tracking::ScrobbleAction::Stop
+                    };
+                    self.send_track_scrobble(action, completed);
+                    self.send_floppy(FloppyAction::Stop, completed);
+                }
+                if let Some(done) = self.play_ctx.take() {
+                    self.finish_playback(done, false);
+                }
+            }
+        }
+    }
+
+    /// Gemmer afspillerens position og markerer afsnittet/filmen som set ved
+    /// 90 %. Positionen sendes også til Nuvio-kontoen via den lokale kø.
+    #[cfg(target_os = "android")]
+    fn save_play_progress(&mut self, force: bool) {
+        let Some(ctx) = self.play_ctx.as_mut() else {
+            return;
+        };
+        if ctx.duration_ms <= 10_000 || ctx.position_ms < 5_000 {
+            return;
+        }
+        let now = crate::now_unix_ms();
+        if !force
+            && ctx.last_save_ms > 0
+            && now.saturating_sub(ctx.last_save_ms) < PLAY_SAVE_INTERVAL_MS
+        {
+            return;
+        }
+        ctx.last_save_ms = now;
+        let entry = WatchProgressSyncEntry {
+            content_id: ctx.content_id.clone(),
+            content_type: ctx.content_type.clone(),
+            video_id: ctx.video_id.clone(),
+            season: ctx.season,
+            episode: ctx.episode,
+            position: ctx.position_ms,
+            duration: ctx.duration_ms,
+            last_watched: now,
+            progress_key: ctx.progress_key.clone(),
+        };
+        let _ = crate::upsert_watch_progress(crate::bridge::app_state(), entry, true);
+        let ratio = ctx.position_ms as f64 / ctx.duration_ms as f64;
+        if ratio >= crate::CONTINUE_COMPLETE_FRACTION && !ctx.auto_marked {
+            ctx.auto_marked = true;
+            let wk = crate::watched_key(&ctx.content_id, ctx.season, ctx.episode);
+            if !self.watched_keys.contains(&wk) {
+                self.watched_keys.insert(wk);
+                let cid = ctx.content_id.clone();
+                let ctype = ctx.content_type.clone();
+                let title = ctx.title.clone();
+                let season = ctx.season;
+                let episode = ctx.episode;
+                self.rt.spawn(async move {
+                    let _ = crate::toggle_watched_item(
+                        crate::bridge::app_state(),
+                        cid,
+                        ctype,
+                        title,
+                        season,
+                        episode,
+                        false,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn send_track_scrobble(&self, action: crate::tracking::ScrobbleAction, completed: bool) {
+        let Some(ctx) = self.play_ctx.as_ref() else {
+            return;
+        };
+        if !ctx.started || !ctx.scrobble || ctx.duration_ms <= 0 {
+            return;
+        }
+        let kv = crate::bridge::state_ref().kv.clone();
+        let content_id = ctx.content_id.clone();
+        let content_type = ctx.content_type.clone();
+        let title = ctx.title.clone();
+        let (season, episode) = (ctx.season, ctx.episode);
+        let position = ctx.position_ms.max(0) as f64 / 1000.0;
+        let duration = ctx.duration_ms.max(0) as f64 / 1000.0;
+        self.rt.spawn(async move {
+            crate::tracking::scrobble(
+                kv,
+                action,
+                content_id,
+                content_type,
+                title,
+                season,
+                episode,
+                position,
+                duration,
+                completed,
+            )
+            .await;
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn send_floppy(&self, action: FloppyAction, completed: bool) {
+        let Some(ctx) = self.play_ctx.as_ref() else {
+            return;
+        };
+        let Some(target) = ctx.floppy.clone() else {
+            return;
+        };
+        let kv = crate::bridge::state_ref().kv.clone();
+        let position = ctx.position_ms.max(0) as f64 / 1000.0;
+        let duration = ctx.duration_ms.max(0) as f64 / 1000.0;
+        if crate::floppy::enqueue_playback(&kv, &target, action, position, duration, completed) {
+            self.rt.spawn(async move {
+                crate::floppy::flush_pending(kv).await;
+            });
+        }
+    }
+
+    /// Afslutter afspilningen: opdaterer Fortsæt og starter næste afsnit, når
+    /// et afsnit er spillet til ende.
+    #[cfg(target_os = "android")]
+    fn finish_playback(&mut self, ctx: PlayCtx, completed: bool) {
+        PLAYER_SESSION.store(0, Ordering::Relaxed);
+        self.start_continue();
+        if self.demo || !completed {
+            if self.page == PAGE_STREAMS {
+                self.streams_status = self.t("Vælg en kilde.", "Pick a stream.");
+            }
+            return;
+        }
+        if !self.settings.next_episode_enabled {
+            if self.page == PAGE_STREAMS {
+                self.streams_status = self.t("Afsluttet.", "Finished.");
+            }
+            return;
+        }
+        let Some(next) = self.next_episode_ctx_for(&ctx) else {
+            if self.page == PAGE_STREAMS {
+                self.streams_status = self.t("Afsnittet er slut.", "The episode has ended.");
+            }
+            return;
+        };
+        self.open_streams(next);
+        if self.settings.auto_play_next_episode {
+            self.auto_play_streams = true;
+            self.streams_status = self.t("Finder næste afsnit…", "Finding the next episode…");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn next_episode_ctx_for(&self, ctx: &PlayCtx) -> Option<StreamCtx> {
+        if ctx.content_type != "series" {
+            return None;
+        }
+        let (season, episode) = (ctx.season?, ctx.episode?);
+        let detail = self.detail.as_ref()?;
+        if detail.id != ctx.content_id {
+            return None;
+        }
+        let show_specials = self.settings.show_specials;
+        let mut list: Vec<&Episode> = detail
+            .videos
+            .iter()
+            .filter(|e| show_specials || e.season > 0)
+            .collect();
+        list.sort_by_key(|e| (e.season, e.episode));
+        let pos = list
+            .iter()
+            .position(|e| e.season == season && e.episode == episode)?;
+        let next = list.get(pos + 1)?;
+        Some(StreamCtx {
+            media_type: "series".to_string(),
+            id: ctx.content_id.clone(),
+            title: detail.title.clone(),
+            season: Some(next.season),
+            episode: Some(next.episode),
+            episode_title: Some(next.title.clone()),
+        })
     }
 
     // ----- addons -----
@@ -2656,6 +4038,293 @@ impl Tvm {
         rows
     }
 
+    // ----- Live TV -----
+
+    /// Indlæser den gemte kanal- og guide liste for den aktive profil.
+    fn load_live(&mut self) {
+        self.live_catalog = if self.demo {
+            crate::LiveCatalog::default()
+        } else {
+            crate::load_live_catalog(&crate::bridge::state_ref().kv)
+        };
+    }
+
+    /// Henter en ny M3U-liste fra en URL og gemmer den i backend.
+    fn start_live_load(&mut self, url: String) {
+        if self.demo {
+            self.live_status = self.t(
+                "Live TV kan ikke skiftes i demotilstand.",
+                "Live TV cannot be changed in demo mode.",
+            );
+            self.dirty = true;
+            return;
+        }
+        let url = url.trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.live_status = self.t(
+                "Skriv en M3U-URL, der starter med http:// eller https://.",
+                "Enter an M3U URL that starts with http:// or https://.",
+            );
+            self.dirty = true;
+            return;
+        }
+        self.live_loading = true;
+        self.live_status = self.t("Henter kanaler…", "Loading channels…");
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::load_live_source(
+                &kv,
+                crate::LiveSourceRequest::M3u {
+                    url,
+                    guide: String::new(),
+                },
+            )
+            .await;
+            let _ = tx.send(Msg::LiveLoaded(res));
+        });
+        self.dirty = true;
+    }
+
+    fn start_live_refresh(&mut self) {
+        if self.demo {
+            self.live_status = self.t(
+                "Live TV virker ikke i demotilstand.",
+                "Live TV does not work in demo mode.",
+            );
+            self.dirty = true;
+            return;
+        }
+        if self.live_catalog.channels.is_empty() {
+            return;
+        }
+        if self.live_loading {
+            return;
+        }
+        self.live_loading = true;
+        self.live_status = self.t("Opdaterer kanaler…", "Refreshing channels…");
+        let kv = crate::bridge::state_ref().kv.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::refresh_live_source(&kv).await;
+            let _ = tx.send(Msg::LiveLoaded(res));
+        });
+        self.dirty = true;
+    }
+
+    fn play_live_channel(&mut self, channel_id: &str) {
+        if self.demo {
+            self.live_status = self.t(
+                "Afspilning virker kun på Android TV.",
+                "Playback works on Android TV only.",
+            );
+            self.dirty = true;
+            return;
+        }
+        let Some(name) = self
+            .live_catalog
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.name.clone())
+        else {
+            self.live_status = self.t(
+                "Kanalen findes ikke længere.",
+                "The channel is no longer in the list.",
+            );
+            self.dirty = true;
+            return;
+        };
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = name;
+            self.live_status = self.t(
+                "Afspilning virker kun på Android TV.",
+                "Playback works on Android TV only.",
+            );
+            self.dirty = true;
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.live_status = self.t("Åbner kanal…", "Opening channel…");
+            let kv = crate::bridge::state_ref().kv.clone();
+            let tx = self.tx.clone();
+            let id = channel_id.to_string();
+            self.rt.spawn(async move {
+                let result = crate::live_play_link(&kv, &id).await;
+                let _ = tx.send(Msg::LiveLink {
+                    title: name,
+                    result,
+                });
+            });
+            self.dirty = true;
+        }
+    }
+
+    fn live_rows(&self) -> Vec<(TvRow, LiveAct)> {
+        let mut rows: Vec<(TvRow, LiveAct)> = Vec::new();
+        let mk = |key: &str,
+                  kind: i32,
+                  label: &str,
+                  value_label: &str,
+                  note: &str|
+         -> TvRow {
+            TvRow {
+                row_key: shared(key),
+                row_kind: kind,
+                label: shared(label),
+                value: shared(""),
+                value_label: shared(value_label),
+                note: shared(note),
+                choices: model_rc(Vec::<TvChoice>::new()),
+                focused: false,
+            }
+        };
+        if self.demo {
+            rows.push((
+                mk(
+                    "live:demo",
+                    4,
+                    &self.t("Live TV", "Live TV"),
+                    "",
+                    &self.t(
+                        "Live TV har ingen eksempelkanaler i demotilstand.",
+                        "Live TV has no sample channels in demo mode.",
+                    ),
+                ),
+                LiveAct::None,
+            ));
+            return rows;
+        }
+        let loading = self.live_loading;
+        let loading_label = if loading {
+            self.t("Henter…", "Loading…")
+        } else {
+            String::new()
+        };
+        if self.live_catalog.channels.is_empty() {
+            rows.push((
+                mk(
+                    "live:intro",
+                    4,
+                    &self.t("Live TV", "Live TV"),
+                    "",
+                    &self.t(
+                        "Ingen kanaliste endnu. Indtast adressen til en M3U-liste for at hente kanaler og TV-guide (hvis listen har en).",
+                        "No channel list yet. Enter the address of an M3U list to load channels and a TV guide (if the list has one).",
+                    ),
+                ),
+                LiveAct::None,
+            ));
+            rows.push((
+                mk(
+                    "live:url",
+                    3,
+                    &self.t("Indtast M3U-URL…", "Enter M3U URL…"),
+                    &loading_label,
+                    &self.t(
+                        "M3U-listen hentes og gemmes kun på dette TV.",
+                        "The M3U list is fetched and stored on this TV only.",
+                    ),
+                ),
+                LiveAct::ChangeUrl,
+            ));
+        } else {
+            let count_label = if loading {
+                self.t("Opdaterer…", "Refreshing…")
+            } else {
+                format!(
+                    "{} {}",
+                    self.live_catalog.channels.len(),
+                    self.t("kanaler", "channels")
+                )
+            };
+            rows.push((
+                mk(
+                    "live:refresh",
+                    3,
+                    &self.t("Opdater kanaler", "Refresh channels"),
+                    &count_label,
+                    &self.t(
+                        "Henter kanallisten igen fra kilden.",
+                        "Fetch the channel list from the source again.",
+                    ),
+                ),
+                LiveAct::Refresh,
+            ));
+            rows.push((
+                mk(
+                    "live:url",
+                    3,
+                    &self.t("Skift M3U-URL…", "Change M3U URL…"),
+                    &loading_label,
+                    &self.t(
+                        "Hent en anden M3U-liste.",
+                        "Load a different M3U list.",
+                    ),
+                ),
+                LiveAct::ChangeUrl,
+            ));
+            let now = crate::now_unix_ms();
+            for ch in &self.live_catalog.channels {
+                let guide_key = if ch.epg.trim().is_empty() {
+                    ch.id.as_str()
+                } else {
+                    ch.epg.as_str()
+                };
+                let now_playing = self
+                    .live_catalog
+                    .guide
+                    .get(guide_key)
+                    .and_then(|list| list.iter().find(|p| p.start <= now && now < p.stop))
+                    .map(|p| p.title.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let group = if ch.group.trim().is_empty() {
+                    self.t("Live", "Live")
+                } else {
+                    ch.group.clone()
+                };
+                rows.push((
+                    mk(
+                        &format!("live:ch:{}", ch.id),
+                        3,
+                        &ch.name,
+                        &group,
+                        &now_playing,
+                    ),
+                    LiveAct::Play(ch.id.clone()),
+                ));
+            }
+        }
+        for (i, (row, _)) in rows.iter_mut().enumerate() {
+            row.focused = self.nav_focus.is_none() && i == self.list_focus;
+        }
+        rows
+    }
+
+    fn live_key(&mut self, key: &str) {
+        let rows = self.live_rows();
+        if !self.list_move(rows.len(), key) {
+            return;
+        }
+        let Some(act) = rows.get(self.list_focus).map(|(_, a)| a.clone()) else {
+            return;
+        };
+        match act {
+            LiveAct::None => {}
+            LiveAct::Refresh => self.start_live_refresh(),
+            LiveAct::ChangeUrl => {
+                let initial = self.live_catalog.m3u_url.clone();
+                let title = self.t("M3U-URL", "M3U URL");
+                let placeholder = "https://.../playlist.m3u";
+                self.open_edit(EditPurpose::LiveUrl, &title, placeholder, false, &initial);
+            }
+            LiveAct::Play(id) => self.play_live_channel(&id),
+        }
+        self.dirty = true;
+    }
+
     // ----- tastatur / fjernbetjening -----
 
     fn on_key(&mut self, key: &str) {
@@ -2716,6 +4385,7 @@ impl Tvm {
             PAGE_SETTINGS => self.settings_key(key),
             PAGE_PROFILES => self.profiles_key(key),
             PAGE_ADDONS => self.addons_key(key),
+            PAGE_LIVE => self.live_key(key),
             PAGE_DETAIL => self.detail_key(key),
             PAGE_STREAMS => self.streams_key(key),
             _ => {}
@@ -3312,9 +4982,12 @@ impl Tvm {
                     self.start_home();
                 }
             }
-            Msg::ProfileWatched(gen_id, _res) => {
+            Msg::ProfileWatched(gen_id, res) => {
                 if gen_id != self.profile_gen {
                     return;
+                }
+                if let Ok(keys) = res {
+                    self.watched_keys = keys.into_iter().collect();
                 }
                 self.start_continue();
             }
@@ -3370,6 +5043,259 @@ impl Tvm {
                 if let Err(e) = res {
                     self.streams_loading = false;
                     self.streams_status = e;
+                }
+            }
+            Msg::LiveLoaded(res) => {
+                self.live_loading = false;
+                match res {
+                    Ok(loaded) => {
+                        self.live_catalog = loaded.catalog;
+                        let n = self.live_catalog.channels.len();
+                        self.live_status = if loaded.guide_error {
+                            format!(
+                                "{} {}",
+                                n,
+                                self.t(
+                                    "kanaler indlæst (TV-guiden kunne ikke hentes).",
+                                    "channels loaded (the TV guide could not be fetched).",
+                                )
+                            )
+                        } else {
+                            format!(
+                                "{} {}",
+                                n,
+                                self.t("kanaler indlæst.", "channels loaded.")
+                            )
+                        };
+                        self.list_focus = 0;
+                        self.list_scroll = 0.0;
+                    }
+                    Err(e) => self.live_status = e,
+                }
+            }
+            Msg::LiveLink { title, result } => match result {
+                Ok((url, headers)) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        let list: Vec<(String, String)> = headers.into_iter().collect();
+                        match launch_player(&self.android_app, &url, &list, &title, 0, 0, "") {
+                            Ok(()) => {
+                                self.live_status =
+                                    self.t("Åbner kanal…", "Opening channel…");
+                            }
+                            Err(e) => self.live_status = e,
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = (url, headers, title);
+                        self.live_status = self.t(
+                            "Afspilning virker kun på Android TV.",
+                            "Playback works on Android TV only.",
+                        );
+                    }
+                }
+                Err(e) => self.live_status = e,
+            },
+            Msg::ProfilesRefreshed(res) => {
+                self.profiles_refreshing = false;
+                match res {
+                    Ok(auth) => {
+                        let prev_active = self.active_profile_index;
+                        self.profiles = auth.profiles.clone();
+                        self.active_profile_index = auth.active_profile_index;
+                        self.auth_email = auth.email.clone();
+                        self.is_guest = auth.is_guest && !auth.signed_in;
+                        if let Some(cfg) = &auth.server {
+                            self.set_server_info(cfg);
+                        }
+                        if self.active_profile_index != prev_active {
+                            // Den aktive profil findes ikke længere; backend valgte
+                            // en anden, så alt profilindhold indlæses forfra.
+                            self.enter_shell();
+                            return;
+                        }
+                        self.list_focus = self.list_focus.min(self.profiles.len());
+                        self.profiles_refresh_error.clear();
+                        self.set_status = self.t("Profiler opdateret.", "Profiles refreshed.");
+                    }
+                    Err(_) => {
+                        self.profiles_refresh_error = self.t(
+                            "Kunne ikke hente profiler. Tjek forbindelsen og prøv igen.",
+                            "Could not fetch profiles. Check the connection and try again.",
+                        );
+                        self.set_status = self.profiles_refresh_error.clone();
+                    }
+                }
+            }
+            Msg::UpdateChecked(res) => {
+                self.update_checking = false;
+                self.update_checked = true;
+                match res {
+                    Ok(info) => {
+                        self.update_info = Some(info);
+                        self.update_error.clear();
+                    }
+                    Err(e) => {
+                        self.update_info = None;
+                        self.update_error = e;
+                    }
+                }
+            }
+            Msg::UpdateInstalled(res) => {
+                self.update_busy = false;
+                match res {
+                    Ok(()) => {
+                        self.update_status = self.t(
+                            "Installationsvinduet er åbnet. Følg vejledningen på TV'et.",
+                            "The installer is open. Follow the instructions on the TV.",
+                        );
+                    }
+                    Err(e) if e == "permission" => {
+                        self.update_status = self.t(
+                            "Tillad «Installér ukendte apps» til Nuvio TV, og tryk OK igen.",
+                            "Allow “Install unknown apps” for Nuvio TV, then press OK again.",
+                        );
+                    }
+                    Err(e) => {
+                        self.update_status = format!(
+                            "{}{}",
+                            self.t("Opdatering fejlede: ", "Update failed: "),
+                            e
+                        );
+                    }
+                }
+                self.set_status = self.update_status.clone();
+            }
+            Msg::TrackingCode {
+                provider,
+                auth_gen,
+                code,
+                url,
+            } => {
+                if auth_gen != self.tracking_gen {
+                    return;
+                }
+                self.set_status = format!(
+                    "{} {} · {}: {}",
+                    self.t("Gå til", "Go to"),
+                    url,
+                    self.t("skriv koden", "enter the code"),
+                    code
+                );
+                self.tracking_wait = Some(TrackingWait { provider, code, url });
+            }
+            Msg::TrackingAuthDone {
+                provider,
+                auth_gen,
+                result,
+            } => {
+                if auth_gen != self.tracking_gen {
+                    return;
+                }
+                self.tracking_wait = None;
+                match result {
+                    Ok(username) => {
+                        self.reload_settings();
+                        let name = if provider == "trakt" { "Trakt" } else { "Simkl" };
+                        self.set_status = if username.trim().is_empty() {
+                            format!("{} {}", name, self.t("er forbundet.", "is connected."))
+                        } else {
+                            format!(
+                                "{} {} {}",
+                                name,
+                                self.t("er forbundet som", "is connected as"),
+                                username
+                            )
+                        };
+                        self.start_tracking_sync(true);
+                    }
+                    Err(e) if e == "cancelled" => {}
+                    Err(e) => {
+                        self.set_status = self.tracking_error_text(&e);
+                    }
+                }
+            }
+            Msg::TrackingSynced(res, manual) => {
+                self.tracking_syncing = false;
+                match res {
+                    Ok(summary) => {
+                        if summary.changed {
+                            self.refresh_after_sync();
+                        }
+                        if manual {
+                            self.set_status = match summary.warning {
+                                Some(warning) if !warning.trim().is_empty() => format!(
+                                    "{} {}",
+                                    self.t("Synkroniseret, men:", "Synced, but:"),
+                                    warning
+                                ),
+                                _ => self.t(
+                                    "Trakt/Simkl er synkroniseret.",
+                                    "Trakt/Simkl is synced.",
+                                ),
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.set_status = format!(
+                                "{}{}",
+                                self.t(
+                                    "Kunne ikke synkronisere Trakt/Simkl: ",
+                                    "Could not sync Trakt/Simkl: "
+                                ),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+            Msg::FloppyConnected(res) => {
+                self.floppy_syncing = false;
+                match res {
+                    Ok(()) => {
+                        self.reload_settings();
+                        self.set_status =
+                            self.t("Floppy er forbundet.", "Floppy is connected.");
+                        self.start_floppy_sync(true);
+                    }
+                    Err(e) => {
+                        self.set_status = format!(
+                            "{}{}",
+                            self.t(
+                                "Kunne ikke forbinde Floppy: ",
+                                "Could not connect Floppy: "
+                            ),
+                            e
+                        );
+                    }
+                }
+            }
+            Msg::FloppySynced(res, manual) => {
+                self.floppy_syncing = false;
+                match res {
+                    Ok(summary) => {
+                        if summary.changed {
+                            self.refresh_after_sync();
+                        }
+                        if manual {
+                            self.set_status =
+                                self.t("Floppy er synkroniseret.", "Floppy is synced.");
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.set_status = format!(
+                                "{}{}",
+                                self.t(
+                                    "Kunne ikke synkronisere Floppy: ",
+                                    "Could not sync Floppy: "
+                                ),
+                                e
+                            );
+                        }
+                    }
                 }
             }
             Msg::ImageReady => {}
@@ -3499,6 +5425,22 @@ impl Tvm {
                     } else if self.streams_status == self.t("Søger kilder…", "Searching for streams…") {
                         self.streams_status = self.t("Vælg en kilde.", "Pick a stream.");
                     }
+                    if self.auto_play_streams
+                        && self.page == PAGE_STREAMS
+                        && self.play_ctx.is_none()
+                    {
+                        self.auto_play_streams = false;
+                        if let Some((idx, entry)) = self
+                            .streams
+                            .iter()
+                            .enumerate()
+                            .find(|(_, s)| s.playable)
+                            .map(|(i, s)| (i, s.clone()))
+                        {
+                            self.list_focus = idx;
+                            self.play_stream(&entry);
+                        }
+                    }
                     self.dirty = true;
                 }
             }
@@ -3517,13 +5459,30 @@ impl Tvm {
         self.ui().set_page(self.page);
 
         // Navigation
-        let nav_labels_da = ["Hjem", "Fortsæt", "Søg", "Bibliotek", "Indstillinger", "Addons"];
-        let nav_labels_en = ["Home", "Continue", "Search", "Library", "Settings", "Add-ons"];
+        let nav_labels_da = [
+            "Hjem",
+            "Fortsæt",
+            "Søg",
+            "Bibliotek",
+            "Live TV",
+            "Indstillinger",
+            "Addons",
+        ];
+        let nav_labels_en = [
+            "Home",
+            "Continue",
+            "Search",
+            "Library",
+            "Live TV",
+            "Settings",
+            "Add-ons",
+        ];
         let icons = [
             &self.icons.home,
             &self.icons.cont,
             &self.icons.search,
             &self.icons.library,
+            &self.icons.live,
             &self.icons.settings,
             &self.icons.addons,
         ];
@@ -3567,6 +5526,7 @@ impl Tvm {
             PAGE_CONTINUE => self.t("Fortsæt", "Continue"),
             PAGE_SEARCH => self.t("Søg", "Search"),
             PAGE_LIBRARY => self.t("Bibliotek", "Library"),
+            PAGE_LIVE => self.t("Live TV", "Live TV"),
             PAGE_SETTINGS => self.t("Indstillinger", "Settings"),
             PAGE_PROFILES => self.t("Vælg profil", "Choose profile"),
             PAGE_ADDONS => self.t("Addons", "Add-ons"),
@@ -3599,6 +5559,7 @@ impl Tvm {
             PAGE_SETTINGS => self.set_status.clone(),
             PAGE_PROFILES => self.set_status.clone(),
             PAGE_ADDONS => self.addons_status.clone(),
+            PAGE_LIVE => self.live_status.clone(),
             PAGE_DETAIL => self.detail_status.clone(),
             PAGE_STREAMS => {
                 if self.streams_status.is_empty() {
@@ -3608,6 +5569,14 @@ impl Tvm {
                 }
             }
             _ => String::new(),
+        };
+        let banner = self.update_banner();
+        let status_line = if banner.is_empty() {
+            status_line
+        } else if status_line.is_empty() {
+            banner
+        } else {
+            format!("{banner} · {status_line}")
         };
         self.ui().set_header_title(shared(&header_title));
         self.ui().set_status_line(shared(&status_line));
@@ -3800,6 +5769,7 @@ impl Tvm {
             PAGE_DETAIL => self.detail_rows().into_iter().map(|(r, _)| r).collect(),
             PAGE_STREAMS => self.stream_rows(),
             PAGE_PROFILES => self.profile_rows(),
+            PAGE_LIVE => self.live_rows().into_iter().map(|(r, _)| r).collect(),
             _ => Vec::new(),
         };
         let list_len = list_rows_model.len();
@@ -3874,6 +5844,27 @@ impl Tvm {
                 }
             })
             .collect();
+        rows.push(TvRow {
+            row_key: shared("profile:refresh"),
+            row_kind: 3,
+            label: shared(&self.t("Opdater profiler", "Refresh profiles")),
+            value: shared(""),
+            value_label: shared(&if self.profiles_refreshing {
+                self.t("Henter…", "Loading…")
+            } else {
+                String::new()
+            }),
+            note: shared(&if !self.profiles_refresh_error.is_empty() {
+                self.profiles_refresh_error.clone()
+            } else {
+                self.t(
+                    "Henter profiler og navne igen fra kontoen uden at genstarte appen.",
+                    "Fetches profiles and names from the account again without restarting the app.",
+                )
+            }),
+            choices: model_rc(Vec::<TvChoice>::new()),
+            focused: false,
+        });
         for (i, row) in rows.iter_mut().enumerate() {
             row.focused = self.nav_focus.is_none() && i == self.list_focus;
         }
@@ -3918,13 +5909,7 @@ impl Tvm {
     }
 
     fn profiles_key(&mut self, key: &str) {
-        let len = self.profiles.len();
-        if len == 0 {
-            if key == "back" {
-                self.go_back();
-            }
-            return;
-        }
+        let len = self.profiles.len() + 1;
         self.list_focus = self.list_focus.min(len - 1);
         match key {
             "up" => {
@@ -3943,6 +5928,10 @@ impl Tvm {
                     self.activate_profile(index);
                     return;
                 }
+                if self.list_focus == self.profiles.len() {
+                    self.refresh_profiles();
+                    return;
+                }
             }
             "back" => {
                 self.go_back();
@@ -3955,6 +5944,31 @@ impl Tvm {
         } else {
             0.0
         };
+        self.dirty = true;
+    }
+
+    /// Henter profillisten igen fra kontoen, så nye eller omdøbte profiler
+    /// vises uden at appen skal genstartes.
+    fn refresh_profiles(&mut self) {
+        if self.demo {
+            self.set_status = self.t(
+                "Profiler kan ikke opdateres i demotilstand.",
+                "Profiles cannot be refreshed in demo mode.",
+            );
+            self.dirty = true;
+            return;
+        }
+        if self.profiles_refreshing {
+            return;
+        }
+        self.profiles_refreshing = true;
+        self.profiles_refresh_error.clear();
+        self.set_status = self.t("Opdaterer profiler…", "Refreshing profiles…");
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::refresh_profiles(crate::bridge::app_state()).await;
+            let _ = tx.send(Msg::ProfilesRefreshed(res));
+        });
         self.dirty = true;
     }
 
@@ -4002,6 +6016,9 @@ impl Tvm {
         for msg in msgs {
             self.on_msg(msg);
         }
+        #[cfg(target_os = "android")]
+        self.drain_player_events();
+        self.auto_sync_tick();
         if self.drain_images() {
             self.dirty = true;
         }
@@ -4009,6 +6026,89 @@ impl Tvm {
             self.rebuild();
         }
     }
+}
+
+/// Oversætter sprogkoder og sprognavne (da/dan/Danish/dansk) til én kode, så
+/// undertekster kan matches mod de foretrukne sprog.
+#[cfg(target_os = "android")]
+fn subtitle_lang_canon(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let head = lower.split(['-', '_', ' ']).next().unwrap_or("").trim();
+    match head {
+        "da" | "dan" | "dansk" | "danish" => "dan",
+        "en" | "eng" | "engelsk" | "english" => "eng",
+        "no" | "nb" | "nn" | "nor" | "norsk" | "norwegian" => "nor",
+        "sv" | "swe" | "svensk" | "swedish" => "swe",
+        "de" | "deu" | "ger" | "tysk" | "german" => "deu",
+        "fr" | "fra" | "fre" | "fransk" | "french" => "fra",
+        "es" | "spa" | "spansk" | "spanish" => "spa",
+        "it" | "ita" | "italiensk" | "italian" => "ita",
+        "nl" | "nld" | "dut" | "hollandsk" | "dutch" => "nld",
+        "pl" | "pol" | "polsk" | "polish" => "pol",
+        "pt" | "por" | "portugisisk" | "portuguese" => "por",
+        "fi" | "fin" | "finsk" | "finnish" => "fin",
+        "ja" | "jpn" | "japansk" | "japanese" => "jpn",
+        "ko" | "kor" | "koreansk" | "korean" => "kor",
+        "zh" | "zho" | "chi" | "kinesisk" | "chinese" => "zho",
+        "ru" | "rus" | "russisk" | "russian" => "rus",
+        "tr" | "tur" | "tyrkisk" | "turkish" => "tur",
+        "ar" | "ara" | "arabisk" | "arabic" => "ara",
+        "cs" | "ces" | "cze" | "tjekkisk" | "czech" => "ces",
+        "el" | "ell" | "gre" | "græsk" | "greek" => "ell",
+        "hu" | "hun" | "ungarsk" | "hungarian" => "hun",
+        "ro" | "ron" | "rum" | "rumænsk" | "romanian" => "ron",
+        "he" | "heb" | "hebraisk" | "hebrew" => "heb",
+        "th" | "tha" | "thai" | "thailandsk" => "tha",
+        "uk" | "ukr" | "ukrainsk" | "ukrainian" => "ukr",
+        "vi" | "vie" | "vietnamesisk" | "vietnamese" => "vie",
+        "id" | "ind" | "indonesisk" | "indonesian" => "ind",
+        "hr" | "hrv" | "kroatisk" | "croatian" => "hrv",
+        "sr" | "srp" | "serbisk" | "serbian" => "srp",
+        "sk" | "slk" | "slo" | "slovakisk" | "slovak" => "slk",
+        "sl" | "slv" | "slovensk" | "slovenian" => "slv",
+        "bg" | "bul" | "bulgarsk" | "bulgarian" => "bul",
+        "lt" | "lit" | "litauisk" | "lithuanian" => "lit",
+        "lv" | "lav" | "lettisk" | "latvian" => "lav",
+        "et" | "est" | "estisk" | "estonian" => "est",
+        "ca" | "cat" | "catalansk" | "catalan" => "cat",
+        "fa" | "fas" | "per" | "persisk" | "persian" => "fas",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// Vælger den bedste undertekst ud fra første og andet foretrukne sprog.
+/// Forecerede spor (forced) vælges kun, hvis der ikke er andre.
+#[cfg(target_os = "android")]
+fn pick_subtitle<'a>(
+    list: &'a [nuvio_core::integrations::addons::AddonSubtitle],
+    pref1: &str,
+    pref2: &str,
+) -> Option<&'a nuvio_core::integrations::addons::AddonSubtitle> {
+    let want1 = subtitle_lang_canon(pref1);
+    let want2 = subtitle_lang_canon(pref2);
+    let mut best: Option<(u8, &'a nuvio_core::integrations::addons::AddonSubtitle)> = None;
+    for sub in list {
+        let got = subtitle_lang_canon(&sub.lang);
+        let base = if !want1.is_empty() && got == want1 {
+            0u8
+        } else if !want2.is_empty() && got == want2 {
+            2u8
+        } else {
+            continue;
+        };
+        let label = sub.label.as_deref().unwrap_or("").to_ascii_lowercase();
+        let penalty = if label.contains("forced") || label.contains("tvyn") {
+            1u8
+        } else {
+            0u8
+        };
+        let score = base + penalty;
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, sub));
+        }
+    }
+    best.map(|(_, sub)| sub)
 }
 
 // ---------------------------------------------------------------------------
@@ -4109,6 +6209,28 @@ fn build_tv(
         search_loading: false,
         search_status: String::new(),
         library_items: Vec::new(),
+        live_catalog: crate::LiveCatalog::default(),
+        live_status: String::new(),
+        live_loading: false,
+        play_ctx: None,
+        play_token: 0,
+        auto_play_streams: false,
+        watched_keys: HashSet::new(),
+        update_info: None,
+        update_checking: false,
+        update_busy: false,
+        update_checked: false,
+        update_error: String::new(),
+        update_status: String::new(),
+        profiles_refreshing: false,
+        profiles_refresh_error: String::new(),
+        tracking_wait: None,
+        tracking_gen: 0,
+        tracking_cancel: Arc::new(AtomicU64::new(0)),
+        tracking_syncing: false,
+        tracking_last_auto_ms: 0,
+        floppy_syncing: false,
+        floppy_last_auto_ms: 0,
         set_sec: 0,
         set_focus_nav: true,
         set_row: 0,
@@ -4235,6 +6357,11 @@ pub extern "C" fn android_main(app: slint::android::AndroidApp) {
     if slint::android::init(app.clone()).is_err() {
         return;
     }
+    // Giv selvopdateringen JavaVM og activity, så den kan åbne installationsvinduet.
+    crate::android_apk::set_context(
+        app.vm_as_ptr() as *mut std::ffi::c_void,
+        app.activity_as_ptr() as *mut std::ffi::c_void,
+    );
     let paths = match AppPaths::from_dirs(data.join("config"), data.join("cache")) {
         Ok(p) => p,
         Err(e) => {
@@ -4259,6 +6386,9 @@ fn launch_player(
     url: &str,
     headers: &[(String, String)],
     title: &str,
+    start_ms: i64,
+    session: i64,
+    audio_langs: &str,
 ) -> Result<(), String> {
     use jni::JavaVM;
     use jni::jni_sig;
@@ -4273,25 +6403,73 @@ fn launch_player(
     )
     .map_err(|e| e.to_string())?;
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut jni::sys::JavaVM) };
+    let cached = crate::android_apk::player_class();
     vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let activity = unsafe {
             JObject::from_raw(&*env, app.activity_as_ptr() as jni::sys::jobject)
         };
-        let class = env.find_class(jni_str!("com/nuvio/tv/PlayerActivity"))?;
+        let loaded;
+        let class: &jni::objects::JClass = match cached {
+            Some(class) => class,
+            None => {
+                loaded = env.load_class(jni_str!("com.nuvio.tv.PlayerActivity"))?;
+                &loaded
+            }
+        };
         let url_s = env.new_string(url)?;
         let headers_s = env.new_string(&headers_json)?;
         let title_s = env.new_string(title)?;
+        let audio_s = env.new_string(audio_langs)?;
         env.call_static_method(
-            &class,
+            class,
             jni_str!("start"),
             jni_sig!(
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;)V"
             ),
             &[
                 JValue::from(&activity),
                 JValue::from(&url_s),
                 JValue::from(&headers_s),
                 JValue::from(&title_s),
+                JValue::Long(start_ms),
+                JValue::Long(session),
+                JValue::from(&audio_s),
+            ],
+        )?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Sender undertekstlinjer og stil til den åbne PlayerActivity. Ignoreres hvis
+/// afspilleren er lukket eller en anden afspilning er startet.
+#[cfg(target_os = "android")]
+fn set_player_subtitles_jni(
+    vm_ptr: usize,
+    session: i64,
+    cues_json: &str,
+    style_json: &str,
+) -> Result<(), String> {
+    use jni::JavaVM;
+    use jni::jni_sig;
+    use jni::jni_str;
+    use jni::objects::JValue;
+
+    let Some(class) = crate::android_apk::player_class() else {
+        return Err("afspilleren er ikke klar".to_string());
+    };
+    let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let cues = env.new_string(cues_json)?;
+        let style = env.new_string(style_json)?;
+        env.call_static_method(
+            class,
+            jni_str!("setSubtitles"),
+            jni_sig!("(JLjava/lang/String;Ljava/lang/String;)V"),
+            &[
+                JValue::Long(session),
+                JValue::from(&cues),
+                JValue::from(&style),
             ],
         )?;
         Ok(())

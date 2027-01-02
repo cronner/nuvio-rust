@@ -632,6 +632,110 @@ const SERVICE_ROWS: &[RowDef] = &[
     ),
     text("floppy_server_url", "Server", "Server", "", "", false, false),
     text("floppy_token", "App-token", "App token", "", "", false, true),
+    action(
+        "floppy_connect",
+        "Forbind Floppy",
+        "Connect Floppy",
+        "Tjekker server og token og forbinder Floppy på dette TV.",
+        "Checks the server and token and connects Floppy on this TV.",
+    ),
+    action(
+        "floppy_sync",
+        "Synkroniser Floppy nu",
+        "Sync Floppy now",
+        "Henter set-historik og positioner fra Floppy med det samme.",
+        "Fetches watched history and positions from Floppy right away.",
+    ),
+    action(
+        "floppy_disconnect",
+        "Afbryd Floppy",
+        "Disconnect Floppy",
+        "Fjerner Floppy-forbindelsen på dette TV.",
+        "Removes the Floppy connection on this TV.",
+    ),
+    text(
+        "trakt_client_id",
+        "Trakt Client ID",
+        "Trakt Client ID",
+        "Din egen Trakt-apps Client ID og Client Secret. Gemmes kun på dette TV.",
+        "Your own Trakt app Client ID and Client Secret. Stored on this TV only.",
+        false,
+        false,
+    ),
+    text(
+        "trakt_client_secret",
+        "Trakt Client Secret",
+        "Trakt Client Secret",
+        "",
+        "",
+        false,
+        true,
+    ),
+    toggle(
+        "trakt_scrobble",
+        "Trakt: scrobble",
+        "Trakt: scrobble",
+        "Send start, pause og stop til Trakt under afspilning.",
+        "Send start, pause and stop to Trakt while playing.",
+    ),
+    toggle(
+        "trakt_sync_watched",
+        "Trakt: set-historik",
+        "Trakt: watched history",
+        "Synkroniser set-historik med Trakt.",
+        "Sync watched history with Trakt.",
+    ),
+    toggle(
+        "trakt_sync_progress",
+        "Trakt: positioner",
+        "Trakt: positions",
+        "Synkroniser positioner i Fortsæt med Trakt.",
+        "Sync Continue positions with Trakt.",
+    ),
+    action(
+        "trakt_connect",
+        "Forbind Trakt",
+        "Connect Trakt",
+        "Skriv Client ID og Client Secret ovenfor. Trakt viser en kode, du skriver på trakt.tv/activate.",
+        "Enter the Client ID and Client Secret above. Trakt shows a code to enter at trakt.tv/activate.",
+    ),
+    text(
+        "simkl_client_id",
+        "Simkl Client ID",
+        "Simkl Client ID",
+        "Din egen Simkl-apps Client ID. Gemmes kun på dette TV.",
+        "Your own Simkl app Client ID. Stored on this TV only.",
+        false,
+        false,
+    ),
+    toggle(
+        "simkl_scrobble",
+        "Simkl: scrobble",
+        "Simkl: scrobble",
+        "Send start, pause og stop til Simkl under afspilning.",
+        "Send start, pause and stop to Simkl while playing.",
+    ),
+    toggle(
+        "simkl_sync_watched",
+        "Simkl: set-historik",
+        "Simkl: watched history",
+        "Synkroniser set-historik med Simkl.",
+        "Sync watched history with Simkl.",
+    ),
+    toggle(
+        "simkl_sync_progress",
+        "Simkl: positioner",
+        "Simkl: positions",
+        "Synkroniser positioner i Fortsæt med Simkl.",
+        "Sync Continue positions with Simkl.",
+    ),
+    action(
+        "simkl_connect",
+        "Forbind Simkl",
+        "Connect Simkl",
+        "Skriv Client ID ovenfor. Simkl viser en PIN-kode, du skriver på simkl.com/pin.",
+        "Enter the Client ID above. Simkl shows a PIN code to enter at simkl.com/pin.",
+    ),
 ];
 
 const SYSTEM_ROWS: &[RowDef] = &[
@@ -656,6 +760,20 @@ const SYSTEM_ROWS: &[RowDef] = &[
         "Switch profile…",
         "Skift profil. Hver profil har sit eget bibliotek, Fortsæt og indstillinger.",
         "Switch profile. Each profile has its own library, Continue list and settings.",
+    ),
+    action(
+        "refresh_profiles",
+        "Opdater profiler",
+        "Refresh profiles",
+        "Henter profiler og navne igen fra kontoen uden at genstarte appen.",
+        "Fetch profiles and names again from the account without restarting the app.",
+    ),
+    action(
+        "update",
+        "Opdater app",
+        "Update app",
+        "Tjek for en ny version og hent den direkte på TV'et.",
+        "Check for a new version and download it directly on the TV.",
     ),
     action(
         "sign_out",
@@ -869,6 +987,15 @@ pub fn value(id: &str, s: &DesktopSettings) -> String {
         "floppy_enabled" => b01(s.floppy.enabled),
         "floppy_server_url" => s.floppy.server_url.clone(),
         "floppy_token" => s.floppy.token.clone(),
+        "trakt_client_id" => s.trakt.client_id.clone(),
+        "trakt_client_secret" => s.trakt.client_secret.clone(),
+        "trakt_scrobble" => b01(s.trakt.scrobble),
+        "trakt_sync_watched" => b01(s.trakt.sync_watched),
+        "trakt_sync_progress" => b01(s.trakt.sync_progress),
+        "simkl_client_id" => s.simkl.client_id.clone(),
+        "simkl_scrobble" => b01(s.simkl.scrobble),
+        "simkl_sync_watched" => b01(s.simkl.sync_watched),
+        "simkl_sync_progress" => b01(s.simkl.sync_progress),
         _ => String::new(),
     }
 }
@@ -1008,6 +1135,15 @@ pub fn set_value(id: &str, s: &mut DesktopSettings, new_value: &str) -> Result<(
         "floppy_enabled" => s.floppy.enabled = parse_bool(new_value)?,
         "floppy_server_url" => s.floppy.server_url = new_value.trim().to_string(),
         "floppy_token" => s.floppy.token = new_value.trim().to_string(),
+        "trakt_client_id" => s.trakt.client_id = new_value.trim().to_string(),
+        "trakt_client_secret" => s.trakt.client_secret = new_value.trim().to_string(),
+        "trakt_scrobble" => s.trakt.scrobble = parse_bool(new_value)?,
+        "trakt_sync_watched" => s.trakt.sync_watched = parse_bool(new_value)?,
+        "trakt_sync_progress" => s.trakt.sync_progress = parse_bool(new_value)?,
+        "simkl_client_id" => s.simkl.client_id = new_value.trim().to_string(),
+        "simkl_scrobble" => s.simkl.scrobble = parse_bool(new_value)?,
+        "simkl_sync_watched" => s.simkl.sync_watched = parse_bool(new_value)?,
+        "simkl_sync_progress" => s.simkl.sync_progress = parse_bool(new_value)?,
         _ => return Err("Ukendt indstilling.".to_string()),
     }
     Ok(())
@@ -1109,6 +1245,35 @@ pub fn section_labels(en: bool) -> Vec<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_settings_map_both_ways() {
+        let mut s = DesktopSettings::default();
+        set_value("trakt_client_id", &mut s, "  abc  ").unwrap();
+        set_value("trakt_client_secret", &mut s, "shh").unwrap();
+        set_value("trakt_scrobble", &mut s, "1").unwrap();
+        set_value("trakt_sync_watched", &mut s, "0").unwrap();
+        set_value("trakt_sync_progress", &mut s, "1").unwrap();
+        assert_eq!(s.trakt.client_id, "abc");
+        assert_eq!(s.trakt.client_secret, "shh");
+        assert!(s.trakt.scrobble);
+        assert!(!s.trakt.sync_watched);
+        assert!(s.trakt.sync_progress);
+        assert_eq!(value("trakt_scrobble", &s), "1");
+        set_value("simkl_client_id", &mut s, "simkl-id").unwrap();
+        set_value("simkl_scrobble", &mut s, "1").unwrap();
+        set_value("simkl_sync_watched", &mut s, "1").unwrap();
+        set_value("simkl_sync_progress", &mut s, "0").unwrap();
+        assert_eq!(s.simkl.client_id, "simkl-id");
+        assert!(s.simkl.scrobble);
+        assert_eq!(value("simkl_sync_progress", &s), "0");
+        assert!(set_value("trakt_scrobble", &mut s, "måske").is_err());
+        let ids: Vec<&str> = SYSTEM_ROWS.iter().map(|r| r.id).collect();
+        assert!(ids.contains(&"update"));
+        assert!(ids.contains(&"refresh_profiles"));
+        assert!(SERVICE_ROWS.iter().any(|r| r.id == "trakt_connect"));
+        assert!(SERVICE_ROWS.iter().any(|r| r.id == "simkl_connect"));
+    }
 
     #[test]
     fn every_row_id_is_unique() {

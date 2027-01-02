@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nuvio-rust – Nuvio til Windows</title>
-  <meta name="description" content="Nuvio-rust er en native Windows-klient og afspiller til Nuvio: film, serier og Live TV. Hent installationsprogrammet, se funktioner, tastegenveje, indstillinger og hvordan opdatering virker.">
+  <title>Nuvio-rust – Nuvio til Windows og Android TV</title>
+  <meta name="description" content="Nuvio-rust er en native Windows-klient og afspiller til Nuvio: film, serier og Live TV – og Nuvio TV til Android TV med fjernbetjening. Hent installationsprogrammet til Windows eller APK'en til Android TV, se funktioner, tastegenveje, indstillinger og hvordan opdatering virker.">
   <meta name="theme-color" content="#0D0D0D">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="da_DK">
-  <meta property="og:title" content="Nuvio-rust – Nuvio til Windows">
-  <meta property="og:description" content="Let, hurtig og nativ Windows-klient til Nuvio med indbygget libmpv-afspiller, Live TV, Fortsæt, Kalender og automatisk opdatering fra GitHub.">
+  <meta property="og:title" content="Nuvio-rust – Nuvio til Windows og Android TV">
+  <meta property="og:description" content="Let, hurtig og nativ Windows-klient til Nuvio med indbygget libmpv-afspiller, Live TV, Fortsæt, Kalender og automatisk opdatering – og Nuvio TV til Android TV med fjernbetjening.">
   <meta property="og:url" content="https://cronner.github.io/nuvio-rust/">
   <meta property="og:image" content="https://cronner.github.io/nuvio-rust/screenshots/home.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -30,6 +30,7 @@
       <nav class="main-nav" aria-label="Sidens afsnit">
         <a href="#kom-i-gang">Kom i gang</a>
         <a href="#funktioner">Funktioner</a>
+        <a href="#tv">Nuvio TV</a>
         <a href="#skarmbilleder">Skærmbilleder</a>
         <a href="#tastatur">Tastatur</a>
         <a href="#indstillinger">Indstillinger</a>
@@ -41,7 +42,7 @@
       <a class="icon-link" href="https://github.com/cronner/nuvio-rust" aria-label="Nuvio-rust på GitHub" title="GitHub">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12a11.5 11.5 0 0 0 7.86 10.92c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.15.09 1.76 1.19 1.76 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.7 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
       </a>
-      <a class="btn btn-primary btn-sm" data-asset="setup" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.0/Nuvio-rust-2027.1.0-windows-x64-setup.exe">Download</a>
+      <a class="btn btn-primary btn-sm" data-asset="setup" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.1/Nuvio-rust-2027.1.1-windows-x64-setup.exe">Download</a>
     </div>
   </div>
 </header>
@@ -51,11 +52,11 @@
   <section class="hero" id="top">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="dot"></span> Windows 10/11 · x64 · Gratis og open source</p>
+        <p class="eyebrow"><span class="dot"></span> Windows 10/11 · Android TV 8+ · Gratis og open source</p>
         <h1>Nuvio på Windows.<br><span class="grad">Let, hurtigt og nativt.</span></h1>
-        <p class="lead">Nuvio-rust er en native Windows-klient og afspiller til Nuvio: film, serier og Live TV. Den er skrevet i Rust med et nativt Slint-interface og den indbyggede libmpv-afspiller. Ingen WebView og ingen browserproces, og målet er lavere CPU- og RAM-forbrug end den officielle Nuvio Desktop.</p>
+        <p class="lead">Nuvio-rust er en native Windows-klient og afspiller til Nuvio: film, serier og Live TV. Den er skrevet i Rust med et nativt Slint-interface og den indbyggede libmpv-afspiller. Ingen WebView og ingen browserproces, og målet er lavere CPU- og RAM-forbrug end den officielle Nuvio Desktop. Den findes også som <strong>Nuvio TV</strong> til Android TV med fjernbetjening.</p>
         <div class="hero-actions">
-          <a class="btn btn-primary" data-asset="setup" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.0/Nuvio-rust-2027.1.0-windows-x64-setup.exe">
+          <a class="btn btn-primary" data-asset="setup" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.1/Nuvio-rust-2027.1.1-windows-x64-setup.exe">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/></svg>
             Hent installationsprogram
             <span class="btn-meta" data-asset-size="setup">64,0 MB</span>
@@ -63,11 +64,12 @@
           <a class="btn btn-ghost" href="https://github.com/cronner/nuvio-rust">Se på GitHub</a>
         </div>
         <p class="hero-alt">
-          Eller hent den portable <a data-asset="exe" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.0/Nuvio-rust-2027.1.0-windows-x64.exe">exe (<span data-asset-size="exe">103,3 MB</span>)</a>
-          eller <a data-asset="zip" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.0/Nuvio-rust-2027.1.0-windows-x64.zip">zip (<span data-asset-size="zip">69,5 MB</span>)</a>
+          Eller hent den portable <a data-asset="exe" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.1/Nuvio-rust-2027.1.1-windows-x64.exe">exe (<span data-asset-size="exe">103,3 MB</span>)</a>
+          eller <a data-asset="zip" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.1/Nuvio-rust-2027.1.1-windows-x64.zip">zip (<span data-asset-size="zip">69,5 MB</span>)</a>
+          · <a data-asset="apk" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.1/Nuvio-TV-2027.1.1-android-tv-universal.apk">Nuvio TV-APK til Android TV (<span data-asset-size="apk">31,0 MB</span>)</a>
           · <a href="https://github.com/cronner/nuvio-rust/releases">alle releases</a>
         </p>
-        <p class="hero-meta">Seneste version <strong data-release-version>2027.1.0</strong> · udgivet <span data-release-date>1. januar 2027</span></p>
+        <p class="hero-meta">Seneste version <strong data-release-version>2027.1.1</strong> · udgivet <span data-release-date>2. januar 2027</span></p>
       </div>
       <div class="hero-shot">
         <div class="window">
@@ -107,10 +109,45 @@
       </div>
       <div class="chip-row">
         <span class="chip">Windows 10 eller 11 (x64)</span>
+        <span class="chip">Android TV 8 eller nyere</span>
         <span class="chip">Ingen administratorrettigheder</span>
         <span class="chip">libmpv er indbygget</span>
         <span class="chip">Internetforbindelse</span>
         <span class="chip">Dansk og engelsk</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="tv">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Nuvio TV</p>
+        <h2>Nuvio på fjernsynet – styret med fjernbetjeningen</h2>
+        <p>Nuvio TV er en selvstændig app til Android TV med samme konto, profiler, bibliotek, Fortsæt og indstillinger som på Windows. Den bruger piletaster, OK og Tilbage og virker på Android 8 og nyere – på både 32- og 64-bit TV-bokse.</p>
+      </div>
+      <div class="data-grid">
+        <div class="card-plain">
+          <h3>Hent Nuvio TV</h3>
+          <p>Den samme APK indeholder både 64-bit (arm64-v8a) og 32-bit (armeabi-v7a), så den virker på ældre og nyere TV-bokse. På TV'et finder du Hjem, Fortsæt, Søg, Bibliotek, Live TV og Addons samt Detaljer og Streams. Afspilleren har afspil/pause, spol 10 sekunder, undertekster og lydspor, gemmer fremskridt til Fortsæt og skifter til næste afsnit, når et afsnit er slut. Profiler (med «Opdater profiler»), Trakt, Simkl og Floppy kan forbindes og bruges direkte på TV'et.</p>
+          <p><a class="btn btn-primary tv-download" data-asset="apk" href="https://github.com/cronner/nuvio-rust/releases/download/v2027.1.1/Nuvio-TV-2027.1.1-android-tv-universal.apk">Hent APK til Android TV <span class="btn-meta" data-asset-size="apk">31,0 MB</span></a></p>
+          <p class="tv-note">Fast adresse til TV'et, som altid henter den nyeste APK:<br><a class="apk-link" href="https://github.com/cronner/nuvio-rust/releases/latest/download/Nuvio-TV-android-tv.apk"><code>https://github.com/cronner/nuvio-rust/releases/latest/download/Nuvio-TV-android-tv.apk</code></a></p>
+          <div class="chip-row">
+            <span class="chip">Android TV 8 eller nyere</span>
+            <span class="chip">32- og 64-bit</span>
+            <span class="chip">Fjernbetjening</span>
+            <span class="chip">Dansk og engelsk</span>
+          </div>
+        </div>
+        <div class="card-plain">
+          <h3>Sådan installerer du</h3>
+          <ul class="check-list tv-steps">
+            <li>Hent <strong>Downloader</strong> fra Google Play på TV'et – eller brug <code>adb</code> fra en pc på samme netværk.</li>
+            <li>Skriv adressen <code>github.com/cronner/nuvio-rust/releases/latest</code> i Downloader, eller åbn den faste APK-adresse ovenfor.</li>
+            <li>Vælg <code>Nuvio-TV-&lt;version&gt;-android-tv-universal.apk</code>, og tillad installation fra ukendte kilder, når TV'et spørger.</li>
+            <li>Log ind med din Nuvio-konto, eller fortsæt som gæst. Har kontoen flere profiler, vises profilvælgeren ved start.</li>
+          </ul>
+          <p class="tv-note">Med adb: <code>adb connect &lt;tv-ip&gt;:5555</code> og <code>adb install Nuvio-TV-2027.1.1-android-tv-universal.apk</code>. Vil du opdatere senere, så åbn <strong>Indstillinger → System → Opdater</strong> i appen – den henter og installerer den nye APK.</p>
+        </div>
       </div>
     </div>
   </section>
@@ -357,6 +394,7 @@
             <li>Er der en ny version, vises en bjælke øverst på alle sider, også login-skærmen, med «Opdater» og «Senere».</li>
             <li>Fejler tjekket (fx uden netforbindelse), prøver appen igen hvert 30. sekund, mens login-skærmen er åben.</li>
             <li>«Opdater» henter den nye exe fra GitHub, udskifter den og genstarter appen.</li>
+            <li>På <strong>Nuvio TV</strong> (Android TV) tjekker appen også GitHub ved start. En ny version hentes og installeres under <strong>Indstillinger → System → Opdater</strong>.</li>
             <li>Om-kortet under <strong>Indstillinger → System</strong> viser version og status, og «Tjek for opdatering» tjekker igen med det samme.</li>
             <li>Vil du slå opdatering fra, så sæt miljøvariablen <code>NUVIO_DISABLE_UPDATES=1</code>.</li>
           </ul>
@@ -364,7 +402,7 @@
         <div>
           <div class="mock-update" aria-hidden="true">
             <div class="mock-copy">
-              <strong>Ny version <span data-release-version>2027.1.0</span> er klar</strong>
+              <strong>Ny version <span data-release-version>2027.1.1</span> er klar</strong>
             </div>
             <div class="mock-actions">
               <span class="mock-btn primary">Opdater</span>
@@ -417,6 +455,10 @@
             <div class="faq-body">Undertekst-addons bruges først; ellers hentes OpenSubtitles v3 automatisk. Vælg et andet spor i undertekstmenuen, eller brug Auto Sync til at ramme den rigtige linje.</div>
           </details>
           <details class="faq">
+            <summary>Hvordan installerer og opdaterer jeg Nuvio TV?</summary>
+            <div class="faq-body">Hent APK'en på TV'et med Downloader eller <code>adb install</code>, og tillad installation fra ukendte kilder. Den samme APK virker på Android 8 og nyere og på både 32- og 64-bit TV-bokse. Når appen er installeret, tjekker den selv GitHub ved start, og en ny version hentes under <strong>Indstillinger → System → Opdater</strong>.</div>
+          </details>
+          <details class="faq">
             <summary>Hvad kræver appen?</summary>
             <div class="faq-body">Windows 10 eller 11 (x64). Ingen administratorrettigheder og ingen separat libmpv-installation. Til eget byg kræves Rust stable (<code>x86_64-pc-windows-msvc</code>), Visual Studio 2022 Build Tools og <code>libs/libmpv-2.dll</code>.</div>
           </details>
@@ -465,7 +507,7 @@
           <img src="assets/icon-64.png" width="30" height="30" alt="">
           <span>Nuvio-rust</span>
         </a>
-        <p>Native Windows-klient og afspiller til Nuvio: film, serier og Live TV.</p>
+        <p>Native Windows-klient og afspiller til Nuvio: film, serier og Live TV – også som Nuvio TV til Android TV.</p>
       </div>
       <nav class="footer-links" aria-label="Links">
         <a href="https://github.com/cronner/nuvio-rust">GitHub</a>
