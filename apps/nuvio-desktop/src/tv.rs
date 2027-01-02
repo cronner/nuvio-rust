@@ -270,6 +270,7 @@ struct DetailData {
     videos: Vec<Episode>,
 }
 
+#[derive(Clone)]
 struct StreamCtx {
     media_type: String,
     id: String,
